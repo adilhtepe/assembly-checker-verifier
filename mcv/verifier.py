@@ -12,7 +12,7 @@ machine state at a certified offset satisfies its invariant, and every
 instruction executed in between passed the policy checks in semantics.step.
 A wrong or malicious certificate can only cause rejection.
 """
-from .domain import val_from_json, FULL, TOP, Symbols
+from .domain import val_from_json, parse_aff, FULL, TOP, Symbols
 from .semantics import State, Ctx, Violation, initial_state, entails, step, STACK
 from .x86 import REGS, decode, Unsupported, fmt
 
@@ -39,7 +39,13 @@ def state_from_json(j, cx):
     if any(a[1] > b[0] for a, b in zip(used, used[1:])):
         raise ValueError('overlapping stack slots')
     env = {}
-    for sym, (lo, hi) in j.get('env', {}).items():
+    for sym, val in j.get('env', {}).items():
+        if sym == '<=':  # inequality facts
+            if not isinstance(val, list) or len(val) > 6:
+                raise ValueError('bad env entry')
+            env[sym] = tuple(parse_aff(f, SYMS) for f in val)
+            continue
+        lo, hi = val
         if type(lo) is not int or type(hi) is not int:
             raise ValueError('bad env entry')
         if sym.endswith('%'):  # congruence (modulus, remainder)

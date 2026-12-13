@@ -1,0 +1,21 @@
+{"functions": {
+ "ok_bit8":        {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "bad_bit4":       {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "bad_bit8_clear": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "ok_round":       {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "bad_round":      {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "ok_align":       {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "bad_align":      {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "ok_tail":        {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "bad_tail":       {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "ok_max":         {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [1, 1000000000]}, "rdx": {"int": [0, 2000000000]}}},
+ "bad_max":        {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [1, 1000000000]}, "rdx": {"int": [0, 2000000000]}}},
+ "ok_differ":      {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_differ":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_null":       {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [1, 1000000000]}}},
+ "ok_differ1": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_differ1": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "ok_differ2": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_differ2": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_before":     {"args": {"rdi": {"ptr": 16}}}
+}}

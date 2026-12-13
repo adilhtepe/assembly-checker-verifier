@@ -8,7 +8,8 @@ joins at jump targets and widening on back edges. Widening picks loop bounds
 from a pool of candidate expressions harvested from comparisons.
 """
 from math import gcd
-from .domain import (Aff, Val, TOP, FULL, iv, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible)
+from .domain import (Aff, Val, TOP, FULL, iv, exact, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible,
+                     derived, srange)
 from .semantics import State, Ctx, initial_state, step
 from .x86 import REGS, decode, Unsupported
 
@@ -19,6 +20,11 @@ TYPE_BOUNDS = [Aff(c) for c in (0, 255, 65535, (1 << 31) - 1, (1 << 32) - 1, -(1
 def _join_env(a, b):
     out = {}
     for s in set(a) & set(b):
+        if s == '<=':
+            facts = tuple(f for f in a[s] if f in b[s])
+            if facts:
+                out[s] = facts
+            continue
         if s.endswith('%'):
             if a[s] == b[s]:
                 out[s] = a[s]
@@ -49,7 +55,8 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
     if mode == 'split' and old is not None and new is not None:
         # The paths differ in a parity fact, typically a peeled loop iteration:
         # a bound relative to what the code compares against may hold on both.
-        ok = [c for c in pool[0] if le(old, c, eo) and le(new, c, en)]
+        # (bounds that are just the variable's own value plus a constant say nothing)
+        ok = [c for c in pool[0] if (c - old).t and (c - new).t and le(old, c, eo) and le(new, c, en)]
         if ok:
             return min(ok, key=(lambda c: amax(c, ej)) if upper else (lambda c: -amin(c, ej)))
     if mode in ('join', 'split'):
@@ -69,12 +76,25 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
     return None
 
 
+def _pinned(eo, en):
+    """Symbols with a known but different value on the two paths: [(sym, value_old, value_new)]."""
+    return [(s, eo[s][0], en[s][0]) for s in eo
+            if s in en and s != '<=' and not s.endswith('%')
+            and eo[s][0] == eo[s][1] and en[s][0] == en[s][1] and eo[s] != en[s]]
+
+
 def _join_val(a, b, eo, en, ej, mode, pool):
     if a == b:
         return a
     if a.reg != b.reg:
         return TOP
     x, y = a.iv, b.iv
+    if a.reg is None and x.st == 0 and y.st == 0 and not x.lo.t and not y.lo.t:
+        # Two different constants that each equal the same symbol on their path
+        # (a count chosen by a chain of tests on that symbol): the value is the symbol.
+        for sym, vo, vn in _pinned(eo, en):
+            if (vo, vn) == (x.lo.c, y.lo.c):
+                return Val(a.reg, exact(Aff.of(0, {sym: 1})))
     g = 0
     if x.st != 1 and y.st != 1 and not (x.an - y.an).t:
         g = gcd(x.st, y.st, abs((x.an - y.an).c))
@@ -88,7 +108,7 @@ def _join_val(a, b, eo, en, ej, mode, pool):
         d = x.an - y.an
         if not d.t:
             st = gcd(st, abs(d.c))
-        elif not (st and d.divisible(st)):
+        elif not (st and divisible(d, st, en)):
             st = 1
     g = max(st, 1) if x.st != 1 and y.st != 1 else 0
     for sym, m in (_split(eo, en) if g else ()):
@@ -98,12 +118,19 @@ def _join_val(a, b, eo, en, ej, mode, pool):
                divisible(x.an - cand, g * m, eo) and divisible(y.an - cand, g * m, en):
                 st, an = g * m, cand
                 break
+    for sym, vo, vn in (_pinned(eo, en) if x.st != 1 and y.st != 1 else ()):
+        # e.g. offset p when a tested bit is clear, p + 8 when it is set: offset == p + (that bit's symbol)
+        d = derived(sym)
+        cand = x.an + (-vo) + Aff.of(0, {sym: 1})
+        if d and x.st % d[1] == 0 and y.st % d[1] == 0 and cand == y.an + (-vn) + Aff.of(0, {sym: 1}):
+            st, an = d[1], cand
+            break
     return Val(a.reg, iv(lo, hi, st, an if st > 1 else None))
 
 
 def join(old, new, mode, pool):
     ej = _join_env(old.env, new.env)
-    if mode == 'join' and _split(old.env, new.env):
+    if mode == 'join' and (_split(old.env, new.env) or _pinned(old.env, new.env)):
         mode = 'split'
     regs = [_join_val(a, b, old.env, new.env, ej, mode, pool) for a, b in zip(old.regs, new.regs)]
     stack = {}
@@ -123,7 +150,7 @@ def state_to_json(st):
     if st.stack:
         j['stack'] = {str(o): [s, val_to_json(v)] for o, (s, v) in sorted(st.stack.items())}
     if st.env:
-        j['env'] = {s: list(r) for s, r in sorted(st.env.items())}
+        j['env'] = {s: [f.to_json() for f in r] if s == '<=' else list(r) for s, r in sorted(st.env.items())}
     return j
 
 

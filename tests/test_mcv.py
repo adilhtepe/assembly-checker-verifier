@@ -265,16 +265,18 @@ class DomainTest(unittest.TestCase):
         self.assertIsNone(constrain_mod(env, 'rsi', 4, 1))       # odd contradicts even
 
     def test_derived_symbols(self):
-        """rsi_8_3 names (rsi + 3) mod 8."""
+        """mod8(rsi+3) names (rsi + 3) mod 8; the expression inside may be any affine one."""
         from mcv.domain import Aff, Symbols, residue, leq, amax, parse_aff, vconst, Val, exact
         from mcv.semantics import and_symbolic
         syms = Symbols(REGS)
-        for good in ('rsi', 'rsi_8_0', 'rsi_4_3', 'r12_2_1', 'rdi_4294967296_5'):
+        for good in ('rsi', 'mod8(rsi)', 'mod4(rsi+3)', 'mod2(r12+1)', 'mod4294967296(rdi+5)', 'mod8(7*rdi)',
+                     'mod8(7*mod8(7*rdi)+rsi)', 'mod16(15*mod8(7*mod8(7*rdi)+rsi)+15*mod8(7*rdi)+rsi)'):
             self.assertIn(good, syms)
-        for bad in ('rsi_3_0', 'rsi_8_8', 'rsi_08_0', 'rsi_8_00', 'x_8_0', 'rsi_1_0', 'rsi_8', 'rsi_8_0_0', 'rsi_-8_0',
-                    'rsi_8589934592_0', 'stack_8_0'):
+        for bad in ('mod3(rsi)', 'mod8(rsi+8)', 'mod08(rsi)', 'mod8(rsi+03)', 'mod8(x)', 'mod1(rsi)', 'mod8(rsi', 'mod8()',
+                    'mod8(5)', 'mod8(-rdi)', 'mod8(rsi+rdi)', 'mod8(rsi)x', 'mod8589934592(rsi)', 'mod8(stack)', 'rsi_8_0',
+                    'mod8(' * 60 + 'rsi' + ')' * 60):
             self.assertNotIn(bad, syms)
-        n, q, p = (parse_aff(x, syms) for x in ('rsi', 'rsi_8_0', 'rsi_4_3'))
+        n, q, p = (parse_aff(x, syms) for x in ('rsi', 'mod8(rsi)', 'mod4(rsi+3)'))
         self.assertEqual(amax(q, {}), 7)
         self.assertEqual(residue(n - q, 8, {}), 0)               # n - n mod 8 is a multiple of 8
         self.assertEqual(residue(n - q + 3, 8, {}), 3)
@@ -295,8 +297,115 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(and_symbolic(v, vconst(-4), 8, {}), Val(None, exact(n + (-1) - p)))
         self.assertIsNone(and_symbolic(v, vconst(-4), 4, {}))    # 32-bit: needs v to fit, unknown here
         self.assertIsNone(and_symbolic(v, vconst(5), 8, {}))
-        self.assertIsNone(and_symbolic(Val(None, exact(n.scale(2))), vconst(7), 8, {}))
+        self.assertEqual(and_symbolic(Val(None, exact(n.scale(2))), vconst(7), 8, {}),
+                         Val(None, exact(parse_aff('mod8(2*rsi)', syms))))
+        self.assertIsNone(and_symbolic(vconst(12), vconst(7), 8, {}))
         self.assertIsNone(and_symbolic(Val('rdi', exact(n)), vconst(7), 8, {}))
+
+    def test_inequality_facts(self):
+        """Path facts of the form `expression <= 0`, and what leq may conclude from them."""
+        from mcv.domain import Aff, Symbols, parse_aff, leq, add_fact, residue, constrain_le0
+        syms = Symbols(REGS)
+        n, i = parse_aff('rsi', syms), parse_aff('rdx', syms)
+        a = parse_aff('mod8(7*rdi)', syms)                       # (-rdi) mod 8
+        d1 = parse_aff('mod8(7*mod8(7*rdi)+rsi)', syms)          # (n - a) mod 8
+        r10 = n - a - d1                                         # n - a rounded down to a multiple of 8
+        e16 = 'mod16(15*mod8(7*mod8(7*rdi)+rsi)+15*mod8(7*rdi)+rsi)'
+        self.assertIn(e16, syms)
+        base = {'rsi': (1, 10 ** 9)}
+        self.assertFalse(leq(i, n, base))
+        env = add_fact(base, i - n)                              # i <= n
+        self.assertTrue(leq(i, n, env))
+        self.assertTrue(leq(i.scale(8), n.scale(8), env))
+        self.assertFalse(leq(i + 1, n, env))
+        self.assertFalse(leq(n, i, env))
+        self.assertIs(add_fact(env, i - n), env)                 # already there
+        self.assertIs(add_fact(env, Aff(-1)), env)               # trivially true: not stored
+        self.assertEqual(constrain_le0(i - n, base), env)        # a two-symbol constraint becomes a fact
+        self.assertIsNone(constrain_le0(Aff(1), base))
+        many = base
+        for k in range(10):
+            many = add_fact(many, i.scale(k + 2) - n)
+        self.assertEqual(len(many['<=']), 6)                     # bounded
+        # a new fact is rounded onto its residue class: n - n mod 8 >= 1 means >= 8
+        q = parse_aff('mod8(rsi)', syms)
+        self.assertEqual(add_fact(base, Aff(1) - n + q)['<='], (Aff(8) - n + q,))
+        # the GCC -O3 fill proof: with n >= a + 8 the rounded remainder is positive ...
+        env = add_fact(base, a + 8 - n)
+        self.assertTrue(leq(Aff(1), r10, env))
+        self.assertTrue(leq(Aff(8), r10, env))                   # ... hence at least 8
+        self.assertFalse(leq(Aff(9), r10, env))
+        self.assertFalse(leq(Aff(1), r10, base))
+        # ... and at least 16 once bit 3 is known clear, 8 (mod 16) once it is known set
+        self.assertTrue(leq(Aff(16), r10, dict(env, **{e16: (0, 0)})))
+        self.assertFalse(leq(Aff(16), r10, dict(env, **{e16: (8, 8)})))
+        self.assertFalse(leq(Aff(16), r10, env))
+        self.assertEqual(residue(r10, 16, {e16: (8, 8)}), 8)
+        self.assertEqual(residue(r10, 16, {e16: (0, 0)}), 0)
+        self.assertIsNone(residue(r10, 16, {}))
+        self.assertEqual(residue(r10, 8, {}), 0)
+        self.assertEqual(residue(n - parse_aff(e16, syms) - a - d1, 16, {}), 0)   # terms that only cancel together
+
+    def test_bit_tests(self):
+        from mcv.domain import Aff, Symbols, parse_aff, Val, exact, vconst, leq
+        from mcv.semantics import bit_test, refine_bits
+        syms = Symbols(REGS)
+        n = parse_aff('rsi', syms)
+        item = bit_test(Val(None, exact(n)), vconst(8), 1)
+        self.assertEqual(item[:3], ('bits', 'mod16(rsi)', 8))
+        env = {'rsi': (0, 1000)}
+        clear, set_ = refine_bits(env, item, True), refine_bits(env, item, False)
+        self.assertEqual(clear['mod16(rsi)'], (0, 7))
+        self.assertEqual(set_['mod16(rsi)'], (8, 15))
+        self.assertTrue(leq(Aff(8), n, set_))                    # n >= 0 and bit 3 set: n >= 8
+        self.assertFalse(leq(Aff(9), n, set_))
+        self.assertFalse(leq(Aff(1), n, clear))
+        self.assertNotIn('<=', refine_bits({'rsi': (-5, 1000)}, item, False))   # sign unknown: no bound on n
+        self.assertIsNone(refine_bits({'rsi': (0, 1000), 'mod16(rsi)': (0, 7)}, item, False))
+        r = n - parse_aff('mod8(rsi)', syms)                     # a multiple of 8: its low four bits are 0 or 8
+        item = bit_test(Val(None, exact(r)), vconst(8), 8)
+        self.assertEqual(refine_bits(env, item, False)[item[1]], (8, 8))
+        self.assertEqual(refine_bits(env, item, True)[item[1]], (0, 0))
+        self.assertIsNone(bit_test(vconst(12), vconst(8), 8))
+        self.assertIsNone(bit_test(Val(None, exact(n)), vconst(256), 8))
+        self.assertIsNone(bit_test(Val('rdi', exact(n)), vconst(8), 8))
+
+    def test_relational_hull_and_pointer_difference(self):
+        from mcv.domain import Aff, Symbols, parse_aff, Val, exact, vconst, vsub, add_fact
+        from mcv.semantics import hull
+        syms = Symbols(REGS)
+        n, i = parse_aff('rsi', syms), parse_aff('rdx', syms)
+        base = {'rsi': (1, 10 ** 9), 'rdx': (0, 2 * 10 ** 9)}
+        lt, ge = add_fact(base, i - n + 2), add_fact(base, n - 1 - i)   # i < n - 1  /  i >= n - 1
+        lo = Val(None, exact(i))
+        hi = Val(None, exact(n + (-1)))
+        self.assertEqual(hull(lo, hi, lt, ge).iv.hi, n + (-1))   # min(i, n-1): at most n-1
+        self.assertEqual(hull(hi, lo, ge, lt).iv.hi, n + (-1))
+        self.assertEqual(hull(hi, lo, lt, ge).iv.lo, n + (-1))   # max(i, n-1): at least n-1 ...
+        self.assertNotEqual(hull(hi, lo, lt, ge).iv.hi, n + (-1))   # ... and not at most
+        self.assertEqual(hull(vconst(3), vconst(9), {}, {}).iv[:2], (Aff(3), Aff(9)))
+        p = Val('rdi', exact(Aff(4)))
+        self.assertEqual(vsub(vconst(0), p), Val(None, exact(parse_aff('-rdi-4', syms))))
+        self.assertEqual(vsub(vconst(0), Val('stack', exact(Aff(-8)))), Val(None, exact(parse_aff('-rsp+8', syms))))
+
+    def test_expression_parser_is_total(self):
+        """Certificate text is untrusted: any string either parses or raises ValueError."""
+        from mcv.domain import Symbols, parse_aff
+        syms, rnd = Symbols(REGS), random.Random(9)
+        alphabet = ['rsi', 'rdi', 'mod8(', 'mod16(', 'mod3(', ')', '+', '-', '*', '7', '8', '0', ' ', 'x', '(', '%', '<=']
+        parsed = 0
+        for _ in range(20000):
+            text = ''.join(rnd.choice(alphabet) for _ in range(rnd.randint(1, 12)))
+            try:
+                e = parse_aff(text, syms)
+                parsed += 1
+                self.assertEqual(parse_aff(repr(e), syms), e)    # printing and re-reading is stable
+            except ValueError:
+                pass
+        self.assertGreater(parsed, 500)
+        for bad in ('rsi rdi', '2**rsi', '*rsi', 'rsi*2', '2*', '--rsi', 'rsi+', '(rsi)', '1e3', 'rsi/2', '0x10', '2*3'):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_aff(bad, syms)
 
     def test_strided_entailment_and_exclusion(self):
         from mcv.domain import Aff, iv, exact, iv_entails
@@ -354,6 +463,43 @@ class GoodTest(unittest.TestCase):
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
+class PairTest(unittest.TestCase):
+    """extra.s: hand-written safe functions next to near-identical unsafe ones."""
+
+    def setUp(self):
+        self.elf = build('extra', ['extra.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'extra.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertGreater(len(results), 12)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+
+    def test_against_the_emulator(self):
+        by_addr = {f.addr: f for f in self.funcs.values()}
+        for name in self.contracts:
+            faults = 0
+            for seed in range(60):
+                cpu, mem, _, _ = make_run(self.contracts, self.funcs, name, random.Random(seed), small=40)
+                try:
+                    if name.startswith('ok_'):
+                        run_checked(by_addr, self.callees, self.funcs[name].addr, cpu, mem)
+                    else:
+                        run_concrete(by_addr, self.funcs[name].addr, cpu, mem)
+                except Fault:
+                    faults += 1
+            if name.startswith('ok_'):
+                self.assertEqual(faults, 0, name)
+            else:
+                self.assertGreater(faults, 0, '%s never went wrong in 60 runs' % name)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
 class BadTest(unittest.TestCase):
     def test_unsafe_code_is_rejected(self):
         contracts, funcs, callees = load(bad_elf(), 'bad.json')
@@ -369,7 +515,7 @@ def mutate(cert, rnd):
     """A randomly damaged copy of a certificate."""
     cert = copy.deepcopy(cert)
     junk = [0, 1, -1, 8, 4096, -(1 << 63), 1 << 70, None, True, 1.5, [], {}, 'rsi', 'rdi', 'stack', '4*rsi-4',
-            'rsi+1', '8*rsi', 'nonsense', '', [2, 0], [2, 1], ['rdi', 0, 'rsi-2', 2, 'rsi'], 'rsi_8_0', 'rsi-rsi_8_0-8', 'rsi_3_0', 'rsi_8_9', 'rsi_08_0', 'x_8_0', [None, None, None, 1], [None, 0, 0, 0], ['rdi', 0, 0, 0],
+            'rsi+1', '8*rsi', 'nonsense', '', [2, 0], [2, 1], ['rdi', 0, 'rsi-2', 2, 'rsi'], 'mod8(rsi)', 'rsi-mod8(rsi)-8', 'mod3(rsi)', ['-rsi+8'], ['rdx-rsi'], 'mod8(7*rdi)', 'mod8(rsi', 'rsi_8_9', 'mod08(rsi)', 'x_8_0', [None, None, None, 1], [None, 0, 0, 0], ['rdi', 0, 0, 0],
             ['rdi', 0, '8*rsi-8', 8], ['stack', 0, 0, 0], [None, 'rsi', 'rsi', 0]]
     for _ in range(rnd.randint(1, 3)):
         node, path = cert, []
@@ -386,7 +532,7 @@ def mutate(cert, rnd):
         elif op < 0.4 and isinstance(parent[key], int) and not isinstance(parent[key], bool):
             parent[key] += rnd.choice((-8, -4, -1, 1, 4, 8))
         elif op < 0.5 and isinstance(parent, dict):
-            parent[rnd.choice(['0', '5', '-8', 'rax', 'rsp', 'regs', 'env', 'stack', '99999', 'rsi%', 'rsi'])] = rnd.choice(junk)
+            parent[rnd.choice(['0', '5', '-8', 'rax', 'rsp', 'regs', 'env', 'stack', '99999', 'rsi%', 'rsi', '<=', 'mod8(rsi)'])] = rnd.choice(junk)
         else:
             parent[key] = rnd.choice(junk)
     return cert
@@ -420,9 +566,9 @@ class TamperTest(unittest.TestCase):
         pool += [['rdi', lo, hi, st] for lo in (0, 4, 8) for hi in his for st in (1, 4, 8)]
         pool += [['stack', 0, 0, 0], ['stack', -8, -8, 0], ['rdi', 0, 'rsi-2', 2, 'rsi'], ['rdi', 0, 'rsi-1', 2, 'rsi+1'],
                  ['rdi', 8, '8*rsi-16', 16, '8*rsi'], [None, 0, 'rsi-2', 2, 'rsi'],
-                 [None, 0, 'rsi-rsi_4_0-4', 4, 0], [None, 0, 'rsi-4', 4, 0], [None, 0, 'rsi-rsi_8_0-4', 4, 0],
-                 ['rdi', 0, '8*rsi-8*rsi_4_0', 8, 0], ['rdi', 0, '8*rsi-8*rsi_8_0', 8, 0],
-                 [None, 'rsi_4_0', 'rsi_4_0', 0], [None, 0, 'rsi_4_0-1', 1], [None, 0, 'rsi_8_0-1', 1]]
+                 [None, 0, 'rsi-mod4(rsi)-4', 4, 0], [None, 0, 'rsi-4', 4, 0], [None, 0, 'rsi-mod8(rsi)-4', 4, 0],
+                 ['rdi', 0, '8*rsi-8*mod4(rsi)', 8, 0], ['rdi', 0, '8*rsi-8*mod8(rsi)', 8, 0],
+                 [None, 'mod4(rsi)', 'mod4(rsi)', 0], [None, 0, 'mod4(rsi)-1', 1], [None, 0, 'mod8(rsi)-1', 1]]
         tried = 0
         for name, c in cert.items():
             for point in c['points']:
@@ -434,6 +580,26 @@ class TamperTest(unittest.TestCase):
                         with self.assertRaises(Reject, msg='%s@%s %s=%s' % (name, point, reg, v)):
                             verify_function(funcs[name], contracts[name], callees, forged)
         self.assertGreater(tried, 5000)
+
+    def test_forged_inequality_facts_are_refuted(self):
+        """A certificate may not simply assert the inequality unsafe code would need."""
+        facts = ['-rsi+8', '-rsi+16', 'rdx-rsi+1', 'rcx-rsi+1', 'mod8(7*rdi)-rsi+8', '-rsi+mod8(rsi)+8', 'rsi', '1',
+                 '8*rdx-8*rsi+8', 'rax-rsi+1', '-rdi']
+        tried = 0
+        for elf, spec in ((bad_elf(), 'bad.json'), (build('extra', ['extra.s'], ['gcc']), 'extra.json')):
+            contracts, funcs, callees = load(elf, spec)
+            cert = certify_all(contracts, funcs, callees)['functions']
+            for name, c in cert.items():
+                if name == 'first8' or name.startswith('ok_'):
+                    continue
+                for point in c['points']:
+                    for k in range(len(facts)):
+                        forged = copy.deepcopy(c)
+                        forged['points'][point].setdefault('env', {})['<='] = facts[k:k + 2]
+                        tried += 1
+                        with self.assertRaises(Reject, msg='%s@%s %s' % (name, point, facts[k:k + 2])):
+                            verify_function(funcs[name], contracts[name], callees, forged)
+        self.assertGreater(tried, 250)
 
     def test_forged_parity_fact_is_refuted(self):
         """A certificate may not simply assert that the length is even."""
@@ -471,14 +637,14 @@ def make_run(contracts, funcs, name, rnd, small=24):
     ints = {r: rnd.randint(lo, min(hi, max(lo, small))) for r, (lo, hi) in c.ints.items()}
     for r, v in ints.items():
         cpu.r[REGS.index(r)] = v & M64
-    bufs, base = {}, 0x10000000
+    bufs, base = {}, 0x10000000 + rnd.randrange(16)  # any alignment
     for r, (size, writable) in c.regions.items():
         n = size.c + sum(k * ints[s] for s, k in size.t)
         data = bytes(rnd.getrandbits(8) for _ in range(n))
         mem.add(base, data, writable)
         cpu.r[REGS.index(r)] = base
         bufs[r] = (base, data)
-        base += 0x100000  # unmapped gap after every buffer
+        base += 0x100000 + rnd.randrange(16)  # unmapped gap after every buffer
     top = 0x7fff0000
     mem.add(top - c.frame, bytes(c.frame) + SENTINEL.to_bytes(8, 'little'), True)  # exactly the frame + return address
     cpu.r[RSP] = top

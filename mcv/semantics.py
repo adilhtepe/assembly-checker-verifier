@@ -14,7 +14,7 @@ Policy enforced here, per instruction:
 from .domain import (Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
-                     derived, dsym, srange,
+                     derived, dsym, srange, residue, add_fact, _set_range, MAX_NAME,
                      lo_ge, hi_le)
 from .x86 import REGS, RAX, RCX, RDX, RSP, RBP
 
@@ -72,7 +72,12 @@ def initial_state(contract):
 
 def entails(s, i):
     """None if every machine state described by s is described by i, else a reason."""
-    for sym, (lo, hi) in i.env.items():
+    for sym, val in i.env.items():
+        if sym == '<=':  # inequality facts: each must follow from what s knows
+            if not all(leq(f, Aff(0), s.env) for f in val):
+                return 'an inequality fact'
+            continue
+        lo, hi = val
         if sym.endswith('%'):  # congruence: here lo is the modulus, hi the remainder
             m, r = s.env.get(sym, (1, 0))
             if m % lo or r % lo != hi:
@@ -171,7 +176,7 @@ def access(st, cx, a, size, write):
     if write and not writable:
         cx.fail('write to read-only region %s' % a.reg)
         return 'bad'
-    if amin(i.lo, env) < 0 or not leq(i.hi + size, rsize, env):
+    if not leq(Aff(0), i.lo, env) or not leq(i.hi + size, rsize, env):
         cx.fail('access may be outside region %s' % a.reg)
         return 'bad'
     return 'region'
@@ -242,32 +247,69 @@ def signed_ok(v, w, env):
     return v.reg is None and within(v.iv, -h, h - 1, env)
 
 
-def hull(a, b, env):
-    """A value covering both a and b."""
+def hull(a, b, ea, eb):
+    """A value covering a (which holds under env ea) and b (under eb)."""
     if a == b:
         return a
     if a.reg != b.reg:
         return TOP
     x, y = a.iv, b.iv
-    lo = x.lo if lo_ge(y.lo, x.lo, env) else y.lo if lo_ge(x.lo, y.lo, env) else None
-    hi = x.hi if hi_le(y.hi, x.hi, env) else y.hi if hi_le(x.hi, y.hi, env) else None
-    return Val(a.reg, iv(lo, hi))
+
+    def bound(p, q, upper):
+        le = hi_le if upper else lo_ge
+        ok = [c for c, other, env in ((p, q, eb), (q, p, ea)) if c is None or le(other, c, env)]
+        if ok:  # a relational bound is worth more than a constant one; then the tighter one
+            tight = (lambda c, e: -amax(c, e)) if upper else amin
+            return max(ok, key=lambda c: (-1, 0) if c is None else (len(c.t), min(tight(c, ea), tight(c, eb))))
+        return Aff(max(amax(p, ea), amax(q, eb)) if upper else min(amin(p, ea), amin(q, eb)))
+    return Val(a.reg, iv(bound(x.lo, y.lo, False), bound(x.hi, y.hi, True)))
 
 
 def and_symbolic(v, mask, w, env):
-    """v & mask as an exact value, when v is sym + d and the mask keeps or clears the low k bits."""
+    """v & mask as an exact value, when v is a known expression and the mask keeps or clears the low k bits."""
     c, e = const_of(mask), v.iv.lo
-    if c is None or v.reg is not None or v.iv.st != 0 or len(e.t) != 1 or e.t[0][1] != 1 or derived(e.t[0][0]):
+    if c is None or v.reg is not None or v.iv.st != 0 or not e.t:
         return None
-    mk, s = c % (1 << (8 * w)), e.t[0][0]
+    mk = c % (1 << (8 * w))
     for m, low in ((mk + 1, True), ((1 << (8 * w)) - mk, False)):
         if 2 <= m <= 1 << 32 and m & (m - 1) == 0:
-            rem = Aff.of(0, {dsym(s, m, e.c): 1})  # (s + d) mod m: the low bits of the machine word
+            name = dsym(e, m)  # e mod m: the low bits of the machine word
+            if len(name) > MAX_NAME:
+                return None
+            rem = Aff.of(0, {name: 1})
             if low:
                 return Val(None, exact(rem))
             if w == 8 or unsigned_ok(v, w, env):
                 return Val(None, exact(e - rem))
     return None
+
+
+def bit_test(v, mask, w):
+    """Flag annotation for `v & mask`, when v is a known expression: which remainder symbol decides it."""
+    c, e = const_of(mask), v.iv.lo
+    if c is None or v.reg is not None or v.iv.st != 0 or not e.t:
+        return None
+    mk = c % (1 << (8 * w))
+    m = 1 << mk.bit_length()
+    if not 0 < mk < 256 or len(dsym(e, m)) > MAX_NAME:
+        return None
+    return ('bits', dsym(e, m), mk, e)
+
+
+def refine_bits(env, item, zero):
+    """Assume (e & mask == 0) == zero, where item describes e mod m. Returns env or None."""
+    _, name, mask, e = item
+    expr, m = derived(name)
+    lo, hi = srange(name, env)
+    known = [(mm, residue(expr, mm, env)) for mm in (1 << i for i in range(1, m.bit_length() - 1))]
+    ok = [x for x in range(lo, hi + 1) if ((x & mask) == 0) == zero
+          and all(r is None or x % mm == r for mm, r in known)]
+    if not ok:
+        return None
+    env = _set_range(env, name, ok[0], ok[-1])
+    if env is not None and ok[0] > 0 and leq(Aff(0), e, env):
+        env = add_fact(env, Aff(ok[0]) - e)  # e >= 0, so e >= e mod m >= ok[0]
+    return env
 
 
 def alu(m, a, b, w, same, env):
@@ -300,16 +342,22 @@ def and_parity(v, mask, w):
     """
     c = const_of(mask)
     e = v.iv.lo
-    if c is None or v.reg is not None or v.iv.st != 0 or len(e.t) != 1:
+    if c is None or v.reg is not None or v.iv.st != 0 or len(e.t) != 1 or derived(e.t[0][0]):
         return None
     mk, (s, k), d = c % (1 << (8 * w)), e.t[0], e.c
     if mk and mk & (mk + 1) == 0 and k == 1:  # low mask 2**j - 1
         m = mk + 1
-        return (s, (m, -d % m), (2, (1 - d) % 2) if m == 2 else None)
+        return ('mod', s, (m, -d % m), (2, (1 - d) % 2) if m == 2 else None)
     if mk and mk & (mk - 1) == 0 and k == mk and d % mk == 0:  # single bit of a multiple of that bit
         q = d // mk
-        return (s, (2, -q % 2), (2, (1 - q) % 2))
+        return ('mod', s, (2, -q % 2), (2, (1 - q) % 2))
     return None
+
+
+def bit_flags(a, b, w):
+    """Annotations for the flags of `a & b`: what a zero or non-zero result says about symbols."""
+    items = [f(x, y, w) for f in (and_parity, bit_test) for x, y in ((a, b), (b, a))]
+    return tuple(i for i in items if i is not None)
 
 
 # ---------------------------------------------------------------- branches
@@ -321,7 +369,7 @@ REL = {2: 'ltu', 3: 'geu', 4: 'eq', 5: 'ne', 6: 'leu', 7: 'gtu',
 def _in_region(cx, reg, i, env):
     if reg == STACK:
         return within(i, -cx.frame, 0, env)
-    return i.lo is not None and i.hi is not None and amin(i.lo, env) >= 0 and leq(i.hi, cx.regions[reg][0], env)
+    return i.lo is not None and i.hi is not None and leq(Aff(0), i.lo, env) and leq(i.hi, cx.regions[reg][0], env)
 
 
 def refine(st, cx, cc):
@@ -331,13 +379,15 @@ def refine(st, cx, cc):
     if f is None or rel is None:
         return st
     w, ra, va, rb, vb, kind, par = f
-    if par is not None and rel in ('eq', 'ne'):
-        fact = par[1] if rel == 'eq' else par[2]
-        if fact is not None:
-            env = constrain_mod(st.env, par[0], fact[0], fact[1])
-            if env is None:
-                return None
-            st.env = env
+    for item in (par or ()) if rel in ('eq', 'ne') else ():
+        if item[0] == 'mod':
+            fact = item[2] if rel == 'eq' else item[3]
+            env = constrain_mod(st.env, item[1], fact[0], fact[1]) if fact is not None else st.env
+        else:
+            env = refine_bits(st.env, item, rel == 'eq')
+        if env is None:
+            return None
+        st.env = env
     if rel in ('s', 'ns'):
         if const_of(vb) != 0:
             return st
@@ -398,9 +448,15 @@ def refine(st, cx, cc):
     else:  # ne
         A2, B2 = A, B
         if A.st == 0 and B.st == 0:
-            env = constrain_ne0(A.lo - B.lo, env)
+            e = A.lo - B.lo
+            env = constrain_ne0(e, env)
             if env is None:
                 return None
+            if len(e.t) > 1:  # e != 0 and of known sign: it is at least one away from zero
+                if leq(Aff(0), e, env):
+                    env = add_fact(env, Aff(1) - e)
+                elif leq(e, Aff(0), env):
+                    env = add_fact(env, e + 1)
         elif B.st == 0:
             A2 = _exclude(A, B.lo, env)
         elif A.st == 0:
@@ -536,7 +592,7 @@ def step(ins, st, cx):
             st.flags = (w, regof(ops[0]), a, None, ZERO, 'cmp', None)
         else:  # flags describe a & b, which is not stored anywhere
             r = fit(alu('and', a, b, w, False, env), w, env)
-            st.flags = (w, None, r, None, ZERO, 'cmp', and_parity(a, b, w) or and_parity(b, a, w))
+            st.flags = (w, None, r, None, ZERO, 'cmp', bit_flags(a, b, w))
         return nxt
     if m in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'inc', 'dec', 'neg'):
         a, par = read(st, cx, ops[0]), None
@@ -548,7 +604,7 @@ def step(ins, st, cx):
             b = read(st, cx, ops[1])
             r = alu(m, a, b, w, ops[0] == ops[1] and ops[0][0] == 'r', env)
             if m == 'and' and ops[0] != ops[1]:
-                par = and_parity(a, b, w) or and_parity(b, a, w)
+                par = bit_flags(a, b, w)
         r = fit(r, w, env)
         write(st, cx, ops[0], r, w)
         if m in ('adc', 'sbb'):
@@ -634,7 +690,7 @@ def step(ins, st, cx):
             vals.append(skipped.regs[ops[0][1]])
         if not vals:
             return []
-        r = vals[0] if len(vals) == 1 else hull(vals[0], vals[1], env)
+        r = vals[0] if len(vals) == 1 else hull(vals[0], vals[1], taken.env, skipped.env)
         write(st, cx, ops[0], r, w)
         return nxt
     if m == 'set':

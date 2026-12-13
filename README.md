@@ -9,7 +9,7 @@ It follows the proof-carrying-code split:
 | Part | Role | Trusted? |
 |---|---|---|
 | `mcv/analyzer.py` | Infers loop invariants and writes a **certificate**. Slow, heuristic. | No |
-| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 1,300 lines) |
+| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 1,500 lines) |
 
 A wrong, stale or malicious certificate can only make the verifier say
 "REJECT". That is what makes checking both reliable (small trusted core, no
@@ -88,10 +88,13 @@ values of registers, e.g. "pointer into region `rdi`, offset in `[0, 4*rsi-4]`,
 multiple of 4". Strides may be anchored to a symbol ("offset has the same
 parity as `rsi`"), and paths carry congruence facts about entry values learned
 from bit tests such as `and esi, 1`; together these cover loops the compiler
-unrolled by two. For wider unrolling the domain names the remainder itself:
-`rsi_8_0` stands for `rsi mod 8`, so `and rsi, -8` yields exactly
-`rsi - rsi_8_0`, known to be a multiple of 8, and comparisons round bounds onto
-that residue class. A certificate maps code offsets (every jump target) to such an
+unrolled by two. For wider unrolling and for alignment code the domain names
+remainders: `mod8(rsi)` stands for `rsi mod 8`, and the expression inside may
+be any affine one, so `and rsi, -8` yields exactly `rsi - mod8(rsi)`, known to
+be a multiple of 8, and comparisons round bounds onto that residue class. Paths
+also carry a few inequality facts between symbols ("`rdx - rsi <= 0`") learned
+from comparisons and bit tests, which the comparison may use once each.
+A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
 reaches another certified offset checks that the current state implies the
@@ -110,7 +113,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 19 tests in about a minute and a half:
+`python3 -m unittest discover -s tests` runs 26 tests in about two minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -123,23 +126,27 @@ invariant stored there. By induction every reachable state is covered.
   instruction, and no branch the abstraction calls impossible may be taken.
 - **Safe code is accepted.** 11 C functions × 9 compiler configurations
   (gcc at `-O1`, `-O2`, `-Os`, `-O3`; clang at `-O1`, `-O2`, `-Os`, `-O3`,
-  with and without loop unrolling): 98 of 99 certify and verify. The miss is
-  listed under limits. Each verified function is also run in the
+  with and without loop unrolling): all 99 certify and verify. Each verified function is also run in the
   interpreter on random inputs with only the contract's memory mapped, in
   lockstep with the abstract semantics, and its result compared with the C
   source.
-- **Unsafe code is rejected.** 31 functions (off-by-one loops, signed or 32-bit
+- **Safe and unsafe twins.** `tests/programs/extra.s` holds hand-written safe
+  functions next to near-identical unsafe ones (wrong bit tested, rounding to 4
+  instead of 8, one element too far, …): each safe one verifies and runs clean
+  in the interpreter, each unsafe one is rejected and faults when run.
+- **Unsafe code is rejected.** 31 more functions (off-by-one loops, signed or 32-bit
   bounds checks, stale flags, return-address overwrite, hidden instructions
   reached by jumping into an immediate, bad calls, unrolled loops with a missing
   or inverted parity check or a wrong remainder count, …) are rejected with the
   analyzer's certificate, with 150 randomly damaged certificates each, and with
   thousands of "wishful" certificates that assert exactly the false invariant
-  the code would need.
+  or inequality fact the code would need. Certificate text is parsed by a
+  small recursive parser that is fuzzed with 20,000 random strings.
 
-The suite itself is checked by injecting 38 deliberate bugs into the trusted
-modules, one at a time (`python3 tests/mutants.py`, a few minutes): all 38
-make at least one test fail. Earlier versions of the suite missed some, which
-is why the fuzzer, the wishful-certificate test and the domain unit tests exist.
+The suite itself is checked by injecting 57 deliberate bugs into the trusted
+modules, one at a time (`python3 tests/mutants.py`): all 57 make at least one
+test fail. Earlier versions of the suite missed some, which is why the fuzzer,
+the wishful-certificate tests, the twins and the domain unit tests exist.
 
 ## Limits
 
@@ -152,15 +159,15 @@ is why the fuzzer, the wishful-certificate test and the domain unit tests exist.
 - **32-bit arguments.** Contracts describe whole 64-bit registers; `int`
   parameters (upper half undefined by the ABI) cannot be given a range yet.
 - **Analyzer incompleteness.** Unrolled loops with a power-of-two step and a
-  remainder loop are handled. Relations between two loop variables are not
-  inferred, and loops outside the shapes in the test set may still be rejected
-  although safe. One case in the test set: GCC `-O3` compiles `fill` into
-  byte writes up to 8-byte alignment followed by 8-byte writes, and proving
-  that needs inequality facts relating several quantities, which the domain
-  cannot hold.
-- **Cost.** In Python the verifier checks about 8,000 instructions per second
-  on the test set and is roughly 3× faster than inference. Certificates are
-  verbose JSON, about 10× the size of the code they cover.
+  remainder loop, and fills that first align the pointer, are handled.
+  Relations between two loop variables are not inferred, and loops outside the
+  shapes in the test set may still be rejected although safe.
+- **Proof search is shallow by design.** The trusted comparison uses each
+  inequality fact at most once and keeps at most six per path; proofs needing
+  two facts combined are out of reach.
+- **Cost.** In Python the verifier checks about 7,000 instructions per second
+  on the test set and is roughly 2× faster than inference. Certificates are
+  verbose JSON, about 11× the size of the code they cover.
 
 ## Layout
 

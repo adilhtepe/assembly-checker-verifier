@@ -25,11 +25,8 @@ CONFIGS = {
 }
 
 # Safe functions the analyzer cannot yet certify (the verifier rejects them: a
-# false alarm, never a soundness problem).
-# GCC -O3 fill: writes bytes until the pointer is 8-aligned, then eight bytes at a
-# time. The proof needs facts relating several quantities by inequality ("the
-# rounded-down remaining length is at least 8"), which the domain cannot hold.
-KNOWN_GAPS = {('gcc-O3', 'fill')}
+# false alarm, never a soundness problem). Currently none.
+KNOWN_GAPS = set()
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')
 

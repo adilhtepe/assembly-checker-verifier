@@ -208,8 +208,8 @@ class Syms(dict):
     """Entry values of the registers; derived symbols are computed on demand."""
 
     def __missing__(self, name):
-        base, m, off = derived(name)
-        return (self[base] + off) % m
+        expr, m = derived(name)
+        return _eval(expr, self) % m
 
 
 def _eval(e, syms):
@@ -271,7 +271,13 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None):
         for i in range(16):
             if not contains(st.regs[i], cpu.r[i], bases, syms):
                 raise SoundnessBug('%r: %s = %#x is outside %r' % (ins, REGS[i], cpu.r[i], st.regs[i]))
-        for s, (lo, hi) in st.env.items():
+        for s, val in st.env.items():
+            if s == '<=':
+                for f in val:
+                    if _eval(f, syms) > 0:
+                        raise SoundnessBug('%r: fact %r <= 0 is false' % (ins, f))
+                continue
+            lo, hi = val
             if s.endswith('%'):
                 if syms[s[:-1]] % lo != hi:
                     raise SoundnessBug('%r: symbol %s = %d is not %d mod %d' % (ins, s[:-1], syms[s[:-1]], hi, lo))

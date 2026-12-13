@@ -3,10 +3,12 @@
 TRUSTED. Everything here must be sound; nothing here needs to be clever.
 
 A symbol is the signed 64-bit value a register held at function entry ("rsi").
-A derived symbol "rsi_8_3" names (rsi + 3) mod 8, also a function of the entry
-state alone; it always lies in [0, 7] and rsi + 3 == rsi_8_3 (mod 8).
-`env` maps symbols to integer ranges known to hold on the current path; the key
-sym + '%' maps to (m, r), meaning sym == r (mod m).
+A derived symbol "mod8(rsi+3)" names (rsi + 3) mod 8, also a function of the
+entry state alone; it always lies in [0, 7]. The expression inside may use any
+symbols, derived ones included.
+`env` maps symbols to integer ranges known to hold on the current path. Two
+other kinds of key hold path facts: sym + '%' maps to (m, r), meaning
+sym == r (mod m); '<=' maps to a tuple of expressions each known to be <= 0.
 
 Val(reg, iv) describes a 64-bit machine word w:
   reg is None : w == v (mod 2**64) for some integer v in iv
@@ -22,21 +24,28 @@ FULL = (-(1 << 63), (1 << 63) - 1)
 
 
 _DERIVED = {}
+MAX_NAME = 120
+
+
+class _Any:
+    def __contains__(self, name):
+        return True
 
 
 def derived(s):
-    """(base, modulus, offset) for a derived symbol name, else None."""
-    if '_' not in s:
+    """(expression, modulus) for a derived symbol name, else None."""
+    if not s.startswith('mod'):
         return None
     d = _DERIVED.get(s)
     if d is None:
-        base, m, off = s.split('_')
-        d = _DERIVED[s] = (base, int(m), int(off))
+        m, inner = s[3:-1].split('(', 1)
+        d = _DERIVED[s] = (parse_aff(inner, _Any()), int(m))
     return d
 
 
-def dsym(base, m, off):
-    return '%s_%d_%d' % (base, m, off % m)
+def dsym(e, m):
+    """The canonical name of e mod m."""
+    return 'mod%d(%r)' % (m, Aff.of(e.c % m, {s: k % m for s, k in e.t}))
 
 
 def srange(s, env):
@@ -57,11 +66,17 @@ class Symbols:
     def __contains__(self, name):
         if name in self.bases:
             return True
-        m = re.fullmatch(r'([a-z0-9]+)_(\d{1,10})_(\d{1,10})', name)
-        if not m or m.group(1) not in self.bases:
+        m = re.fullmatch(r'mod(\d{1,10})\((.+)\)', name)
+        if not m or len(name) > MAX_NAME:
             return False
-        mod, off = int(m.group(2)), int(m.group(3))
-        return 2 <= mod <= 1 << 32 and mod & (mod - 1) == 0 and off < mod and dsym(m.group(1), mod, off) == name
+        mod = int(m.group(1))
+        if not (2 <= mod <= 1 << 32 and mod & (mod - 1) == 0):
+            return False
+        try:
+            inner = parse_aff(m.group(2), self)
+        except ValueError:
+            return False
+        return bool(inner.t) and dsym(inner, mod) == name  # only the canonical spelling
 
 
 class Aff:
@@ -116,32 +131,48 @@ class Aff:
         return self.c if not self.t else repr(self)
 
 
-_TERM = re.compile(r'\s*([+-]?)\s*(\d+)?\s*\*?\s*([a-z]\w*)?')
-
-
 def parse_aff(x, symbols):
-    """Parse an int or a string such as '4*rsi-4'. Raises ValueError on anything else."""
+    """Parse an int or a string such as '4*rsi-mod8(rsi)-4'. Raises ValueError on anything else."""
     if isinstance(x, bool):
         raise ValueError('bad expression')
     if isinstance(x, int):
         return Aff(x)
-    if not isinstance(x, str) or not x.strip() or len(x) > 200:
+    if not isinstance(x, str) or not x.strip() or len(x) > 400:
         raise ValueError('bad expression')
     s, pos, c, t = x.strip(), 0, 0, {}
     while pos < len(s):
-        m = _TERM.match(s, pos)
-        if not m or m.end() == pos or (m.group(2) is None and m.group(3) is None):
+        sign = 1
+        if s[pos] in '+-':
+            sign = -1 if s[pos] == '-' else 1
+            pos += 1
+        elif pos:
             raise ValueError('bad expression %r' % x)
-        if pos and not m.group(1):
-            raise ValueError('bad expression %r' % x)
-        k = (-1 if m.group(1) == '-' else 1) * (int(m.group(2)) if m.group(2) else 1)
-        if m.group(3):
-            if m.group(3) not in symbols:
-                raise ValueError('unknown symbol %r' % m.group(3))
-            t[m.group(3)] = t.get(m.group(3), 0) + k
-        else:
-            c += k
-        pos = m.end()
+        m = re.compile(r'\d{1,25}').match(s, pos)
+        k = int(m.group()) if m else 1
+        pos = m.end() if m else pos
+        if m and s[pos:pos + 1] == '*':
+            pos += 1
+        m2 = re.compile(r'[a-z][a-z0-9]*').match(s, pos)
+        if not m2:
+            if not m or s[pos - 1] == '*':
+                raise ValueError('bad expression %r' % x)
+            c += sign * k
+            continue
+        end = m2.end()
+        if s[end:end + 1] == '(':  # derived symbol: take everything up to the matching parenthesis
+            depth = 0
+            for end in range(end, len(s)):
+                depth += (s[end] == '(') - (s[end] == ')')
+                if depth == 0:
+                    break
+            else:
+                raise ValueError('bad expression %r' % x)
+            end += 1
+        name = s[pos:end]
+        if name not in symbols:
+            raise ValueError('unknown symbol %r' % name)
+        t[name] = t.get(name, 0) + sign * k
+        pos = end
     return Aff.of(c, t)
 
 
@@ -161,44 +192,87 @@ def amax(e, env):
     return v
 
 
-def residue(e, m, env):
-    """r such that e == r (mod m) for every valuation allowed by env, or None if unknown."""
-    terms, c = dict(e.t), e.c
-    for s, k in e.t:
-        if k % m == 0 or derived(s):
+def _residue(e, m, env):
+    c, terms, work = e.c, {}, list(e.t)
+    while work:
+        s, k = work.pop()
+        if k % m == 0:
             continue
-        del terms[s]
-        for t in e.t:  # s + off == t (mod mt), where t = (s + off) mod mt is itself in e
-            d = derived(t[0])
-            if d and d[0] == s and (k * d[1]) % m == 0:
-                terms[t[0]] += k
-                c -= k * d[2]
-                break
-        else:
-            ms, rs = env.get(s + '%', (0, 0))
+        d = derived(s)
+        if d is None:
+            terms[s] = terms.get(s, 0) + k
+            continue
+        r = env.get(s)
+        if r is not None and r[0] == r[1]:  # value known on this path
+            c += k * r[0]
+        elif (k * d[1]) % m:  # cannot be rewritten; it may still cancel against other terms
+            terms[s] = terms.get(s, 0) + k
+        else:  # s == its defining expression (mod d[1]), so k*s == k*expression (mod k*d[1])
+            c += k * d[0].c
+            work.extend((s2, k * k2) for s2, k2 in d[0].t)
+    for s, k in terms.items():
+        if k % m:
+            ms, rs = (0, 0) if derived(s) else env.get(s + '%', (0, 0))
             if not ms or (k * ms) % m:
                 return None
             c += k * rs
-    if any(k % m for k in terms.values()):
-        return None
     return c % m
+
+
+def _known_residues(env):
+    """[(expression, value, modulus)]: derived symbols whose value is known on this path."""
+    return [(derived(s)[0], r[0], derived(s)[1]) for s, r in env.items()
+            if s.startswith('mod') and not s.endswith('%') and r[0] == r[1]]
+
+
+def residue(e, m, env):
+    """r such that e == r (mod m) for every valuation allowed by env, or None if unknown."""
+    r = _residue(e, m, env)
+    if r is None:
+        for expr, value, mod in _known_residues(env):  # expr == value (mod mod): add or subtract it once
+            if mod % m == 0:
+                for x in (e + expr + (-value), e - expr + value):
+                    r = _residue(x, m, env)
+                    if r is not None:
+                        return r
+    return r
 
 
 def leq(a, b, env):
     """True only if a <= b for every symbol valuation allowed by env."""
     d = a - b
-    mx = amax(d, env)
-    if mx <= 0:
+    ub = amax(d, env)
+    for f in env.get('<=', ()) if ub > 0 else ():  # f <= 0, so d <= d - f
+        ub = min(ub, amax(d - f, env))
+    if ub <= 0:
         return True
     g = gcd(d.c, *(k for _, k in d.t))
     if g > 1:  # d <= 0 exactly when d / g <= 0, and the smaller expression rounds better
-        d = Aff(d.c // g, tuple((s, k // g) for s, k in d.t))
-        mx = amax(d, env)
-    for m in {derived(s)[1] for s, _ in d.t if derived(s)}:
-        r = residue(d, m, env)  # d <= mx and d == r (mod m): round mx down onto that class
-        if r is not None and mx - (mx - r) % m <= 0:
+        d, ub = Aff(d.c // g, tuple((s, k // g) for s, k in d.t)), ub // g
+        for f in env.get('<=', ()):
+            ub = min(ub, amax(d - f, env))
+        if ub <= 0:
+            return True
+    mods = {derived(s)[1] for s, _ in d.t if derived(s)} | {mod for _, _, mod in _known_residues(env)}
+    for m in mods:
+        r = residue(d, m, env)  # d <= ub and d == r (mod m): round ub down onto that class
+        if r is not None and ub - (ub - r) % m <= 0:
             return True
     return False
+
+
+def add_fact(env, f):
+    """Record that f <= 0 holds on this path."""
+    for m in {derived(s)[1] for s, _ in f.t if derived(s)}:
+        r = residue(f, m, env)
+        if r:  # f <= 0 and f == r (mod m): f is at most the largest such value, r - m
+            f = f + (m - r)
+    facts = env.get('<=', ())
+    if amax(f, env) <= 0 or f in facts or len(facts) >= 6:
+        return env
+    env = dict(env)
+    env['<='] = facts + (f,)
+    return env
 
 
 Interval = namedtuple('Interval', 'lo hi st an')
@@ -251,7 +325,7 @@ def const_of(v):
 
 
 def within(i, lo, hi, env):
-    return i.lo is not None and i.hi is not None and amin(i.lo, env) >= lo and amax(i.hi, env) <= hi
+    return i.lo is not None and i.hi is not None and leq(Aff(lo), i.lo, env) and leq(i.hi, Aff(hi), env)
 
 
 def empty(i, env):
@@ -302,6 +376,9 @@ def vsub(a, b):
         return Val(a.reg, iv_add(a.iv, iv_neg(b.iv)))
     if a.reg == b.reg:
         return Val(None, iv_add(a.iv, iv_neg(b.iv)))
+    if a.reg is None:  # number minus pointer: the region's base is the entry value of its register
+        base = Aff.of(0, {'rsp' if b.reg == 'stack' else b.reg: -1})
+        return Val(None, iv_add(iv_add(a.iv, iv_neg(b.iv)), exact(base)))
     return TOP
 
 
@@ -368,8 +445,10 @@ def constrain_le0(e, env):
     """Assume e <= 0. Returns a refined env, or None if that is impossible."""
     if amin(e, env) > 0:
         return None
-    if amax(e, env) <= 0 or len(e.t) != 1:
+    if amax(e, env) <= 0:
         return env
+    if len(e.t) != 1:
+        return add_fact(env, e)
     (s, k), (lo, hi) = e.t[0], srange(e.t[0][0], env)
     if k > 0:
         return _set_range(env, s, lo, min(hi, (-e.c) // k))
