@@ -174,6 +174,11 @@ M = [
  ('x86.py', "        X = lambda o: ('x', o[1]) if o[0] == 'r' else o", "        X = lambda o: ('x', o[1] & 7) if o[0] == 'r' else o"),
  ('x86.py', "    if repne and not is_sse:\n        raise Unsupported('repne prefix on %s' % mnem)", "    if False:\n        raise Unsupported('repne prefix on %s' % mnem)"),
  ('x86.py', '            if k >= len(SSE_PREDICATES):', '            if k >= 256:'),
+ # compact certificates and fast paths
+ ('verifier.py', '            else init[i] for i, n in enumerate(REGS)]', '            else init[i] if i != 3 else TOP for i, n in enumerate(REGS)]'),
+ ('domain.py', '        return Val(j[0], exact(parse_aff(j[1], symbols)))', '        return Val(j[0], exact(parse_aff(j[1], symbols) + 1))'),
+ ('domain.py', '    if not d.t:  # (a number: what follows would come to this)\n        return d.c <= 0', '    if not d.t:  # (a number: what follows would come to this)\n        return d.c <= 1'),
+ ('domain.py', '        if o.t == self.t:  # (the same terms: only the constants differ)\n            return Aff(self.c - o.c)', '        if o.t == self.t:  # (the same terms: only the constants differ)\n            return Aff(self.c + o.c)'),
 ]
 from concurrent.futures import ThreadPoolExecutor
 

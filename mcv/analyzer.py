@@ -288,8 +288,13 @@ def _scrub(st, defs=None):
     return State([fix(v) for v in st.regs], {o: (size, fix(v)) for o, (size, v) in st.stack.items()}, env), defs
 
 
-def state_to_json(st, defs=None):
-    j = {'regs': {REGS[i]: val_to_json(v) for i, v in enumerate(st.regs) if not is_top(v)}}
+def state_to_json(st, defs=None, init=None):
+    """init: the entry state; a register as it was there goes unsaid (and an unknown one is null)."""
+    regs = {}
+    for i, v in enumerate(st.regs):
+        if init is None or v != init.regs[i]:
+            regs[REGS[i]] = None if is_top(v) else val_to_json(v)
+    j = {'regs': regs}
     if defs:
         j['def'] = {x: REGS[r] for x, r in sorted(defs.items())}
     if st.stack:
@@ -607,7 +612,8 @@ def analyze(fn, contract, callees, max_rounds=2000):
         out = {}
         for a in sorted(targets):
             if a in inv:
-                out[str(a - lo)] = state_to_json(*_scrub(inv[a], pins[a][1] if a in pins else None))
+                out[str(a - lo)] = state_to_json(*_scrub(inv[a], pins[a][1] if a in pins else None),
+                                                 init=initial_state(contract))
         return {'points': out}
 
     inv, rounds, done = fixpoint({})

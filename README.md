@@ -243,7 +243,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 69 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 70 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -357,7 +357,7 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. All 145 on the list do.
+least one test fail. All 165 on the list do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
 
@@ -392,13 +392,14 @@ wishful-certificate tests, the twins and the domain unit tests exist.
   fact at most once per proof, always to cancel a symbol, gives up after 200
   steps, and paths keep at most eight facts. It is not a complete decision
   procedure for linear arithmetic.
-- **Cost.** In Python the verifier checks about 9,000 instructions per second
-  on the first test set, about 4,900 on the two-variable loops and about 3,800
-  on the nested loops, where facts are combined more often. Inference takes
-  roughly 3×, 8× and 23× as long: it runs the verifier on its own result,
-  tries again with loop symbols if that fails, and for an outer loop walks the
-  inner ones many times. Certificates are verbose JSON, roughly 11×, 16× and
-  21× the size of the code they cover.
+- **Cost.** In Python the verifier checks about 16,500 instructions per second
+  on the first test set, 8,900 on the two-variable loops, 6,900 on the nested
+  loops and 6,800 on the 32-bit ones, where facts are combined more often.
+  Inference takes roughly 4×, 12×, 38× and 7× as long: it runs the verifier on
+  its own result, tries again with type bounds and with loop symbols if that
+  fails, and for an outer loop walks the inner ones many times. Certificates
+  are compact JSON, roughly 4×, 6×, 10× and 8× the size of the code they cover:
+  a register still as it was at entry goes unsaid, and an exact value is a pair.
 
 ## Layout
 

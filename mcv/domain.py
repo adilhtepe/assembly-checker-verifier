@@ -143,6 +143,8 @@ class Aff:
             return Aff(self.c + o, self.t)
         if not o.t:
             return Aff(self.c + o.c, self.t)
+        if not self.t:
+            return Aff(self.c + o.c, o.t)
         d = dict(self.t)
         for s, k in o.t:
             d[s] = d.get(s, 0) + k
@@ -152,7 +154,16 @@ class Aff:
         return Aff(-self.c, tuple((s, -k) for s, k in self.t))
 
     def __sub__(self, o):
-        return self + (-o)
+        if isinstance(o, int):
+            return Aff(self.c - o, self.t)
+        if not o.t:
+            return Aff(self.c - o.c, self.t)
+        if o.t == self.t:  # (the same terms: only the constants differ)
+            return Aff(self.c - o.c)
+        d = dict(self.t)
+        for s, k in o.t:
+            d[s] = d.get(s, 0) - k
+        return Aff.of(self.c - o.c, d)
 
     def scale(self, k):
         return Aff(self.c * k, tuple((s, q * k) for s, q in self.t)) if k else Aff(0)
@@ -368,6 +379,8 @@ def _combine(d, facts, env, budget):
 def leq(a, b, env):
     """True only if a <= b for every symbol valuation allowed by env."""
     d = a - b
+    if not d.t:  # (a number: what follows would come to this)
+        return d.c <= 0
     facts = env.get('<=', ())
     # a remainder is at most the number it was taken from, if that is not negative,
     # and is that number if it is also below the modulus
@@ -642,7 +655,10 @@ def constrain_mod(env, s, m, r):
 
 
 def val_to_json(v):
+    """[region, lo, hi, stride] (+ anchor if the stride is more than 1), or [region, value] if exact."""
     i = v.iv
+    if i.st == 0:
+        return [v.reg, i.lo.to_json()]
     j = [v.reg, i.lo.to_json() if i.lo is not None else None,
          i.hi.to_json() if i.hi is not None else None, i.st]
     return j + [i.an.to_json()] if i.st > 1 else j
@@ -655,6 +671,10 @@ def val_subst(v, sub):
 
 
 def val_from_json(j, symbols, regions):
+    if isinstance(j, list) and len(j) == 2:  # an exact value
+        if j[0] is not None and j[0] not in regions:
+            raise ValueError('unknown region %r' % (j[0],))
+        return Val(j[0], exact(parse_aff(j[1], symbols)))
     if not isinstance(j, list) or len(j) not in (4, 5):
         raise ValueError('bad value')
     reg, lo, hi, st = j[:4]

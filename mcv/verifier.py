@@ -28,7 +28,11 @@ def state_from_json(j, cx):
     regions = cx.names
     if set(j['regs']) - set(REGS):
         raise ValueError('unknown register in certificate')
-    regs = [val_from_json(j['regs'][n], SYMS, regions) if n in j['regs'] else TOP for n in REGS]
+    # A register left out is as it was at entry (null: unknown). Whatever that claims, it is
+    # checked like the rest.
+    init = initial_state(cx.contract).regs
+    regs = [TOP if j['regs'].get(n, 0) is None else val_from_json(j['regs'][n], SYMS, regions) if n in j['regs']
+            else init[i] for i, n in enumerate(REGS)]
     stack, used = {}, []
     for key, (size, v) in j.get('stack', {}).items():
         off = int(key)

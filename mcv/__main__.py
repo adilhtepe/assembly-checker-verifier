@@ -41,7 +41,7 @@ def verify_all(contracts, funcs, callees, cert, out=sys.stdout):
 
 def certify_all(contracts, funcs, callees):
     from .analyzer import analyze
-    return {'version': 1, 'functions': {n: analyze(funcs[n], c, callees)[0] for n, c in contracts.items()}}
+    return {'version': 2, 'functions': {n: analyze(funcs[n], c, callees)[0] for n, c in contracts.items()}}
 
 
 def main(argv=None):
@@ -72,7 +72,7 @@ def main(argv=None):
     if args.cmd == 'certify':
         cert = certify_all(contracts, funcs, callees)
         with open(args.out, 'w') as f:
-            json.dump(cert, f, indent=1)
+            json.dump(cert, f, separators=(',', ':'))
         print('wrote %s; checking it with the trusted verifier:' % args.out)
     else:
         with open(args.cert) as f:

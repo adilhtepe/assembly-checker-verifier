@@ -543,6 +543,20 @@ class DomainTest(unittest.TestCase):
         self.assertGreater(accepted, 600)
         self.assertGreater(with_two, 20)                         # the two-fact path really is exercised
 
+    def test_low_bits_through_a_known_remainder(self):
+        """(rsi+1) mod 2**32 is mod4294967296(rsi) + 1, if that cannot reach 2**32; else it wraps."""
+        from mcv.domain import Symbols, parse_aff, Val, exact, LOOP_SYMS, low_bits
+        from mcv.semantics import fit, sext
+        P = lambda x: parse_aff(x, Symbols(REGS, LOOP_SYMS))
+        num = lambda x: Val(None, exact(P(x)))
+        W, U = 1 << 32, 'mod4294967296(rsi)'
+        self.assertEqual(fit(num('rsi+1'), 4, {U: (0, W - 2)}), num(U + '+1'))
+        self.assertEqual(fit(num('rsi+1'), 4, {U: (0, W - 1)}), num(low_bits(P('rsi+1'), W)))
+        self.assertEqual(fit(num('rsi-1'), 4, {U: (1, 9)}), num(U + '-1'))
+        self.assertEqual(fit(num('rsi-1'), 4, {U: (0, 9)}), num(low_bits(P('rsi-1'), W)))
+        S = 'mod4294967296(rsi+2147483648)'  # read as signed: (rsi+1) sign-extended is S - 2**31 + 1 below 2**31 - 1
+        self.assertEqual(sext(num('rsi+1'), 4, {S: (0, W - 2)}), num(S + '-2147483647'))
+
     def test_residue_through_a_known_remainder(self):
         """rsi + 1 mod 8 is unknown, unless the path knows rsi mod 8: then it is that plus 1."""
         from mcv.domain import residue, Symbols, parse_aff, LOOP_SYMS
@@ -1284,6 +1298,7 @@ def mutate(cert, rnd):
             'rsi+1', '8*rsi', 'nonsense', '', [2, 0], [2, 1], ['rdi', 0, 'rsi-2', 2, 'rsi'], 'mod8(rsi)', 'rsi-mod8(rsi)-8', 'mod3(rsi)', ['-rsi+8'], ['rdx-rsi'], 'mod8(7*rdi)', 'mod8(rsi', 'rsi_8_9', 'mod08(rsi)', 'x_8_0', [None, None, None, 1], [None, 0, 0, 0], ['rdi', 0, 0, 0],
             ['rdi', 0, '8*rsi-8', 8], ['stack', 0, 0, 0], [None, 'rsi', 'rsi', 0],
             'v0', 'v0+1', 'rsi-v0', '8*v0', [None, 'v0', 'v0', 0], [None, 0, 'v0', 1], {'v0': 'rax'}, {'v0': 'rcx'},
+            ['rdi', 8], [None, 'rsi'], ['stack', -8], [None, 'v0'], ['nowhere', 0], [None], [None, 1, 2],
             ['v0-rsi+1'], ['-v0'], 'mod8(v0)']
     for _ in range(rnd.randint(1, 3)):
         node, path = cert, []
@@ -1416,11 +1431,13 @@ class TamperTest(unittest.TestCase):
                         yield k, dict(p, env=dict(p.get('env', {}), **{'<=': [sym]}))            # not kept by the loop
                         yield k, dict(p, env=dict(p.get('env', {}), **{'<=': ['mod8(%s)-1' % sym]}))
                         for r, val in p['regs'].items():
-                            for i in (1, 2):
+                            if not isinstance(val, list):
+                                continue
+                            for i in (1, 2) if len(val) > 2 else (1,):  # (an exact value is a pair)
                                 if isinstance(val[i], str) and sym in val[i] and r != reg:
                                     for wrong in (val[i] + '+1', val[i] + '-1', val[i] + '+' + sym, val[i] + '-rsi'):
                                         new = list(val)
-                                        new[1] = new[2] = wrong
+                                        new[1:3] = [wrong] * (len(new[1:3]))
                                         yield k, dict(p, regs=dict(p['regs'], **{r: new}))
                                     break
             for k, p in variants():
