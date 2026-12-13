@@ -159,3 +159,27 @@ END bad_grow_other
 FN bad_maybe_null               # sums a record that may be null without looking
     jmp ok_sum
 END bad_maybe_null
+
+FN ok_wide                      # sums the second halves of 16-byte elements
+    mov rcx, [rdi+8]
+    mov rdx, [rdi]
+    xor eax, eax
+    xor esi, esi
+1:  cmp rsi, rcx
+    jae 2f
+    shl rsi, 4
+    add rax, [rdx+rsi+8]
+    shr rsi, 4
+    inc rsi
+    jmp 1b
+2:  ret
+END ok_wide
+
+FN bad_wrong_type               # hands a record of 8-byte elements to it
+    jmp ok_wide
+END bad_wrong_type
+
+FN bad_grow_top                 # sets the top byte of the length, then sums
+    mov byte ptr [rdi+15], 1
+    jmp ok_sum
+END bad_grow_top

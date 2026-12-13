@@ -389,7 +389,8 @@ invariant stored there. By induction every reachable state is covered.
   records whose buffers hold random lengths, compared with the C source.
   `tests/programs/fields.s` adds pairs: one element too far, the length grown
   (whole, or one byte of it) or the pointer moved to a smaller buffer before
-  the sum, one record's buffer with another's length, a write into a
+  the sum, the top byte of the length set, one record's buffer with another's
+  length, a record passed as one of another type with buffer fields, a write into a
   read-only buffer, the record lent to a callee that may write any of its
   bytes, a 32-bit length read as 64 bits, the length of a record reached
   through a pointer field grown, and a record that may be null used unchecked.
@@ -415,7 +416,7 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. All 192 on the list do.
+least one test fail. All 191 on the list do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
 

@@ -87,8 +87,6 @@ def srange(s, env):
 
 
 MAX_FACTS = 8
-ARG_REGS = ('rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9')  # (a region named by one starts where it pointed at entry)
-FIELD = re.compile(r'(rdi|rsi|rdx|rcx|r8|r9)f\d{1,5}')  # (and one named by a buffer field, where that pointed)
 LOOP_SYMS = ('v0', 'v1', 'v2', 'v3')  # per-invariant symbols, each defined by a register
 
 
@@ -527,9 +525,8 @@ def vsub(a, b):
         return TOP
     if a.reg == b.reg:
         return Val(None, iv_add(a.iv, iv_neg(b.iv)))
-    if a.reg is None and (b.reg == 'stack' or b.reg in ARG_REGS or FIELD.fullmatch(b.reg)):
-        # number minus pointer: the region's base is the entry value of its register (or field)
-        base = Aff.of(0, {'rsp' if b.reg == 'stack' else b.reg: -1})
+    if a.reg is None and not b.reg.startswith('@'):  # number minus pointer: the region's base is the
+        base = Aff.of(0, {'rsp' if b.reg == 'stack' else b.reg: -1})  # entry value of its register
         return Val(None, iv_add(iv_add(a.iv, iv_neg(b.iv)), exact(base)))
     return TOP
 

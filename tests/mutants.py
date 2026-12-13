@@ -206,7 +206,6 @@ M = [
  ('semantics.py', "                self.ro['*' + t.name] = {o: (w, TOP)", "                self.ro['?' + t.name] = {o: (w, TOP)"),
  ('semantics.py', "            self.regions[reg], self.layouts[reg], self.objtype[reg] = (Aff(t.size), t.write), ('fields', t.ptrs), tn", "            self.regions[reg], self.objtype[reg] = (Aff(t.size), t.write), tn"),
  ('semantics.py', "    hit = [o for o, (w, _) in fs.items() if o < end and o + w > lo]", "    hit = [o for o, (w, _) in fs.items() if o < end and o + w - 1 > lo]"),
- ('domain.py', "FIELD = re.compile(r'(rdi|rsi|rdx|rcx|r8|r9)f\\d{1,5}')", "FIELD = re.compile(r'(rdi|rsi|rdx|rcx|r8|r9)f?\\d{0,5}')"),
 ]
 from concurrent.futures import ThreadPoolExecutor
 

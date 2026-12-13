@@ -1357,13 +1357,14 @@ class FieldTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 16)
+        self.assertEqual(len(results), 19)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
             else:
                 self.assertIsNotNone(why, '%s was accepted' % name)
-        for name, text in (('bad_grow', 'holds a buffer or its length'), ('bad_grow_byte', 'holds a buffer or its length'),
+        for name, text in (('bad_grow', 'holds a buffer or its length'), ('bad_grow_top', 'holds a buffer or its length'),
+                           ('bad_wrong_type', 'argument rdi may not be a pointer to wide'), ('bad_grow_byte', 'holds a buffer or its length'),
                            ('bad_repoint', 'holds a buffer or its length'), ('bad_clear_ro', 'read-only region rdif0'),
                            ('bad_pass_bytes', 'pointer argument rdi'), ('bad_grow_other', 'holds a buffer or its length'),
                            ('bad_maybe_null', 'argument rdi may not be a pointer to vec')):
