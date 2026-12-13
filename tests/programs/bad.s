@@ -176,6 +176,47 @@ FN fill_wrong_parity            # peels one byte when the length is even instead
 2:  ret
 END fill_wrong_parity
 
+FN unroll_bad_rem               # steps of four, then a remainder loop that runs n & 7 times, not n & 3
+    xor eax, eax
+    mov rcx, rsi
+    and ecx, 7
+    and rsi, -4
+    xor edx, edx
+    test rsi, rsi
+    je 2f
+1:  add rax, [rdi+rdx*8]
+    add rax, [rdi+rdx*8+8]
+    add rax, [rdi+rdx*8+16]
+    add rax, [rdi+rdx*8+24]
+    add rdx, 4
+    cmp rsi, rdx
+    jne 1b
+2:  test rcx, rcx
+    je 4f
+    lea rdx, [rdi+rdx*8]
+    xor esi, esi
+3:  add rax, [rdx+rsi*8]
+    inc rsi
+    cmp rcx, rsi
+    jne 3b
+4:  ret
+END unroll_bad_rem
+
+FN unroll_no_round              # steps of four against the length itself, not rounded down
+    xor eax, eax
+    xor edx, edx
+    test rsi, rsi
+    je 2f
+1:  add rax, [rdi+rdx*8]
+    add rax, [rdi+rdx*8+8]
+    add rax, [rdi+rdx*8+16]
+    add rax, [rdi+rdx*8+24]
+    add rdx, 4
+    cmp rdx, rsi
+    jb 1b
+2:  ret
+END unroll_no_round
+
 FN fallthrough                  # runs off the end of the function
     mov eax, 1
 END fallthrough

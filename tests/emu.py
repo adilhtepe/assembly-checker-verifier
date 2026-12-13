@@ -5,7 +5,7 @@ with the abstract semantics, checks that every concrete register and stack slot
 is inside the abstract value the verifier computed, and that no access leaves
 the memory the contract grants.
 """
-from mcv.domain import amin, FULL
+from mcv.domain import derived
 from mcv.semantics import Ctx, initial_state, step, STACK
 from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, decode
 
@@ -200,6 +200,14 @@ def execute(ins, c, mem):
     return nxt
 
 
+class Syms(dict):
+    """Entry values of the registers; derived symbols are computed on demand."""
+
+    def __missing__(self, name):
+        base, m, off = derived(name)
+        return (self[base] + off) % m
+
+
 def _eval(e, syms):
     return e.c + sum(k * syms[s] for s, k in e.t)
 
@@ -226,14 +234,16 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None):
     """Run function `name` to its ret, checking the abstract semantics at every step.
 
     funcs: address -> Function; contracts: address -> Contract.
-    Raises Fault (memory), SoundnessBug (abstraction does not cover the execution),
-    or mcv.semantics.Violation (policy check failed on this path).
+    Raises Fault (memory) or SoundnessBug (abstraction does not cover the execution).
     """
     steps = steps if steps is not None else [0]
     fn = funcs[name]
     contract = contracts[fn.addr]
-    cx, st = Ctx(contract, contracts, strict=True), initial_state(contract)
-    syms = {REGS[i]: _sx(cpu.r[i], 8) for i in range(16)}
+    # Lenient mode: following one concrete path with constants instead of the certified
+    # loop invariants can be less precise than the verifier, so a policy check that
+    # cannot be proved here is not an error. Memory safety is checked concretely by Mem.
+    cx, st = Ctx(contract, contracts, strict=False), initial_state(contract)
+    syms = Syms({REGS[i]: _sx(cpu.r[i], 8) for i in range(16)})
     bases = {r: cpu.r[REGS.index(r)] for r in contract.regions}
     bases[STACK] = cpu.r[RSP]
     pc = fn.addr

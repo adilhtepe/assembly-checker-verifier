@@ -12,9 +12,11 @@ machine state at a certified offset satisfies its invariant, and every
 instruction executed in between passed the policy checks in semantics.step.
 A wrong or malicious certificate can only cause rejection.
 """
-from .domain import val_from_json, FULL, TOP
+from .domain import val_from_json, FULL, TOP, Symbols
 from .semantics import State, Ctx, Violation, initial_state, entails, step, STACK
 from .x86 import REGS, decode, Unsupported, fmt
+
+SYMS = Symbols(REGS)
 
 
 class Reject(Exception):
@@ -25,13 +27,13 @@ def state_from_json(j, cx):
     regions = set(cx.regions) | {STACK}
     if set(j['regs']) - set(REGS):
         raise ValueError('unknown register in certificate')
-    regs = [val_from_json(j['regs'][n], REGS, regions) if n in j['regs'] else TOP for n in REGS]
+    regs = [val_from_json(j['regs'][n], SYMS, regions) if n in j['regs'] else TOP for n in REGS]
     stack, used = {}, []
     for key, (size, v) in j.get('stack', {}).items():
         off = int(key)
         if size not in (1, 2, 4, 8) or off < -cx.frame or off + size > 0:
             raise ValueError('bad stack slot')
-        stack[off] = (size, val_from_json(v, REGS, regions))
+        stack[off] = (size, val_from_json(v, SYMS, regions))
         used.append((off, off + size))
     used.sort()
     if any(a[1] > b[0] for a, b in zip(used, used[1:])):
@@ -44,7 +46,7 @@ def state_from_json(j, cx):
             if sym[:-1] not in REGS or not (2 <= lo <= 1 << 32 and 0 <= hi < lo):
                 raise ValueError('bad env entry')
             env[sym] = (lo, hi)
-        elif sym not in REGS or lo > hi:
+        elif sym not in SYMS or lo > hi:
             raise ValueError('bad env entry')
         else:
             env[sym] = (max(lo, FULL[0]), min(hi, FULL[1]))

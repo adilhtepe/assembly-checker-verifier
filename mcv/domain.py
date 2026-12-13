@@ -3,6 +3,8 @@
 TRUSTED. Everything here must be sound; nothing here needs to be clever.
 
 A symbol is the signed 64-bit value a register held at function entry ("rsi").
+A derived symbol "rsi_8_3" names (rsi + 3) mod 8, also a function of the entry
+state alone; it always lies in [0, 7] and rsi + 3 == rsi_8_3 (mod 8).
 `env` maps symbols to integer ranges known to hold on the current path; the key
 sym + '%' maps to (m, r), meaning sym == r (mod m).
 
@@ -17,6 +19,49 @@ from math import gcd
 from collections import namedtuple
 
 FULL = (-(1 << 63), (1 << 63) - 1)
+
+
+_DERIVED = {}
+
+
+def derived(s):
+    """(base, modulus, offset) for a derived symbol name, else None."""
+    if '_' not in s:
+        return None
+    d = _DERIVED.get(s)
+    if d is None:
+        base, m, off = s.split('_')
+        d = _DERIVED[s] = (base, int(m), int(off))
+    return d
+
+
+def dsym(base, m, off):
+    return '%s_%d_%d' % (base, m, off % m)
+
+
+def srange(s, env):
+    """The range of symbol s on this path."""
+    r = env.get(s)
+    if r is not None:
+        return r
+    d = derived(s)
+    return (0, d[1] - 1) if d else FULL
+
+
+class Symbols:
+    """The set of valid symbol names over the given base symbols."""
+
+    def __init__(self, bases):
+        self.bases = bases
+
+    def __contains__(self, name):
+        if name in self.bases:
+            return True
+        m = re.fullmatch(r'([a-z0-9]+)_(\d{1,10})_(\d{1,10})', name)
+        if not m or m.group(1) not in self.bases:
+            return False
+        mod, off = int(m.group(2)), int(m.group(3))
+        return 2 <= mod <= 1 << 32 and mod & (mod - 1) == 0 and off < mod and dsym(m.group(1), mod, off) == name
 
 
 class Aff:
@@ -103,7 +148,7 @@ def parse_aff(x, symbols):
 def amin(e, env):
     v = e.c
     for s, k in e.t:
-        lo, hi = env.get(s, FULL)
+        lo, hi = srange(s, env)
         v += k * (lo if k > 0 else hi)
     return v
 
@@ -111,14 +156,49 @@ def amin(e, env):
 def amax(e, env):
     v = e.c
     for s, k in e.t:
-        lo, hi = env.get(s, FULL)
+        lo, hi = srange(s, env)
         v += k * (hi if k > 0 else lo)
     return v
 
 
+def residue(e, m, env):
+    """r such that e == r (mod m) for every valuation allowed by env, or None if unknown."""
+    terms, c = dict(e.t), e.c
+    for s, k in e.t:
+        if k % m == 0 or derived(s):
+            continue
+        del terms[s]
+        for t in e.t:  # s + off == t (mod mt), where t = (s + off) mod mt is itself in e
+            d = derived(t[0])
+            if d and d[0] == s and (k * d[1]) % m == 0:
+                terms[t[0]] += k
+                c -= k * d[2]
+                break
+        else:
+            ms, rs = env.get(s + '%', (0, 0))
+            if not ms or (k * ms) % m:
+                return None
+            c += k * rs
+    if any(k % m for k in terms.values()):
+        return None
+    return c % m
+
+
 def leq(a, b, env):
     """True only if a <= b for every symbol valuation allowed by env."""
-    return amax(a - b, env) <= 0
+    d = a - b
+    mx = amax(d, env)
+    if mx <= 0:
+        return True
+    g = gcd(d.c, *(k for _, k in d.t))
+    if g > 1:  # d <= 0 exactly when d / g <= 0, and the smaller expression rounds better
+        d = Aff(d.c // g, tuple((s, k // g) for s, k in d.t))
+        mx = amax(d, env)
+    for m in {derived(s)[1] for s, _ in d.t if derived(s)}:
+        r = residue(d, m, env)  # d <= mx and d == r (mod m): round mx down onto that class
+        if r is not None and mx - (mx - r) % m <= 0:
+            return True
+    return False
 
 
 Interval = namedtuple('Interval', 'lo hi st an')
@@ -142,14 +222,7 @@ def exact(e):
 
 def divisible(e, m, env):
     """True only if m divides e for every symbol valuation allowed by env."""
-    c = e.c
-    for s, k in e.t:
-        if k % m:
-            ms, rs = env.get(s + '%', (0, 0))
-            if not ms or (k * ms) % m:
-                return False
-            c += k * rs
-    return c % m == 0
+    return residue(e, m, env) == 0
 
 
 def rng(lo, hi):
@@ -297,7 +370,7 @@ def constrain_le0(e, env):
         return None
     if amax(e, env) <= 0 or len(e.t) != 1:
         return env
-    (s, k), (lo, hi) = e.t[0], env.get(e.t[0][0], FULL)
+    (s, k), (lo, hi) = e.t[0], srange(e.t[0][0], env)
     if k > 0:
         return _set_range(env, s, lo, min(hi, (-e.c) // k))
     return _set_range(env, s, max(lo, -((-e.c) // -k)), hi)
@@ -318,7 +391,7 @@ def constrain_ne0(e, env):
     if len(e.t) != 1 or e.c % e.t[0][1]:
         return env
     s, k = e.t[0]
-    x, (lo, hi) = -e.c // k, env.get(s, FULL)
+    x, (lo, hi) = -e.c // k, srange(s, env)
     if lo == x:
         lo += 1
     if hi == x:
@@ -335,7 +408,7 @@ def constrain_mod(env, s, m, r):
         return None
     env = dict(env)
     env[s + '%'] = (m, r)  # replacing an unrelated older fact is sound, only less precise
-    lo, hi = env.get(s, FULL)
+    lo, hi = srange(s, env)
     return _set_range(env, s, lo, hi)
 
 

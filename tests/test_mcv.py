@@ -256,6 +256,40 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(constrain_mod(env, 'rsi', 4, 2)['rsi%'], (4, 2))
         self.assertIsNone(constrain_mod(env, 'rsi', 4, 1))       # odd contradicts even
 
+    def test_derived_symbols(self):
+        """rsi_8_3 names (rsi + 3) mod 8."""
+        from mcv.domain import Aff, Symbols, residue, leq, amax, parse_aff, vconst, Val, exact
+        from mcv.semantics import and_symbolic
+        syms = Symbols(REGS)
+        for good in ('rsi', 'rsi_8_0', 'rsi_4_3', 'r12_2_1', 'rdi_4294967296_5'):
+            self.assertIn(good, syms)
+        for bad in ('rsi_3_0', 'rsi_8_8', 'rsi_08_0', 'rsi_8_00', 'x_8_0', 'rsi_1_0', 'rsi_8', 'rsi_8_0_0', 'rsi_-8_0',
+                    'rsi_8589934592_0', 'stack_8_0'):
+            self.assertNotIn(bad, syms)
+        n, q, p = (parse_aff(x, syms) for x in ('rsi', 'rsi_8_0', 'rsi_4_3'))
+        self.assertEqual(amax(q, {}), 7)
+        self.assertEqual(residue(n - q, 8, {}), 0)               # n - n mod 8 is a multiple of 8
+        self.assertEqual(residue(n - q + 3, 8, {}), 3)
+        self.assertIsNone(residue(n, 8, {}))
+        self.assertIsNone(residue(n - q, 16, {}))
+        self.assertEqual(residue(n - p, 4, {}), 1)               # p = (n + 3) mod 4, so n - p == -3 == 1
+        self.assertIsNone(residue(n.scale(2) - q, 8, {}))
+        env = {'rsi': (8, 1000)}
+        self.assertTrue(leq(Aff(0), n - q + (-8), env))          # n >= 8 gives n - n mod 8 >= 8
+        self.assertFalse(leq(Aff(0), n - q + (-9), env))
+        self.assertFalse(leq(Aff(0), n - q + (-8), {'rsi': (7, 1000)}))
+        self.assertTrue(leq(q, n, {'rsi': (1, 7)}))              # n mod 8 <= n for small positive n
+        self.assertFalse(leq(q, n, {'rsi': (-1, 7)}))
+        self.assertTrue(leq(Aff(8), n.scale(8) - q.scale(8), env))
+        self.assertFalse(leq(Aff(8), n.scale(8) - p.scale(8) + (-32), {'rsi': (2, 4)}))
+        v = Val(None, exact(n + (-1)))
+        self.assertEqual(and_symbolic(v, vconst(3), 4, {}), Val(None, exact(p)))
+        self.assertEqual(and_symbolic(v, vconst(-4), 8, {}), Val(None, exact(n + (-1) - p)))
+        self.assertIsNone(and_symbolic(v, vconst(-4), 4, {}))    # 32-bit: needs v to fit, unknown here
+        self.assertIsNone(and_symbolic(v, vconst(5), 8, {}))
+        self.assertIsNone(and_symbolic(Val(None, exact(n.scale(2))), vconst(7), 8, {}))
+        self.assertIsNone(and_symbolic(Val('rdi', exact(n)), vconst(7), 8, {}))
+
     def test_strided_entailment_and_exclusion(self):
         from mcv.domain import Aff, iv, exact, iv_entails
         from mcv.semantics import _exclude
@@ -327,7 +361,7 @@ def mutate(cert, rnd):
     """A randomly damaged copy of a certificate."""
     cert = copy.deepcopy(cert)
     junk = [0, 1, -1, 8, 4096, -(1 << 63), 1 << 70, None, True, 1.5, [], {}, 'rsi', 'rdi', 'stack', '4*rsi-4',
-            'rsi+1', '8*rsi', 'nonsense', '', [2, 0], [2, 1], ['rdi', 0, 'rsi-2', 2, 'rsi'], [None, None, None, 1], [None, 0, 0, 0], ['rdi', 0, 0, 0],
+            'rsi+1', '8*rsi', 'nonsense', '', [2, 0], [2, 1], ['rdi', 0, 'rsi-2', 2, 'rsi'], 'rsi_8_0', 'rsi-rsi_8_0-8', 'rsi_3_0', 'rsi_8_9', 'rsi_08_0', 'x_8_0', [None, None, None, 1], [None, 0, 0, 0], ['rdi', 0, 0, 0],
             ['rdi', 0, '8*rsi-8', 8], ['stack', 0, 0, 0], [None, 'rsi', 'rsi', 0]]
     for _ in range(rnd.randint(1, 3)):
         node, path = cert, []
@@ -377,7 +411,10 @@ class TamperTest(unittest.TestCase):
         pool = [[None, lo, hi, st] for lo in (0, 1) for hi in his for st in (1, 4, 8)]
         pool += [['rdi', lo, hi, st] for lo in (0, 4, 8) for hi in his for st in (1, 4, 8)]
         pool += [['stack', 0, 0, 0], ['stack', -8, -8, 0], ['rdi', 0, 'rsi-2', 2, 'rsi'], ['rdi', 0, 'rsi-1', 2, 'rsi+1'],
-                 ['rdi', 8, '8*rsi-16', 16, '8*rsi'], [None, 0, 'rsi-2', 2, 'rsi']]
+                 ['rdi', 8, '8*rsi-16', 16, '8*rsi'], [None, 0, 'rsi-2', 2, 'rsi'],
+                 [None, 0, 'rsi-rsi_4_0-4', 4, 0], [None, 0, 'rsi-4', 4, 0], [None, 0, 'rsi-rsi_8_0-4', 4, 0],
+                 ['rdi', 0, '8*rsi-8*rsi_4_0', 8, 0], ['rdi', 0, '8*rsi-8*rsi_8_0', 8, 0],
+                 [None, 'rsi_4_0', 'rsi_4_0', 0], [None, 0, 'rsi_4_0-1', 1], [None, 0, 'rsi_8_0-1', 1]]
         tried = 0
         for name, c in cert.items():
             for point in c['points']:

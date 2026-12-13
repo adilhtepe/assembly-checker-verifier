@@ -34,11 +34,18 @@ def _split(a, b):
     return [(s[:-1], a[s][0]) for s in a if s.endswith('%') and s in b and a[s] != b[s] and a[s][0] == b[s][0]]
 
 
-def _bound(old, new, eo, en, ej, mode, pool, upper):
+def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
     """A bound covering old (under env eo) and new (under env en)."""
     le = hi_le if upper else lo_ge
     if le(new, old, en):
         return old
+    if mode == 'widen' and upper and g and old is not None and new is not None:
+        # A loop counted in steps of g against a bound made of several symbols
+        # (e.g. n - n mod 8): the exit test removes the last value, but only once
+        # the invariant is in place. Guess one step below what was seen.
+        ok = [c for c in pool[0] if len(c.t) > 1 and le(old, c, eo) and le(new, c + g, en)]
+        if ok:
+            return min(ok, key=lambda c: amax(c, ej))
     if mode == 'split' and old is not None and new is not None:
         # The paths differ in a parity fact, typically a peeled loop iteration:
         # a bound relative to what the code compares against may hold on both.
@@ -68,8 +75,11 @@ def _join_val(a, b, eo, en, ej, mode, pool):
     if a.reg != b.reg:
         return TOP
     x, y = a.iv, b.iv
+    g = 0
+    if x.st != 1 and y.st != 1 and not (x.an - y.an).t:
+        g = gcd(x.st, y.st, abs((x.an - y.an).c))
     lo = _bound(x.lo, y.lo, eo, en, ej, mode, pool, False)
-    hi = _bound(x.hi, y.hi, eo, en, ej, mode, pool, True)
+    hi = _bound(x.hi, y.hi, eo, en, ej, mode, pool, True, g)
     # stride: both sides agree with a common anchor modulo st
     st, an = gcd(x.st, y.st), x.an
     if x.st == 1 or y.st == 1:
@@ -146,6 +156,34 @@ def analyze(fn, contract, callees, max_rounds=2000):
             pc += i.size
     points = targets | {lo}
 
+    # loop back edges between certified points, by depth-first search
+    def succs(p):
+        out, pc = [], p
+        while insn(pc) is not None:
+            i = insn(pc)
+            if i.mnem in ('jmp', 'jcc'):
+                out.append(i.target)
+            if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
+                break
+            pc += i.size
+            if pc in points:
+                out.append(pc)
+                break
+        return out
+
+    back, state, stack = set(), {lo: 1}, [(lo, iter(succs(lo)))]
+    while stack:
+        p, it = stack[-1]
+        q = next(it, None)
+        if q is None:
+            state[p] = 2
+            stack.pop()
+        elif state.get(q) == 1:
+            back.add((p, q))
+        elif q not in state:
+            state[q] = 1
+            stack.append((q, iter(succs(q))))
+
     # pass 2: fixpoint
     inv, work, count, pool = {lo: initial_state(contract)}, [lo], {}, set()
 
@@ -177,7 +215,7 @@ def analyze(fn, contract, callees, max_rounds=2000):
                 if target is None:
                     st2 = s
                 else:
-                    merge(target, s, target <= pc, guard)
+                    merge(target, s, (start, target) in back, guard)
             st = st2
             if st is None:
                 break
@@ -196,7 +234,7 @@ def analyze(fn, contract, callees, max_rounds=2000):
                 guard = {Aff(d) for d in DELTAS} if zero else ()
             pc += i.size
             if pc in points:
-                merge(pc, st, False, guard)
+                merge(pc, st, (start, pc) in back, guard)
                 break
     cert = {'points': {str(a - lo): state_to_json(inv[a]) for a in sorted(targets) if a in inv}}
     return cert, {'rounds': rounds, 'converged': not work}

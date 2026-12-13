@@ -74,7 +74,7 @@ def gen_function(rnd, name):
             s = rnd.choice([8, 4, 4, 1])
             if rnd.random() < 0.4:
                 out.append('lea %s, [%s*%d%+d]' % (R(rnd, 8), R(rnd, 8), rnd.choice([1, 2, 4, 8]), rnd.choice([0, 1, 4, 8, -8, 3])))
-            out.append('%s %s, %d' % (rnd.choice(['and', 'test']), R(rnd, s), rnd.choice([1, 1, 2, 3, 4, 7, 8, 15, 16, 0x80])))
+            out.append('%s %s, %d' % (rnd.choice(['and', 'test']), R(rnd, s), rnd.choice([1, 1, 2, 3, 4, 7, 8, 15, 16, 0x80] + ([-2, -4, -8, -16] if s > 1 else []))))
             out.append('j%s %s' % (rnd.choice(['e', 'ne', 'e', 'ne', 'a', 'be', 's', 'g']), branch()))
             flags = True
         elif kind == 'cmpj':

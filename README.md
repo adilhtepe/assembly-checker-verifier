@@ -9,7 +9,7 @@ It follows the proof-carrying-code split:
 | Part | Role | Trusted? |
 |---|---|---|
 | `mcv/analyzer.py` | Infers loop invariants and writes a **certificate**. Slow, heuristic. | No |
-| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 1,200 lines) |
+| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 1,300 lines) |
 
 A wrong, stale or malicious certificate can only make the verifier say
 "REJECT". That is what makes checking both reliable (small trusted core, no
@@ -88,7 +88,10 @@ values of registers, e.g. "pointer into region `rdi`, offset in `[0, 4*rsi-4]`,
 multiple of 4". Strides may be anchored to a symbol ("offset has the same
 parity as `rsi`"), and paths carry congruence facts about entry values learned
 from bit tests such as `and esi, 1`; together these cover loops the compiler
-unrolled by two. A certificate maps code offsets (every jump target) to such an
+unrolled by two. For wider unrolling the domain names the remainder itself:
+`rsi_8_0` stands for `rsi mod 8`, so `and rsi, -8` yields exactly
+`rsi - rsi_8_0`, known to be a multiple of 8, and comparisons round bounds onto
+that residue class. A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
 reaches another certified offset checks that the current state implies the
@@ -107,7 +110,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 18 tests in under a minute:
+`python3 -m unittest discover -s tests` runs 19 tests in about a minute and a half:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -118,21 +121,22 @@ invariant stored there. By induction every reachable state is covered.
   (`tests/emu.py`), and abstractly in lockstep. The interpreter must agree with
   the CPU, every concrete register must lie inside its abstract value at every
   instruction, and no branch the abstraction calls impossible may be taken.
-- **Safe code is accepted.** 11 C functions × 6 compiler configurations
-  (gcc and clang at `-O1`, `-O2`, `-Os`): all 66 certify and verify. Each verified function is also run in the
+- **Safe code is accepted.** 11 C functions × 8 compiler configurations
+  (gcc at `-O1`, `-O2`, `-Os`; clang at `-O1`, `-O2`, `-Os`, `-O3`, with and
+  without loop unrolling): all 88 certify and verify. Each verified function is also run in the
   interpreter on random inputs with only the contract's memory mapped, in
   lockstep with the abstract semantics, and its result compared with the C
   source.
-- **Unsafe code is rejected.** 29 functions (off-by-one loops, signed or 32-bit
+- **Unsafe code is rejected.** 31 functions (off-by-one loops, signed or 32-bit
   bounds checks, stale flags, return-address overwrite, hidden instructions
   reached by jumping into an immediate, bad calls, unrolled loops with a missing
-  or inverted parity check, …) are rejected with the
+  or inverted parity check or a wrong remainder count, …) are rejected with the
   analyzer's certificate, with 150 randomly damaged certificates each, and with
   thousands of "wishful" certificates that assert exactly the false invariant
   the code would need.
 
-The suite itself is checked by injecting 25 deliberate bugs into the trusted
-modules, one at a time (`python3 tests/mutants.py`, a few minutes): all 25
+The suite itself is checked by injecting 33 deliberate bugs into the trusted
+modules, one at a time (`python3 tests/mutants.py`, a few minutes): all 33
 make at least one test fail. Earlier versions of the suite missed some, which
 is why the fuzzer, the wishful-certificate test and the domain unit tests exist.
 
@@ -146,12 +150,12 @@ is why the fuzzer, the wishful-certificate test and the domain unit tests exist.
   to the function's own stack are tracked.
 - **32-bit arguments.** Contracts describe whole 64-bit registers; `int`
   parameters (upper half undefined by the ABI) cannot be given a range yet.
-- **Analyzer incompleteness.** Loops unrolled by two with a parity check are
-  handled; Clang's default unrolling by eight (`and rsi, -8` plus a remainder
-  loop) is not, so build Clang code with `-fno-unroll-loops`. Relations between
-  two loop variables are not inferred either. GCC `-O3` can emit high-byte
-  registers (`ah`…), which the decoder refuses.
-- **Cost.** In Python the verifier checks about 9,000 instructions per second
+- **Analyzer incompleteness.** Unrolled loops with a power-of-two step and a
+  remainder loop are handled. Relations between two loop variables are not
+  inferred, and loops outside the shapes in the test set may still be rejected
+  although safe. GCC `-O3` can emit high-byte registers (`ah`…), which the
+  decoder refuses.
+- **Cost.** In Python the verifier checks about 8,000 instructions per second
   on the test set and is roughly 3× faster than inference. Certificates are
   verbose JSON, about 10× the size of the code they cover.
 

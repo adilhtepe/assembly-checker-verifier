@@ -14,6 +14,7 @@ Policy enforced here, per instruction:
 from .domain import (Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
+                     derived, dsym, srange,
                      lo_ge, hi_le)
 from .x86 import REGS, RAX, RCX, RDX, RSP, RBP
 
@@ -77,7 +78,7 @@ def entails(s, i):
             if m % lo or r % lo != hi:
                 return 'congruence of %s' % sym[:-1]
             continue
-        slo, shi = s.env.get(sym, FULL)
+        slo, shi = srange(sym, s.env)
         if slo < lo or shi > hi:
             return 'range of %s' % sym
     for r in range(16):
@@ -240,6 +241,22 @@ def hull(a, b, env):
     return Val(a.reg, iv(lo, hi))
 
 
+def and_symbolic(v, mask, w, env):
+    """v & mask as an exact value, when v is sym + d and the mask keeps or clears the low k bits."""
+    c, e = const_of(mask), v.iv.lo
+    if c is None or v.reg is not None or v.iv.st != 0 or len(e.t) != 1 or e.t[0][1] != 1 or derived(e.t[0][0]):
+        return None
+    mk, s = c % (1 << (8 * w)), e.t[0][0]
+    for m, low in ((mk + 1, True), ((1 << (8 * w)) - mk, False)):
+        if 2 <= m <= 1 << 32 and m & (m - 1) == 0:
+            rem = Aff.of(0, {dsym(s, m, e.c): 1})  # (s + d) mod m: the low bits of the machine word
+            if low:
+                return Val(None, exact(rem))
+            if w == 8 or unsigned_ok(v, w, env):
+                return Val(None, exact(e - rem))
+    return None
+
+
 def alu(m, a, b, w, same, env):
     if m == 'add':
         return vadd(a, b)
@@ -248,6 +265,9 @@ def alu(m, a, b, w, same, env):
     if m == 'and':
         if same:
             return a
+        r = and_symbolic(a, b, w, env) or and_symbolic(b, a, w, env)
+        if r is not None:
+            return r
         caps = [amax(x.iv.hi, env) for x in (a, b) if unsigned_ok(x, w, env)]
         return Val(None, rng(0, min(caps))) if caps else TOP
     if m in ('or', 'xor'):
@@ -357,8 +377,11 @@ def refine(st, cx, cc):
             env = constrain_eq0(A.lo - B.lo, env)
             if env is None:
                 return None
-        A2 = with_lo(with_hi(A, tighter_hi(A.hi, B.hi, env)), tighter_lo(A.lo, B.lo, env))
-        B2 = with_lo(with_hi(B, tighter_hi(B.hi, A.hi, env)), tighter_lo(B.lo, A.lo, env))
+        if A.st == 0 or B.st == 0:  # equal to a single known value: both are that value
+            A2 = B2 = A if A.st == 0 else B
+        else:
+            A2 = with_lo(with_hi(A, tighter_hi(A.hi, B.hi, env)), tighter_lo(A.lo, B.lo, env))
+            B2 = with_lo(with_hi(B, tighter_hi(B.hi, A.hi, env)), tighter_lo(B.lo, A.lo, env))
     else:  # ne
         A2, B2 = A, B
         if A.st == 0 and B.st == 0:

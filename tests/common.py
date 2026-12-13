@@ -19,6 +19,8 @@ CONFIGS = {
     'clang-O1': ['clang', '-O1'],
     'clang-O2': ['clang', '-O2', '-fno-unroll-loops'],
     'clang-Os': ['clang', '-Os'],
+    'clang-O2-unroll': ['clang', '-O2'],   # default unrolling by eight with a remainder loop
+    'clang-O3': ['clang', '-O3'],
 }
 
 # Safe functions the analyzer cannot yet certify (the verifier rejects them: a
