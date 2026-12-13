@@ -261,3 +261,7 @@ mcv/analyzer.py    invariant inference, emits certificates              untruste
 mcv/__main__.py    command line
 tests/             sample programs, emulator oracle, test suite
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
