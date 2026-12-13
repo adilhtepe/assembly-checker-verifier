@@ -1,0 +1,112 @@
+"""The certificate checker.
+
+TRUSTED, and deliberately small: no fixpoints, no search, no heuristics.
+A certificate gives an invariant (abstract state) at chosen code offsets.
+The checker starts from each invariant, executes the abstract semantics
+forward until it meets the next invariant or a terminator, and checks that
+every state flowing into an invariant implies it. Each instruction is
+executed at most once, so the cost is linear in the size of the code.
+
+Soundness argument: by induction on execution steps, every reachable
+machine state at a certified offset satisfies its invariant, and every
+instruction executed in between passed the policy checks in semantics.step.
+A wrong or malicious certificate can only cause rejection.
+"""
+from .domain import val_from_json, FULL, TOP
+from .semantics import State, Ctx, Violation, initial_state, entails, step, STACK
+from .x86 import REGS, decode, Unsupported, fmt
+
+
+class Reject(Exception):
+    pass
+
+
+def state_from_json(j, cx):
+    regions = set(cx.regions) | {STACK}
+    if set(j['regs']) - set(REGS):
+        raise ValueError('unknown register in certificate')
+    regs = [val_from_json(j['regs'][n], REGS, regions) if n in j['regs'] else TOP for n in REGS]
+    stack, used = {}, []
+    for key, (size, v) in j.get('stack', {}).items():
+        off = int(key)
+        if size not in (1, 2, 4, 8) or off < -cx.frame or off + size > 0:
+            raise ValueError('bad stack slot')
+        stack[off] = (size, val_from_json(v, REGS, regions))
+        used.append((off, off + size))
+    used.sort()
+    if any(a[1] > b[0] for a, b in zip(used, used[1:])):
+        raise ValueError('overlapping stack slots')
+    env = {}
+    for sym, (lo, hi) in j.get('env', {}).items():
+        if sym not in REGS or type(lo) is not int or type(hi) is not int or lo > hi:
+            raise ValueError('bad env entry')
+        env[sym] = (max(lo, FULL[0]), min(hi, FULL[1]))
+    return State(regs, stack, env)
+
+
+def verify_function(fn, contract, callees, cert):
+    """Returns the number of instructions checked. Raises Reject."""
+    try:
+        return _verify(fn, contract, callees, cert)
+    except Reject:
+        raise
+    except Violation as e:
+        raise Reject(str(e))
+    except Unsupported as e:
+        raise Reject('undecodable or unsupported code: %s' % e)
+    except Exception as e:  # malformed certificate: never trust, never crash
+        raise Reject('malformed certificate (%s: %s)' % (type(e).__name__, e))
+
+
+def _verify(fn, contract, callees, cert):
+    cx = Ctx(contract, callees, strict=True)
+    lo, hi = fn.addr, fn.addr + len(fn.code)
+    points = {}
+    for key, js in cert['points'].items():
+        a = lo + int(key)
+        if not lo <= a < hi:
+            raise Reject('certificate point outside the function')
+        points[a] = state_from_json(js, cx)
+    init = initial_state(contract)
+    if lo in points:
+        why = entails(init, points[lo])
+        if why:
+            raise Reject('entry state does not imply the entry invariant (%s)' % why)
+    else:
+        points[lo] = init
+
+    def flow(st, target, src):
+        inv = points.get(target)
+        if inv is None:
+            raise Reject('%x: jump to %x, which has no invariant' % (src, target))
+        why = entails(st, inv)
+        if why:
+            raise Reject('%x: state does not imply the invariant at %x (%s)' % (src, target, why))
+
+    seen = set()
+    for start in sorted(points):
+        st, pc = points[start].copy(), start
+        while True:
+            if not lo <= pc < hi:
+                raise Reject('control flow leaves the function at %x' % pc)
+            if pc in seen:
+                raise Reject('overlapping instructions at %x' % pc)
+            seen.add(pc)
+            ins = decode(fn.code, pc - lo, pc)
+            try:
+                succ = step(ins, st, cx)
+            except Violation as e:
+                raise Reject('%x: %s: %s' % (pc, fmt(ins), e))
+            st = None
+            for target, s in succ:
+                if target is None:
+                    st = s
+                else:
+                    flow(s, target, pc)
+            if st is None:
+                break
+            pc += ins.size
+            if pc in points:
+                flow(st, pc, ins.addr)
+                break
+    return len(seen)

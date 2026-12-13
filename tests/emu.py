@@ -1,0 +1,280 @@
+"""Concrete x86-64 interpreter for the decoder's subset, used only by the tests.
+
+It serves as an independent oracle: running a verified function here, in lockstep
+with the abstract semantics, checks that every concrete register and stack slot
+is inside the abstract value the verifier computed, and that no access leaves
+the memory the contract grants.
+"""
+from mcv.domain import amin, FULL
+from mcv.semantics import Ctx, initial_state, step, STACK
+from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, decode
+
+M64 = (1 << 64) - 1
+SENTINEL = 0xDEAD0000
+
+
+class Fault(Exception):
+    pass
+
+
+class SoundnessBug(Exception):
+    pass
+
+
+class Mem:
+    def __init__(self):
+        self.regions = []
+
+    def add(self, base, data, writable):
+        self.regions.append((base, bytearray(data), writable))
+
+    def _find(self, addr, size, write):
+        for base, buf, w in self.regions:
+            if base <= addr and addr + size <= base + len(buf):
+                if write and not w:
+                    raise Fault('write to read-only memory at %x' % addr)
+                return buf, addr - base
+        raise Fault('access outside granted memory at %x' % addr)
+
+    def read(self, addr, size):
+        buf, o = self._find(addr, size, False)
+        return int.from_bytes(buf[o:o + size], 'little')
+
+    def write(self, addr, size, v):
+        buf, o = self._find(addr, size, True)
+        buf[o:o + size] = (v & ((1 << (8 * size)) - 1)).to_bytes(size, 'little')
+
+
+class Cpu:
+    def __init__(self, regs):
+        self.r = list(regs)
+        self.zf = self.sf = self.cf = self.of = False
+
+    def cond(self, cc):
+        v = [self.of, self.cf, self.zf, self.cf or self.zf, self.sf, None,
+             self.sf != self.of, self.zf or self.sf != self.of][cc >> 1]
+        if v is None:
+            raise NotImplementedError('parity flag')
+        return v != bool(cc & 1)
+
+
+def _mask(s):
+    return (1 << (8 * s)) - 1
+
+
+def _sign(v, s):
+    return v >> (8 * s - 1) & 1
+
+
+def _sx(v, s):
+    v &= _mask(s)
+    return v - (1 << (8 * s)) if _sign(v, s) else v
+
+
+def execute(ins, c, mem):
+    """Run one instruction. Returns the next pc, or None after ret."""
+    m, ops, w = ins.mnem, ins.ops, ins.w
+    nxt = ins.addr + ins.size
+
+    def ea(o):
+        a = o[4]
+        if o[1] != 'rip':
+            a += (c.r[o[1]] if o[1] is not None else 0) + (c.r[o[2]] * o[3] if o[2] is not None else 0)
+        return a & M64
+
+    def get(o, s=None):
+        if o[0] == 'r':
+            return c.r[o[1]] & _mask(o[2])
+        if o[0] == 'i':
+            return o[1] & _mask(s or w)
+        return mem.read(ea(o), o[5])
+
+    def put(o, v, s):
+        v &= _mask(s)
+        if o[0] != 'r':
+            mem.write(ea(o), s, v)
+        elif s >= 4:
+            c.r[o[1]] = v
+        else:
+            c.r[o[1]] = (c.r[o[1]] & ~_mask(s) & M64) | v
+
+    def zs(r):
+        c.zf, c.sf = r == 0, bool(_sign(r, w))
+
+    def push(v):
+        c.r[RSP] = (c.r[RSP] - 8) & M64
+        mem.write(c.r[RSP], 8, v)
+
+    def pop():
+        v = mem.read(c.r[RSP], 8)
+        c.r[RSP] = (c.r[RSP] + 8) & M64
+        return v
+
+    if m in ('nop', 'endbr64'):
+        pass
+    elif m == 'jmp':
+        return ins.target
+    elif m == 'jcc':
+        return ins.target if c.cond(ins.cc) else nxt
+    elif m == 'call':
+        push(nxt)
+        return ins.target
+    elif m == 'ret':
+        return pop()
+    elif m == 'mov':
+        put(ops[0], get(ops[1]), w)
+    elif m == 'lea':
+        put(ops[0], ea(ops[1]), w)
+    elif m in ('movzx', 'movsx', 'movsxd'):
+        s = ops[1][2] if ops[1][0] == 'r' else ops[1][5]
+        v = get(ops[1])
+        put(ops[0], v if m == 'movzx' else _sx(v, s), w)
+    elif m in ('add', 'sub', 'cmp', 'and', 'or', 'xor', 'test', 'inc', 'dec', 'neg'):
+        a = get(ops[0])
+        b = 1 if m in ('inc', 'dec') else a if m == 'neg' else get(ops[1])
+        if m == 'neg':
+            a = 0
+        if m in ('add', 'inc'):
+            r = (a + b) & _mask(w)
+            cf, of = a + b > _mask(w), _sign(a, w) == _sign(b, w) != _sign(r, w)
+        elif m in ('sub', 'cmp', 'dec', 'neg'):
+            r = (a - b) & _mask(w)
+            cf, of = a < b, _sign(a, w) != _sign(b, w) and _sign(r, w) != _sign(a, w)
+        else:
+            r = {'and': a & b, 'test': a & b, 'or': a | b, 'xor': a ^ b}[m]
+            cf = of = False
+        zs(r)
+        c.of = bool(of)
+        if m not in ('inc', 'dec'):
+            c.cf = bool(cf)
+        if m not in ('cmp', 'test'):
+            put(ops[0], r, w)
+    elif m in ('adc', 'sbb'):
+        a, b, cin = get(ops[0]), get(ops[1]), int(c.cf)
+        t = a + b + cin if m == 'adc' else a - b - cin
+        r = t & _mask(w)
+        c.cf = t > _mask(w) or t < 0
+        c.of = bool(_sign((a ^ r) & (b ^ r) if m == 'adc' else (a ^ b) & (a ^ r), w))
+        zs(r)
+        put(ops[0], r, w)
+    elif m in ('rol', 'ror'):
+        a, k, bits = get(ops[0]), get(ops[1], 1) & (63 if w == 8 else 31), 8 * w
+        r = a
+        if k:
+            k %= bits
+            r = ((a << k | a >> (bits - k)) if m == 'rol' else (a >> k | a << (bits - k))) & _mask(w)
+            c.cf = bool(r & 1 if m == 'rol' else _sign(r, w))
+        put(ops[0], r, w)
+    elif m == 'not':
+        put(ops[0], ~get(ops[0]), w)
+    elif m in ('shl', 'shr', 'sar'):
+        a, k = get(ops[0]), get(ops[1], 1) & (63 if w == 8 else 31)
+        r = {'shl': a << k, 'shr': a >> k, 'sar': _sx(a, w) >> k}[m] & _mask(w)
+        if k:  # a zero count leaves the flags alone but still writes (and zero-extends) the register
+            c.cf = bool((a >> max(8 * w - k, 0) if m == 'shl' else _sx(a, w) >> (k - 1)) & 1)
+            zs(r)
+        put(ops[0], r, w)
+    elif m == 'imul':
+        a = _sx(get(ops[1]), w)
+        b = _sx(ops[2][1], 8) if len(ops) == 3 else _sx(get(ops[0]), w)
+        c.cf = c.of = _sx(a * b, w) != a * b
+        put(ops[0], a * b, w)
+    elif m in ('cdqe', 'cwde'):
+        c.r[RAX] = _sx(c.r[RAX], w // 2) & _mask(w)
+    elif m in ('cqo', 'cdq'):
+        c.r[RDX] = _mask(w) if _sign(c.r[RAX], w) else 0
+    elif m == 'push':
+        push(get(ops[0], 8))
+    elif m == 'pop':
+        put(ops[0], pop(), 8)
+    elif m == 'leave':
+        c.r[RSP] = c.r[RBP]
+        c.r[RBP] = pop()
+    elif m == 'cmov':
+        v = get(ops[1])
+        put(ops[0], v if c.cond(ins.cc) else get(ops[0]), w)
+    elif m == 'set':
+        put(ops[0], int(c.cond(ins.cc)), 1)
+    else:
+        raise NotImplementedError(m)
+    return nxt
+
+
+def _eval(e, syms):
+    return e.c + sum(k * syms[s] for s, k in e.t)
+
+
+def contains(v, word, bases, syms):
+    """Is the concrete 64-bit word a member of the abstract value v?"""
+    if v.reg is not None:
+        word = (word - bases[v.reg]) & M64
+    lo = _eval(v.iv.lo, syms) if v.iv.lo is not None else None
+    hi = _eval(v.iv.hi, syms) if v.iv.hi is not None else None
+    if lo is None:
+        return True  # some word + k * 2**64 is always below hi
+    cand = word + -((word - lo) // (1 << 64)) * (1 << 64)
+    for _ in range(3):
+        if hi is not None and cand > hi:
+            return False
+        if v.iv.st <= 1 or (cand - lo) % v.iv.st == 0:
+            return True
+        cand += 1 << 64
+    return False
+
+
+def run_checked(funcs, contracts, name, cpu, mem, steps=None):
+    """Run function `name` to its ret, checking the abstract semantics at every step.
+
+    funcs: address -> Function; contracts: address -> Contract.
+    Raises Fault (memory), SoundnessBug (abstraction does not cover the execution),
+    or mcv.semantics.Violation (policy check failed on this path).
+    """
+    steps = steps if steps is not None else [0]
+    fn = funcs[name]
+    contract = contracts[fn.addr]
+    cx, st = Ctx(contract, contracts, strict=True), initial_state(contract)
+    syms = {REGS[i]: _sx(cpu.r[i], 8) for i in range(16)}
+    bases = {r: cpu.r[REGS.index(r)] for r in contract.regions}
+    bases[STACK] = cpu.r[RSP]
+    pc = fn.addr
+    while True:
+        steps[0] += 1
+        if steps[0] > 200000:
+            raise RuntimeError('step limit')
+        ins = decode(fn.code, pc - fn.addr, pc)
+        succ = step(ins, st, cx)
+        want = ins.target if ins.mnem == 'jmp' or (ins.mnem == 'jcc' and cpu.cond(ins.cc)) else None
+        npc = execute(ins, cpu, mem)
+        if ins.mnem == 'ret':
+            return
+        if ins.mnem == 'call':
+            run_checked(funcs, contracts, npc, cpu, mem, steps)
+            npc = ins.addr + ins.size
+        match = [s for t, s in succ if t == want]
+        if not match:
+            raise SoundnessBug('%r: concrete execution took a branch the abstraction calls impossible' % ins)
+        st, pc = match[0], npc
+        for i in range(16):
+            if not contains(st.regs[i], cpu.r[i], bases, syms):
+                raise SoundnessBug('%r: %s = %#x is outside %r' % (ins, REGS[i], cpu.r[i], st.regs[i]))
+        for s, (lo, hi) in st.env.items():
+            if not lo <= syms[s] <= hi:
+                raise SoundnessBug('%r: symbol %s = %d outside [%d, %d]' % (ins, s, syms[s], lo, hi))
+        for off, (size, v) in st.stack.items():
+            if not contains(v, mem.read((bases[STACK] + off) & M64, size), bases, syms):
+                raise SoundnessBug('%r: stack slot %d does not match' % (ins, off))
+
+
+def run_concrete(funcs, addr, cpu, mem, limit=200000):
+    """Plain execution with no abstract checking: only Mem can object."""
+    pc, depth = addr, 0
+    for _ in range(limit):
+        fn = next(f for f in funcs.values() if f.addr <= pc < f.addr + len(f.code))
+        ins = decode(fn.code, pc - fn.addr, pc)
+        pc = execute(ins, cpu, mem)
+        depth += (ins.mnem == 'call') - (ins.mnem == 'ret')
+        if depth < 0:
+            if pc != SENTINEL:
+                raise Fault('returned to %x instead of the caller' % pc)
+            return
+    raise RuntimeError('step limit')

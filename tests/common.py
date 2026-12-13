@@ -1,0 +1,46 @@
+"""Shared test helpers: building the sample programs."""
+import os
+import subprocess
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROGRAMS = os.path.join(HERE, 'programs')
+
+# Integer-only code, no library calls, a linked ELF so that calls are resolved.
+BASE = ['-mgeneral-regs-only', '-fno-builtin', '-fno-stack-protector',
+        '-nostdlib', '-static', '-Wl,-e,0', '-Wl,--build-id=none']
+
+# -fno-ipa-ra: at call sites the verifier assumes the plain ABI (callee may clobber
+# every caller-saved register); GCC otherwise exploits knowledge of the callee.
+CONFIGS = {
+    'gcc-O1': ['gcc', '-O1', '-fno-ipa-ra'],
+    'gcc-O2': ['gcc', '-O2', '-fno-ipa-ra', '-fno-tree-loop-distribute-patterns'],
+    'gcc-Os': ['gcc', '-Os', '-fno-ipa-ra'],
+    'clang-O1': ['clang', '-O1'],
+    'clang-O2': ['clang', '-O2', '-fno-unroll-loops'],
+    'clang-Os': ['clang', '-Os'],
+}
+
+# Safe functions the analyzer cannot yet certify (the verifier rejects them: a
+# false alarm, never a soundness problem). GCC -O2 unrolls these loops by two,
+# which needs a parity relation between pointer and length the domain lacks.
+KNOWN_GAPS = {('gcc-O2', 'fill'), ('gcc-O2', 'max')}
+
+_dir = tempfile.TemporaryDirectory(prefix='mcv-test-')
+
+
+def build(tag, sources, cmd):
+    out = os.path.join(_dir.name, tag)
+    if not os.path.exists(out):
+        subprocess.run(cmd + BASE + ['-o', out] + [os.path.join(PROGRAMS, s) for s in sources],
+                       check=True, stderr=subprocess.DEVNULL)
+    return out
+
+
+def have(tool):
+    from shutil import which
+    return which(tool) is not None
+
+
+def configs():
+    return {k: v for k, v in CONFIGS.items() if have(v[0])}

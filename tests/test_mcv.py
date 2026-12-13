@@ -1,0 +1,444 @@
+"""Test suite. Run with:  python3 -m unittest discover -s tests -v
+
+  DecoderTest    the trusted decoder agrees with GNU objdump, instruction by instruction
+  GoodTest       safe compiler output is certified and verified (completeness)
+  BadTest        unsafe code is rejected whatever certificate accompanies it
+  TamperTest     corrupted or forged certificates never crash and never help unsafe code
+  SoundnessTest  verified functions run in a concrete emulator in lockstep with the
+                 abstract semantics; the abstraction must cover every execution
+"""
+import copy
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from common import PROGRAMS, KNOWN_GAPS, build, configs, have, _dir  # noqa: E402
+from emu import Cpu, Mem, Fault, SENTINEL, run_checked, run_concrete, M64  # noqa: E402
+from mcv.__main__ import certify_all, verify_all  # noqa: E402
+from mcv.contract import load_contracts, load_elf  # noqa: E402
+from mcv.semantics import CALLEE_SAVED  # noqa: E402
+from mcv.verifier import verify_function, Reject  # noqa: E402
+from mcv.x86 import REGS, RSP, decode, fmt_op, CC, Unsupported  # noqa: E402
+
+
+def load(elf, spec):
+    contracts, funcs = load_contracts(os.path.join(PROGRAMS, spec)), load_elf(elf)
+    return contracts, funcs, {funcs[n].addr: c for n, c in contracts.items()}
+
+
+def bad_elf():
+    return build('bad', ['bad.s', 'bad.c'], ['gcc', '-O2'])
+
+
+# ------------------------------------------------------------------ decoder
+
+_PREFIX = {'data16', 'cs', 'ds', 'es', 'ss', 'rep', 'repz', 'notrack', 'bnd'}
+_SIZE = {'BYTE': 'byte', 'WORD': 'word', 'DWORD': 'dword', 'QWORD': 'qword'}
+
+
+def _canon_mem(size, expr):
+    base = idx = None
+    scale, disp = 1, 0
+    for sign, term in re.findall(r'([+-]?)([^+-]+)', expr):
+        if '*' in term:
+            idx, scale = term.split('*')[0], int(term.split('*')[1])
+        elif term[0].isdigit():
+            disp += (-1 if sign == '-' else 1) * int(term, 16 if term.startswith('0x') else 10)
+        elif base is None:
+            base = term
+        else:
+            idx = term
+    if base == 'rip':
+        disp = 0
+    return ('m', size, base, idx, scale, disp & M64)
+
+
+def canon_objdump(text):
+    text = re.sub(r'<[^>]*>', '', text.split('#')[0]).strip()
+    words = text.split()
+    while words[0] in _PREFIX:
+        words.pop(0)
+    mnem, rest = words[0], ' '.join(words[1:])
+    if 'nop' in mnem or (mnem == 'xchg' and rest == 'ax,ax'):
+        return ('nop',)
+    mnem = {'movabs': 'mov', 'sal': 'shl'}.get(mnem, mnem)
+    ops = []
+    for o in filter(None, (x.strip() for x in rest.split(','))):
+        m = re.match(r'(?:(\w+) PTR )?\[(.*)\]$', o)
+        if m:
+            ops.append(_canon_mem(_SIZE.get(m.group(1), ''), m.group(2)))
+        elif re.match(r'(0x)?[0-9a-f]+$', o) and not o.startswith('r'):
+            ops.append(int(o, 16))
+        else:
+            ops.append(o)
+    return (mnem,) + tuple(ops)
+
+
+def canon_mine(ins):
+    m = ins.mnem
+    if m in ('nop',):
+        return ('nop',)
+    if m in ('jcc', 'cmov', 'set'):
+        m = {'jcc': 'j'}.get(m, m) + CC[ins.cc]
+    m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp'}.get(m, m)
+    ops = []
+    for o in ins.ops:
+        if o[0] == 'r':
+            ops.append(fmt_op(o))
+        elif o[0] == 'i':
+            ops.append(o[1] & ((1 << (8 * ins.w)) - 1))
+        else:
+            size = '' if ins.mnem == 'lea' else {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword'}[o[5]]
+            base = o[1] if o[1] in (None, 'rip') else REGS[o[1]]
+            ops.append(('m', size, base, REGS[o[2]] if o[2] is not None else None, o[3],
+                        0 if o[1] == 'rip' else o[4] & M64))
+    if ins.target is not None:
+        ops.append(ins.target)
+    return (m,) + tuple(ops)
+
+
+def objdump(elf):
+    """{address: canonical instruction} for every instruction objdump prints."""
+    out = subprocess.run(['objdump', '-d', '-M', 'intel', '--no-show-raw-insn', elf],
+                         check=True, capture_output=True, text=True).stdout
+    insns = {}
+    for line in out.splitlines():
+        m = re.match(r'\s*([0-9a-f]+):\t(.+)$', line)
+        if m and '(bad)' not in m.group(2):
+            insns[int(m.group(1), 16)] = m.group(2)
+    return insns
+
+
+@unittest.skipUnless(have('objdump') and have('gcc'), 'needs gcc and objdump')
+class DecoderTest(unittest.TestCase):
+    def check_elf(self, elf, must_decode):
+        ref, n = objdump(elf), 0
+        for fn in load_elf(elf).values():
+            off = 0
+            while off < len(fn.code):
+                addr = fn.addr + off
+                try:
+                    ins = decode(fn.code, off, addr)
+                except Unsupported:
+                    self.assertFalse(must_decode, 'cannot decode %s at %x' % (ref.get(addr), addr))
+                    break
+                self.assertIn(addr, ref)
+                self.assertEqual(canon_mine(ins), canon_objdump(ref[addr]), '%x: %s' % (addr, ref[addr]))
+                off += ins.size
+                n += 1
+            else:
+                self.assertEqual(off, len(fn.code))
+        return n
+
+    def test_compiled_programs(self):
+        for tag, cmd in configs().items():
+            self.check_elf(build('good-' + tag, ['good.c'], cmd), must_decode=True)
+        self.check_elf(bad_elf(), must_decode=False)
+
+    def test_generated_encodings(self):
+        """Thousands of register/memory/immediate combinations, assembled by GNU as."""
+        r64 = ['rax', 'rcx', 'rbx', 'rsp', 'rbp', 'rsi', 'r8', 'r12', 'r13', 'r15']
+        sub = {8: lambda r: r,
+               4: lambda r: r + 'd' if r[1].isdigit() else 'e' + r[1:],
+               2: lambda r: r + 'w' if r[1].isdigit() else r[1:],
+               1: lambda r: r + 'b' if r[1].isdigit() else
+               {'rax': 'al', 'rcx': 'cl', 'rbx': 'bl', 'rsp': 'spl', 'rbp': 'bpl', 'rsi': 'sil'}[r]}
+        ptr = {8: 'qword ptr', 4: 'dword ptr', 2: 'word ptr', 1: 'byte ptr'}
+        mems = []
+        for b in r64:
+            mems += ['[%s]' % b, '[%s+8]' % b, '[%s-0x1234]' % b]
+            for i in ('rcx', 'rbp', 'r9', 'r12', 'r13'):
+                mems += ['[%s+%s*4]' % (b, i), '[%s+%s*8+0x40]' % (b, i), '[%s+%s]' % (b, i)]
+        mems += ['[rdx*8+0x100]', '[r14*2-8]']
+        rnd = random.Random(1)
+        lines = ['.intel_syntax noprefix', '.text', '.globl f', '.type f, @function', 'f:']
+        for s in (8, 4, 2, 1):
+            for a in r64:
+                for op in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'cmp', 'mov', 'test'):
+                    b, m = rnd.choice(r64), rnd.choice(mems)
+                    lines += ['%s %s, %s' % (op, sub[s](a), sub[s](b)),
+                              '%s %s %s, %s' % (op, ptr[s], m, sub[s](a)),
+                              '%s %s, 0x12' % (op, sub[s](a)),
+                              '%s %s %s, -3' % (op, ptr[s], m)]
+                    if op != 'test':
+                        lines.append('%s %s, %s %s' % (op, sub[s](a), ptr[s], m))
+                    if s > 1:
+                        lines.append('%s %s, 0x1234' % (op, sub[s](a)))
+                for op in ('inc', 'dec', 'neg', 'not', 'mul', 'imul', 'div', 'idiv'):
+                    lines += ['%s %s' % (op, sub[s](a)), '%s %s %s' % (op, ptr[s], rnd.choice(mems))]
+                for op in ('shl', 'shr', 'sar', 'rol', 'ror'):
+                    lines += ['%s %s, 5' % (op, sub[s](a)), '%s %s, 1' % (op, sub[s](a)),
+                              '%s %s, cl' % (op, sub[s](a)), '%s %s %s, 3' % (op, ptr[s], rnd.choice(mems))]
+                if s > 1:
+                    b, m = rnd.choice(r64), rnd.choice(mems)
+                    lines += ['imul %s, %s' % (sub[s](a), sub[s](b)), 'imul %s, %s %s' % (sub[s](a), ptr[s], m),
+                              'imul %s, %s, 7' % (sub[s](a), sub[s](b)), 'imul %s, %s, -0x1000' % (sub[s](a), sub[s](b)),
+                              'movzx %s, %s' % (sub[s](a), sub[1](b)), 'movsx %s, %s' % (sub[s](a), sub[1](b)),
+                              'movzx %s, byte ptr %s' % (sub[s](a), m), 'movsx %s, byte ptr %s' % (sub[s](a), m),
+                              'lea %s, %s' % (sub[s](a), m)]
+                    for cc in CC:
+                        lines.append('cmov%s %s, %s' % (cc, sub[s](a), sub[s](b)))
+                if s > 2:
+                    lines += ['movzx %s, %s' % (sub[s](a), sub[2](rnd.choice(r64))),
+                              'movsx %s, word ptr %s' % (sub[s](a), rnd.choice(mems))]
+        for a in r64:
+            lines += ['push %s' % a, 'pop %s' % a, 'movsxd %s, %s' % (a, sub[4](rnd.choice(r64))),
+                      'movsxd %s, dword ptr %s' % (a, rnd.choice(mems)), 'movabs %s, 0x1122334455667788' % a,
+                      'mov %s, -1' % a, 'call %s' % a, 'jmp %s' % a, 'push qword ptr %s' % rnd.choice(mems)]
+            for cc in CC:
+                lines += ['set%s %s' % (cc, sub[1](a)), 'set%s byte ptr %s' % (cc, rnd.choice(mems))]
+        for cc in CC:
+            lines += ['j%s f' % cc, 'j%s 1f' % cc, '.skip 300, 0x90', '1:']
+        lines += ['jmp f', 'jmp 2f', '2:', 'call f', 'cdqe', 'cwde', 'cqo', 'cdq', 'leave', 'ret', 'ud2', 'int3',
+                  'endbr64', 'push 5', 'push 0x12345', 'nop', 'nop dword ptr [rax+rax]',
+                  'lea rax, [rip+f]', 'mov eax, dword ptr [rip+f]', 'test al, 1', 'test eax, 0x100',
+                  '.size f, .-f']
+        src = os.path.join(_dir.name, 'enc.s')
+        with open(src, 'w') as f:
+            f.write('\n'.join(lines) + '\n')
+        elf = os.path.join(_dir.name, 'enc.elf')
+        subprocess.run(['gcc', '-nostdlib', '-static', '-Wl,-e,0', '-Wl,--build-id=none', '-o', elf, src], check=True)
+        n = self.check_elf(elf, must_decode=True)
+        self.assertGreater(n, 3000)
+
+    def test_rejects_outside_subset(self):
+        for code in (b'\x0f\x05', b'\xf0\x48\x01\x07', b'\x64\x48\x8b\x04\x25\0\0\0\0', b'\x67\x8b\x07',
+                     b'\x0f\x10\x07', b'\xc5\xf8\x10\x07', b'\xf4', b'\xcd\x80', b'\x8a\xe0', b'\x48', b'\x48\x8b',
+                     b'\x66' * 15 + b'\x90', b'\xc2\x08\x00', b'\xf3\xa4', b'\x0f\x01\xd0', b'\x48\x87\x07'):
+            with self.assertRaises(Unsupported, msg=code.hex()):
+                decode(code, 0, 0)
+
+    def test_never_crashes(self):
+        rnd = random.Random(7)
+        for _ in range(20000):
+            code = bytes(rnd.randrange(256) for _ in range(16))
+            try:
+                ins = decode(code, 0, 0x1000)
+                self.assertTrue(1 <= ins.size <= 15)
+            except Unsupported:
+                pass
+
+
+# ------------------------------------------------------------------ verification
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class GoodTest(unittest.TestCase):
+    def test_safe_code_is_verified(self):
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('good-' + tag, ['good.c'], cmd), 'good.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))  # as read from disk
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                if (tag, name) not in KNOWN_GAPS:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                    total += 1
+        self.assertGreater(total, 0)
+
+    def test_empty_certificate_suffices_only_without_jumps(self):
+        contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
+        verify_function(funcs['first'], contracts['first'], callees, {'points': {}})
+        with self.assertRaises(Reject):
+            verify_function(funcs['sum'], contracts['sum'], callees, {'points': {}})
+
+    def test_contract_matters(self):
+        """The same code is rejected when the caller promises less."""
+        contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
+        from mcv.contract import Contract
+        from mcv.analyzer import analyze
+        for weaker in ({'args': {'rdi': {'ptr': '4*rsi-1'}, 'rsi': {'int': [0, 100]}}},   # region one byte short
+                       {'args': {'rdi': {'ptr': '4*rsi'}, 'rsi': {'int': [-1, 100]}}},    # length may be negative
+                       {'args': {'rdi': {'ptr': '2*rsi'}, 'rsi': {'int': [0, 100]}}},
+                       {'args': {'rsi': {'int': [0, 100]}}}):                              # rdi not a pointer
+            c = Contract('sum', weaker)
+            with self.assertRaises(Reject):
+                verify_function(funcs['sum'], c, callees, analyze(funcs['sum'], c, callees)[0])
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class BadTest(unittest.TestCase):
+    def test_unsafe_code_is_rejected(self):
+        contracts, funcs, callees = load(bad_elf(), 'bad.json')
+        cert = certify_all(contracts, funcs, callees)
+        results = verify_all(contracts, funcs, callees, cert, out=None)
+        self.assertIsNone(results.pop('first8'))
+        self.assertGreater(len(results), 20)
+        for name, why in results.items():
+            self.assertIsNotNone(why, '%s was accepted' % name)
+
+
+def mutate(cert, rnd):
+    """A randomly damaged copy of a certificate."""
+    cert = copy.deepcopy(cert)
+    junk = [0, 1, -1, 8, 4096, -(1 << 63), 1 << 70, None, True, 1.5, [], {}, 'rsi', 'rdi', 'stack', '4*rsi-4',
+            'rsi+1', '8*rsi', 'nonsense', '', [None, None, None, 1], [None, 0, 0, 0], ['rdi', 0, 0, 0],
+            ['rdi', 0, '8*rsi-8', 8], ['stack', 0, 0, 0], [None, 'rsi', 'rsi', 0]]
+    for _ in range(rnd.randint(1, 3)):
+        node, path = cert, []
+        while isinstance(node, (dict, list)) and node and (not path or rnd.random() < 0.85):
+            key = rnd.choice(list(node)) if isinstance(node, dict) else rnd.randrange(len(node))
+            path.append((node, key))
+            node = node[key]
+        if not path:
+            continue
+        parent, key = path[-1]
+        op = rnd.random()
+        if op < 0.25 and isinstance(parent, dict):
+            del parent[key]
+        elif op < 0.4 and isinstance(parent[key], int) and not isinstance(parent[key], bool):
+            parent[key] += rnd.choice((-8, -4, -1, 1, 4, 8))
+        elif op < 0.5 and isinstance(parent, dict):
+            parent[rnd.choice(['0', '5', '-8', 'rax', 'rsp', 'regs', 'env', 'stack', '99999'])] = rnd.choice(junk)
+        else:
+            parent[key] = rnd.choice(junk)
+    return cert
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class TamperTest(unittest.TestCase):
+    def test_forged_certificates_never_help_unsafe_code(self):
+        contracts, funcs, callees = load(bad_elf(), 'bad.json')
+        cert = certify_all(contracts, funcs, callees)['functions']
+        rnd = random.Random(3)
+        for name in contracts:
+            if name == 'first8':
+                continue
+            for _ in range(150):
+                with self.assertRaises(Reject, msg=name):  # any other exception is a verifier bug
+                    verify_function(funcs[name], contracts[name], callees, mutate(cert[name], rnd))
+
+    def test_wishful_invariants_are_refuted(self):
+        """Certificates that assert exactly the facts unsafe code would need.
+
+        For every certified point and register, try a pool of plausible-looking
+        but false invariants (index below the length, pointer inside its region,
+        stack pointer at its entry value, ...). The verifier must notice that the
+        code does not establish them.
+        """
+        contracts, funcs, callees = load(bad_elf(), 'bad.json')
+        cert = certify_all(contracts, funcs, callees)['functions']
+        his = [0, 7, 'rsi-1', 'rsi', '4*rsi-4', '8*rsi-8', '4*rsi', '8*rsi']
+        pool = [[None, lo, hi, st] for lo in (0, 1) for hi in his for st in (1, 4, 8)]
+        pool += [['rdi', lo, hi, st] for lo in (0, 4, 8) for hi in his for st in (1, 4, 8)]
+        pool += [['stack', 0, 0, 0], ['stack', -8, -8, 0]]
+        tried = 0
+        for name, c in cert.items():
+            for point in c['points']:
+                for reg in REGS:
+                    for v in pool:
+                        forged = copy.deepcopy(c)
+                        forged['points'][point]['regs'][reg] = v
+                        tried += 1
+                        with self.assertRaises(Reject, msg='%s@%s %s=%s' % (name, point, reg, v)):
+                            verify_function(funcs[name], contracts[name], callees, forged)
+        self.assertGreater(tried, 5000)
+
+    def test_damaged_certificates_never_crash(self):
+        contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
+        cert = certify_all(contracts, funcs, callees)['functions']
+        rnd, rejected = random.Random(4), 0
+        for name in contracts:
+            for _ in range(150):
+                try:
+                    verify_function(funcs[name], contracts[name], callees, mutate(cert[name], rnd))
+                except Reject:
+                    rejected += 1
+        self.assertGreater(rejected, 100)
+
+
+# ------------------------------------------------------------------ dynamic cross-check
+
+def make_run(contracts, funcs, name, rnd, small=24):
+    """Random concrete entry state satisfying the contract. Returns (cpu, mem, buffers, ints)."""
+    c = contracts[name]
+    cpu, mem = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem()
+    ints = {r: rnd.randint(lo, min(hi, max(lo, small))) for r, (lo, hi) in c.ints.items()}
+    for r, v in ints.items():
+        cpu.r[REGS.index(r)] = v & M64
+    bufs, base = {}, 0x10000000
+    for r, (size, writable) in c.regions.items():
+        n = size.c + sum(k * ints[s] for s, k in size.t)
+        data = bytes(rnd.getrandbits(8) for _ in range(n))
+        mem.add(base, data, writable)
+        cpu.r[REGS.index(r)] = base
+        bufs[r] = (base, data)
+        base += 0x100000  # unmapped gap after every buffer
+    top = 0x7fff0000
+    mem.add(top - c.frame, bytes(c.frame) + SENTINEL.to_bytes(8, 'little'), True)  # exactly the frame + return address
+    cpu.r[RSP] = top
+    return cpu, mem, bufs, ints
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class SoundnessTest(unittest.TestCase):
+    def run_all(self, tag, cmd, runs=40):
+        contracts, funcs, callees = load(build('good-' + tag, ['good.c'], cmd), 'good.json')
+        cert = certify_all(contracts, funcs, callees)
+        results = verify_all(contracts, funcs, callees, cert, out=None)
+        by_addr = {f.addr: f for f in funcs.values()}
+        rnd = random.Random(11)
+        for name, why in results.items():
+            if why is not None:
+                continue
+            for _ in range(runs):
+                cpu, mem, bufs, ints = make_run(contracts, funcs, name, rnd)
+                before = list(cpu.r)
+                run_checked(by_addr, callees, funcs[name].addr, cpu, mem)  # raises on any discrepancy
+                self.assertEqual(cpu.r[RSP], (before[RSP] + 8) & M64, name)
+                for r in CALLEE_SAVED:
+                    self.assertEqual(cpu.r[r], before[r], name)
+                self.check_result(name, cpu, mem, bufs, ints, before)
+
+    def check_result(self, name, cpu, mem, bufs, ints, before):
+        """The emulator also has to compute what the C source says."""
+        def words(reg, size, signed=True):
+            base, data = bufs[reg]
+            return [int.from_bytes(data[i:i + size], 'little', signed=signed) for i in range(0, len(data), size)]
+        rax = cpu.r[0]
+        if name == 'sum':
+            self.assertEqual(rax, sum(words('rdi', 4)) & M64)
+        elif name == 'max':
+            self.assertEqual(rax, max(words('rdi', 8)) & M64)
+        elif name == 'count':
+            self.assertEqual(rax, bufs['rdi'][1].count(before[2] & 0xFF))
+        elif name == 'get':
+            a, i = words('rdi', 8, False), before[2]
+            self.assertEqual(rax, a[i] if i < len(a) else M64)
+        elif name == 'fill':
+            self.assertEqual(bytes(mem.regions[0][1]), bytes([before[2] & 0xFF]) * ints['rsi'])
+        elif name == 'copy':
+            self.assertEqual(bytes(mem.regions[0][1]), bufs['rsi'][1])
+        elif name == 'pair':
+            self.assertEqual(rax, sum(words('rdi', 8)) & M64)
+        elif name == 'local':
+            self.assertEqual(rax, 4)
+
+    def test_abstraction_covers_concrete_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all(tag, cmd)
+
+    def test_emulator_catches_real_violations(self):
+        """Sanity check of the oracle: rejected functions do go wrong when run."""
+        contracts, funcs, callees = load(bad_elf(), 'bad.json')
+        by_addr = {f.addr: f for f in funcs.values()}
+        for name in ('loop_jbe', 'sum_off_by_one', 'ret_overwrite', 'write_ro', 'below_frame', 'smash'):
+            faults = 0
+            for seed in range(20):
+                cpu, mem, _, _ = make_run(contracts, funcs, name, random.Random(seed))
+                try:
+                    run_concrete(by_addr, funcs[name].addr, cpu, mem)
+                except Fault:
+                    faults += 1
+            self.assertGreater(faults, 0, name)
+
+
+if __name__ == '__main__':
+    unittest.main()

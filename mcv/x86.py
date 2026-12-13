@@ -1,0 +1,284 @@
+"""x86-64 instruction decoder for the supported integer subset.
+
+TRUSTED. Fail closed: any byte sequence outside the subset raises Unsupported,
+which the verifier turns into a rejection.
+
+Operands are tuples:
+  ('r', index, size)                      register, size in bytes
+  ('i', value)                            immediate, sign-extended as encoded
+  ('m', base, index, scale, disp, size)   memory; base is a register index,
+                                          None, or 'rip' (disp then absolute)
+"""
+REGS = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi'] + ['r%d' % i for i in range(8, 16)]
+RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = range(8)
+CC = ['o', 'no', 'b', 'ae', 'e', 'ne', 'be', 'a', 's', 'ns', 'p', 'np', 'l', 'ge', 'le', 'g']
+ALU = ['add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'cmp']
+SHIFT = {0: 'rol', 1: 'ror', 4: 'shl', 5: 'shr', 7: 'sar'}
+GRP3 = {2: 'not', 3: 'neg', 4: 'mul', 5: 'imul1', 6: 'div', 7: 'idiv'}
+MAXLEN = 15
+
+
+class Unsupported(Exception):
+    pass
+
+
+class Insn:
+    __slots__ = ('addr', 'size', 'mnem', 'ops', 'w', 'cc', 'target')
+
+    def __repr__(self):
+        return '%x: %s' % (self.addr, fmt(self))
+
+
+def decode(code, off, addr, end=None):
+    """Decode one instruction at code[off], whose address is addr."""
+    end = len(code) if end is None else end
+    p = off
+
+    def u8():
+        nonlocal p
+        if p >= end:
+            raise Unsupported('truncated instruction')
+        p += 1
+        return code[p - 1]
+
+    def imm(n):
+        nonlocal p
+        if p + n > end:
+            raise Unsupported('truncated instruction')
+        p += n
+        return int.from_bytes(code[p - n:p], 'little', signed=True)
+
+    p66 = rep = seg = False
+    rex = 0
+    b = u8()
+    while b in (0x66, 0xF3, 0x2E, 0x3E, 0x26, 0x36):
+        if b == 0x66:
+            p66 = True
+        elif b == 0xF3:
+            rep = True
+        else:
+            seg = True
+        b = u8()
+    if 0x40 <= b <= 0x4F:
+        rex, b = b, u8()
+    W = 8 if rex & 8 else 2 if p66 else 4
+    xb, xx, xr = (rex & 1) << 3, (rex & 2) << 2, (rex & 4) << 1
+
+    def R(i, s):
+        if s == 1 and not rex and 4 <= i <= 7:
+            raise Unsupported('high-byte register')
+        return ('r', i, s)
+
+    def modrm(s):
+        """Returns (raw reg field, r/m operand, extended reg index)."""
+        m = u8()
+        mod, reg, rm = m >> 6, (m >> 3) & 7, m & 7
+        if mod == 3:
+            return reg, R(rm | xb, s), reg | xr
+        base = idx = None
+        scale, disp = 1, 0
+        if rm == 4:
+            sib = u8()
+            i = ((sib >> 3) & 7) | xx
+            if i != 4:
+                idx, scale = i, 1 << (sib >> 6)
+            if sib & 7 == 5 and mod == 0:
+                disp = imm(4)
+            else:
+                base = (sib & 7) | xb
+        elif rm == 5 and mod == 0:
+            base, disp = 'rip', imm(4)
+        else:
+            base = rm | xb
+        if mod == 1:
+            disp = imm(1)
+        elif mod == 2:
+            disp = imm(4)
+        return reg, ('m', base, idx, scale, disp, s), reg | xr
+
+    ins = Insn()
+    ins.addr, ins.cc, ins.target, ins.w = addr, None, None, W
+    mnem, ops, rel = None, (), None
+
+    if b < 0x40 and (b & 7) < 6:
+        form = b & 7
+        w = 1 if form in (0, 2, 4) else W
+        if form < 4:
+            _, rm, reg = modrm(w)
+            ops = (rm, R(reg, w)) if form < 2 else (R(reg, w), rm)
+        else:
+            ops = (R(0, w), ('i', imm(min(w, 4))))
+        mnem, ins.w = ALU[b >> 3], w
+    elif 0x50 <= b <= 0x5F:
+        mnem, ops, ins.w = ('push' if b < 0x58 else 'pop'), (R((b & 7) | xb, 8),), 8
+    elif b == 0x63 and rex & 8:
+        _, rm, reg = modrm(4)
+        mnem, ops = 'movsxd', (R(reg, 8), rm)
+    elif b in (0x68, 0x6A):
+        mnem, ops, ins.w = 'push', (('i', imm(4 if b == 0x68 else 1)),), 8
+    elif b in (0x69, 0x6B):
+        _, rm, reg = modrm(W)
+        mnem, ops = 'imul', (R(reg, W), rm, ('i', imm(min(W, 4) if b == 0x69 else 1)))
+    elif 0x70 <= b <= 0x7F:
+        mnem, ins.cc, rel = 'jcc', b & 15, imm(1)
+    elif b in (0x80, 0x81, 0x83):
+        w = 1 if b == 0x80 else W
+        k, rm, _ = modrm(w)
+        mnem, ops, ins.w = ALU[k], (rm, ('i', imm(min(w, 4) if b == 0x81 else 1))), w
+    elif b in (0x84, 0x85):
+        w = 1 if b == 0x84 else W
+        _, rm, reg = modrm(w)
+        mnem, ops, ins.w = 'test', (rm, R(reg, w)), w
+    elif 0x88 <= b <= 0x8B:
+        w = 1 if b in (0x88, 0x8A) else W
+        _, rm, reg = modrm(w)
+        mnem, ins.w = 'mov', w
+        ops = (rm, R(reg, w)) if b < 0x8A else (R(reg, w), rm)
+    elif b == 0x8D:
+        _, rm, reg = modrm(0)
+        if rm[0] != 'm':
+            raise Unsupported('lea with register operand')
+        mnem, ops = 'lea', (R(reg, W), rm)
+    elif b == 0x90 and not rex & 1:
+        mnem = 'nop'
+    elif b == 0x98 and W >= 4:
+        mnem = 'cdqe' if W == 8 else 'cwde'
+    elif b == 0x99 and W >= 4:
+        mnem = 'cqo' if W == 8 else 'cdq'
+    elif b in (0xA8, 0xA9):
+        w = 1 if b == 0xA8 else W
+        mnem, ops, ins.w = 'test', (R(0, w), ('i', imm(min(w, 4)))), w
+    elif 0xB0 <= b <= 0xB7:
+        mnem, ops, ins.w = 'mov', (R((b & 7) | xb, 1), ('i', imm(1))), 1
+    elif 0xB8 <= b <= 0xBF:
+        mnem, ops = 'mov', (R((b & 7) | xb, W), ('i', imm(W)))
+    elif b in (0xC0, 0xC1, 0xD0, 0xD1, 0xD2, 0xD3):
+        w = 1 if b in (0xC0, 0xD0, 0xD2) else W
+        k, rm, _ = modrm(w)
+        if k not in SHIFT:
+            raise Unsupported('shift group /%d' % k)
+        cnt = ('i', imm(1) & 0xFF) if b < 0xD0 else ('i', 1) if b < 0xD2 else ('r', RCX, 1)
+        mnem, ops, ins.w = SHIFT[k], (rm, cnt), w
+    elif b == 0xC3:
+        mnem = 'ret'
+    elif b == 0xC9:
+        mnem = 'leave'
+    elif b == 0xCC:
+        mnem = 'int3'
+    elif b in (0xC6, 0xC7):
+        w = 1 if b == 0xC6 else W
+        k, rm, _ = modrm(w)
+        if k:
+            raise Unsupported('C6/C7 /%d' % k)
+        mnem, ops, ins.w = 'mov', (rm, ('i', imm(min(w, 4)))), w
+    elif b == 0xE8:
+        mnem, rel = 'call', imm(4)
+    elif b in (0xE9, 0xEB):
+        mnem, rel = 'jmp', imm(4 if b == 0xE9 else 1)
+    elif b in (0xF6, 0xF7):
+        w = 1 if b == 0xF6 else W
+        k, rm, _ = modrm(w)
+        ins.w = w
+        if k < 2:
+            mnem, ops = 'test', (rm, ('i', imm(min(w, 4))))
+        else:
+            mnem, ops = GRP3[k], (rm,)
+    elif b in (0xFE, 0xFF):
+        w = 1 if b == 0xFE else W
+        k, rm, _ = modrm(w)
+        ins.w = w
+        if k < 2:
+            mnem, ops = ('inc', 'dec')[k], (rm,)
+        elif b == 0xFF and k in (2, 4, 6):
+            if p66:
+                raise Unsupported('16-bit branch or push')
+            rm = rm[:-1] + (8,)
+            mnem, ops, ins.w = {2: 'call_ind', 4: 'jmp_ind', 6: 'push'}[k], (rm,), 8
+        else:
+            raise Unsupported('FE/FF /%d' % k)
+    elif b == 0x0F:
+        b = u8()
+        if b == 0x0B:
+            mnem = 'ud2'
+        elif b == 0x1F:
+            k, rm, _ = modrm(W)
+            if k:
+                raise Unsupported('0F 1F /%d' % k)
+            mnem = 'nop'
+        elif b == 0x1E and rep and not rex and u8() == 0xFA:
+            mnem = 'endbr64'
+        elif 0x40 <= b <= 0x4F:
+            _, rm, reg = modrm(W)
+            mnem, ins.cc, ops = 'cmov', b & 15, (R(reg, W), rm)
+        elif 0x80 <= b <= 0x8F:
+            mnem, ins.cc, rel = 'jcc', b & 15, imm(4)
+        elif 0x90 <= b <= 0x9F:
+            _, rm, _ = modrm(1)
+            mnem, ins.cc, ops, ins.w = 'set', b & 15, (rm,), 1
+        elif b == 0xAF:
+            _, rm, reg = modrm(W)
+            mnem, ops = 'imul', (R(reg, W), rm)
+        elif b in (0xB6, 0xB7, 0xBE, 0xBF):
+            _, rm, reg = modrm(1 if b & 1 == 0 else 2)
+            mnem, ops = ('movzx' if b < 0xBE else 'movsx'), (R(reg, W), rm)
+        else:
+            raise Unsupported('opcode 0f %02x' % b)
+    else:
+        raise Unsupported('opcode %02x' % b)
+
+    if rep and mnem not in ('endbr64', 'ret', 'nop'):
+        raise Unsupported('rep prefix on %s' % mnem)
+    if seg and mnem != 'nop':
+        raise Unsupported('segment prefix on %s' % mnem)
+    if p66 and mnem in ('jcc', 'jmp', 'call', 'ret', 'push', 'pop', 'leave', 'movsxd', 'endbr64'):
+        raise Unsupported('operand-size prefix on %s' % mnem)
+    ins.size = p - off
+    if ins.size > MAXLEN:
+        raise Unsupported('instruction too long')
+    if rel is not None:
+        ins.target = addr + ins.size + rel
+    ins.mnem = mnem
+    ins.ops = tuple(o[:4] + (o[4] + addr + ins.size,) + o[5:] if o[0] == 'm' and o[1] == 'rip' else o
+                    for o in ops)
+    return ins
+
+
+_R8 = ['al', 'cl', 'dl', 'bl', 'spl', 'bpl', 'sil', 'dil']
+_SZ = {0: '', 1: 'byte', 2: 'word', 4: 'dword', 8: 'qword'}
+
+
+def reg_name(i, s):
+    if s == 8:
+        return REGS[i]
+    if i >= 8:
+        return REGS[i] + {4: 'd', 2: 'w', 1: 'b'}[s]
+    if s == 1:
+        return _R8[i]
+    return ('e' if s == 4 else '') + REGS[i][1:]
+
+
+def fmt_op(o):
+    if o[0] == 'r':
+        return reg_name(o[1], o[2])
+    if o[0] == 'i':
+        return str(o[1])
+    _, base, idx, scale, disp, size = o
+    if base == 'rip':
+        return '%s[rip:%x]' % (_SZ[size], disp)
+    s = REGS[base] if base is not None else ''
+    if idx is not None:
+        s += ('+' if s else '') + '%s*%d' % (REGS[idx], scale)
+    if disp or not s:
+        s += ('%+d' % disp) if s else str(disp)
+    return '%s[%s]' % (_SZ[size], s)
+
+
+def fmt(ins):
+    m = ins.mnem
+    if m in ('jcc', 'cmov', 'set'):
+        m = {'jcc': 'j'}.get(m, m) + CC[ins.cc]
+    m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp'}.get(m, m)
+    ops = [fmt_op(o) for o in ins.ops]
+    if ins.target is not None:
+        ops.append('%x' % ins.target)
+    return m + (' ' + ','.join(ops) if ops else '')

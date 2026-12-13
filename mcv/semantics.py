@@ -1,0 +1,567 @@
+"""Abstract semantics of the instruction subset, and the safety policy.
+
+TRUSTED. `step` is the single transfer function shared by the verifier (strict:
+any policy violation raises Violation) and the analyzer (lenient: violations
+are recorded and the analysis carries on with a sound over-approximation).
+
+Policy enforced here, per instruction:
+  * rsp is always a known constant offset from its entry value, inside the frame
+  * every load/store hits a contract region within bounds and permissions, or
+    the function's own frame; the return address is never read or written
+  * only direct jumps/calls; calls go to functions whose contract is satisfied
+  * ret happens with rsp restored and callee-saved registers restored
+"""
+from .domain import (Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
+                     vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
+                     constrain_le0, constrain_eq0, constrain_ne0, val_entails, lo_ge, hi_le)
+from .x86 import REGS, RAX, RCX, RDX, RSP, RBP
+
+CALLEE_SAVED = (3, 5, 12, 13, 14, 15)
+CALLER_SAVED = (0, 1, 2, 6, 7, 8, 9, 10, 11)
+REDZONE = 128
+STACK = 'stack'
+
+
+class Violation(Exception):
+    pass
+
+
+class State:
+    __slots__ = ('regs', 'stack', 'env', 'flags')
+
+    def __init__(self, regs, stack, env, flags=None):
+        self.regs = regs    # 16 Vals
+        self.stack = stack  # entry-rsp-relative offset -> (size, Val)
+        self.env = env      # symbol -> (lo, hi)
+        self.flags = flags  # None | (width, regA, valA, regB, valB, kind)
+
+    def copy(self):
+        return State(list(self.regs), dict(self.stack), self.env, self.flags)
+
+
+class Ctx:
+    def __init__(self, contract, callees, strict=True):
+        self.contract = contract
+        self.frame = contract.frame
+        self.regions = contract.regions  # name -> (size Aff, writable)
+        self.callees = callees           # address -> Contract
+        self.strict = strict
+        self.violations = []
+
+    def fail(self, msg):
+        if self.strict:
+            raise Violation(msg)
+        self.violations.append(msg)
+
+
+def initial_state(contract):
+    regs = [TOP] * 16
+    for r in CALLEE_SAVED:
+        regs[r] = Val(None, exact(Aff.of(0, {REGS[r]: 1})))
+    regs[RSP] = Val(STACK, exact(Aff(0)))
+    env = {}
+    for name, (lo, hi) in contract.ints.items():
+        regs[REGS.index(name)] = Val(None, exact(Aff.of(0, {name: 1})))
+        env[name] = (lo, hi)
+    for name in contract.regions:
+        regs[REGS.index(name)] = Val(name, exact(Aff(0)))
+    return State(regs, {}, env)
+
+
+def entails(s, i):
+    """None if every machine state described by s is described by i, else a reason."""
+    for sym, (lo, hi) in i.env.items():
+        slo, shi = s.env.get(sym, FULL)
+        if slo < lo or shi > hi:
+            return 'range of %s' % sym
+    for r in range(16):
+        if not val_entails(s.regs[r], i.regs[r], s.env):
+            return REGS[r]
+    for off, (size, v) in i.stack.items():
+        have = s.stack.get(off)
+        if have is None or have[0] != size or not val_entails(have[1], v, s.env):
+            return 'stack slot %d' % off
+    return None
+
+
+# ---------------------------------------------------------------- helpers
+
+def fit(v, size, env):
+    """The zero-extended low `size` bytes of v."""
+    if size == 8:
+        return v
+    m = 1 << (8 * size)
+    if v.reg is None:
+        c = const_of(v)
+        if c is not None:
+            return vconst(c % m)
+        if within(v.iv, 0, m - 1, env):
+            return v
+    return Val(None, rng(0, m - 1))
+
+
+def sext(v, size, env):
+    """The sign-extended low `size` bytes of v."""
+    h = 1 << (8 * size - 1)
+    if v.reg is None and within(v.iv, -h, h - 1, env):
+        return v
+    return Val(None, rng(-h, h - 1))
+
+
+def sp_off(st, cx):
+    v = st.regs[RSP]
+    if v.reg == STACK and v.iv.st == 0 and not v.iv.lo.t:
+        return v.iv.lo.c
+    cx.fail('stack pointer is not known exactly')
+    return None
+
+
+def set_reg(st, cx, r, v):
+    if r == RSP:
+        if v.reg == STACK and v.iv.st == 0 and not v.iv.lo.t and -cx.frame <= v.iv.lo.c <= 0:
+            floor = v.iv.lo.c - REDZONE
+            for off in [o for o in st.stack if o < floor]:
+                del st.stack[off]
+        else:
+            cx.fail('stack pointer leaves the frame or is not known exactly')
+            st.stack.clear()
+    st.regs[r] = v
+    f = st.flags
+    if f is not None and (f[1] == r or f[3] == r):
+        st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5])
+
+
+def ea(st, m):
+    _, base, idx, scale, disp, _ = m
+    if base == 'rip':
+        return TOP
+    v = vconst(disp)
+    if base is not None:
+        v = vadd(v, st.regs[base])
+    if idx is not None:
+        v = vadd(v, vscale(st.regs[idx], scale))
+    return v
+
+
+def access(st, cx, a, size, write):
+    """Check one memory access. Returns 'stack', 'region' or 'bad'."""
+    env, i = st.env, a.iv
+    if a.reg is None:
+        cx.fail('memory access through a value that is not a known pointer')
+        return 'bad'
+    if i.lo is None or i.hi is None:
+        cx.fail('memory access with unbounded offset into %s' % a.reg)
+        return 'bad'
+    if a.reg == STACK:
+        sp = sp_off(st, cx)
+        if sp is None:
+            return 'bad'
+        if amin(i.lo, env) < max(-cx.frame, sp - REDZONE) or amax(i.hi, env) + size > 0:
+            cx.fail('stack access outside the frame')
+            return 'bad'
+        return 'stack'
+    rsize, writable = cx.regions[a.reg]
+    if write and not writable:
+        cx.fail('write to read-only region %s' % a.reg)
+        return 'bad'
+    if amin(i.lo, env) < 0 or not leq(i.hi + size, rsize, env):
+        cx.fail('access may be outside region %s' % a.reg)
+        return 'bad'
+    return 'region'
+
+
+def load(st, cx, a, size):
+    if access(st, cx, a, size, False) == 'stack' and a.iv.st == 0 and not a.iv.lo.t:
+        slot = st.stack.get(a.iv.lo.c)
+        if slot is not None and slot[0] == size:
+            return slot[1]
+    return TOP
+
+
+def store(st, cx, a, size, v):
+    kind = access(st, cx, a, size, True)
+    if kind == 'bad':
+        st.stack.clear()
+    elif kind == 'stack':
+        lo, hi = amin(a.iv.lo, st.env), amax(a.iv.hi, st.env) + size
+        for off in [o for o, (s, _) in st.stack.items() if o < hi and o + s > lo]:
+            del st.stack[off]
+        if a.iv.st == 0 and not a.iv.lo.t:
+            st.stack[a.iv.lo.c] = (size, fit(v, size, st.env))
+
+
+def read(st, cx, op):
+    if op[0] == 'r':
+        return st.regs[op[1]]
+    if op[0] == 'i':
+        return vconst(op[1])
+    return load(st, cx, ea(st, op), op[5])
+
+
+def write(st, cx, op, v, size):
+    if op[0] != 'r':
+        store(st, cx, ea(st, op), size, v)
+    elif size >= 4:
+        set_reg(st, cx, op[1], fit(v, size, st.env))
+    else:  # upper bits are preserved: precise only if they are known zero
+        old = st.regs[op[1]]
+        keep = old.reg is None and within(old.iv, 0, (1 << (8 * size)) - 1, st.env)
+        set_reg(st, cx, op[1], fit(v, size, st.env) if keep else TOP)
+
+
+def regof(op):
+    return op[1] if op[0] == 'r' and op[1] != RSP else None
+
+
+def unsigned_ok(v, w, env):
+    return v.reg is None and within(v.iv, 0, (1 << (8 * w)) - 1, env)
+
+
+def signed_ok(v, w, env):
+    h = 1 << (8 * w - 1)
+    return v.reg is None and within(v.iv, -h, h - 1, env)
+
+
+def hull(a, b, env):
+    """A value covering both a and b."""
+    if a == b:
+        return a
+    if a.reg != b.reg:
+        return TOP
+    x, y = a.iv, b.iv
+    lo = x.lo if lo_ge(y.lo, x.lo, env) else y.lo if lo_ge(x.lo, y.lo, env) else None
+    hi = x.hi if hi_le(y.hi, x.hi, env) else y.hi if hi_le(x.hi, y.hi, env) else None
+    return Val(a.reg, iv(lo, hi))
+
+
+def alu(m, a, b, w, same, env):
+    if m == 'add':
+        return vadd(a, b)
+    if m == 'sub':
+        return ZERO if same else vsub(a, b)
+    if m == 'and':
+        if same:
+            return a
+        caps = [amax(x.iv.hi, env) for x in (a, b) if unsigned_ok(x, w, env)]
+        return Val(None, rng(0, min(caps))) if caps else TOP
+    if m in ('or', 'xor'):
+        if same:
+            return ZERO if m == 'xor' else a
+        if unsigned_ok(a, w, env) and unsigned_ok(b, w, env):
+            top = max(amax(a.iv.hi, env), amax(b.iv.hi, env))
+            return Val(None, rng(0, (1 << top.bit_length()) - 1))
+    return TOP
+
+
+# ---------------------------------------------------------------- branches
+
+REL = {2: 'ltu', 3: 'geu', 4: 'eq', 5: 'ne', 6: 'leu', 7: 'gtu',
+       8: 's', 9: 'ns', 12: 'lt', 13: 'ge', 14: 'le', 15: 'gt'}
+
+
+def _in_region(cx, reg, i, env):
+    if reg == STACK:
+        return within(i, -cx.frame, 0, env)
+    return i.lo is not None and i.hi is not None and amin(i.lo, env) >= 0 and leq(i.hi, cx.regions[reg][0], env)
+
+
+def refine(st, cx, cc):
+    """Assume condition cc holds. Returns the refined state, or None if impossible."""
+    f = st.flags
+    rel = REL.get(cc)
+    if f is None or rel is None:
+        return st
+    w, ra, va, rb, vb, kind = f
+    if rel in ('s', 'ns'):
+        if const_of(vb) != 0:
+            return st
+        rel = 'lt' if rel == 's' else 'ge'
+    elif kind == 'res' and rel not in ('eq', 'ne'):
+        return st
+    signed = not rel.endswith('u')
+    rel = rel.rstrip('u')
+    swap = rel in ('gt', 'ge')
+    if swap:
+        rel = 'lt' if rel == 'gt' else 'le'
+        ra, va, rb, vb = rb, vb, ra, va
+    if va.reg != vb.reg:
+        return st
+    env, A, B = st.env, va.iv, vb.iv
+    h, m = 1 << (8 * w - 1), 1 << (8 * w)
+    if va.reg is not None:
+        if w != 8 or not (_in_region(cx, va.reg, A, env) and _in_region(cx, vb.reg, B, env)):
+            return st
+    elif rel in ('eq', 'ne'):
+        if not (within(A, -h, h - 1, env) and within(B, -h, h - 1, env)) and \
+           not (within(A, 0, m - 1, env) and within(B, 0, m - 1, env)):
+            return st
+    elif signed:
+        if not (within(A, -h, h - 1, env) and within(B, -h, h - 1, env)):
+            return st
+    else:
+        if not within(B, 0, m - 1, env):
+            return st
+        if not within(A, 0, m - 1, env):
+            if w != 8:
+                return st
+            A = iv(Aff(0), None)  # a <u b <= 2**64-1: the word itself is the witness
+
+    if rel in ('lt', 'le'):
+        d = -1 if rel == 'lt' else 0
+        if A.lo is not None and B.hi is not None:
+            env = constrain_le0(A.lo - B.hi + (-d), env)
+            if env is None:
+                return None
+        A2 = with_hi(A, tighter_hi(A.hi, B.hi + d if B.hi is not None else None, env))
+        B2 = with_lo(B, tighter_lo(B.lo, A.lo + (-d) if A.lo is not None else None, env))
+    elif rel == 'eq':
+        for x, y in ((A, B), (B, A)):
+            if x.lo is not None and y.hi is not None:
+                env = constrain_le0(x.lo - y.hi, env)
+                if env is None:
+                    return None
+        if A.st == 0 and B.st == 0:
+            env = constrain_eq0(A.lo - B.lo, env)
+            if env is None:
+                return None
+        A2 = with_lo(with_hi(A, tighter_hi(A.hi, B.hi, env)), tighter_lo(A.lo, B.lo, env))
+        B2 = with_lo(with_hi(B, tighter_hi(B.hi, A.hi, env)), tighter_lo(B.lo, A.lo, env))
+    else:  # ne
+        A2, B2 = A, B
+        if A.st == 0 and B.st == 0:
+            env = constrain_ne0(A.lo - B.lo, env)
+            if env is None:
+                return None
+        elif B.st == 0:
+            A2 = _exclude(A, B.lo)
+        elif A.st == 0:
+            B2 = _exclude(B, A.lo)
+    if empty(A2, env) or empty(B2, env):
+        return None
+    va, vb = Val(va.reg, A2), Val(vb.reg, B2)
+    if swap:
+        ra, va, rb, vb = rb, vb, ra, va
+    st.env = env
+    if ra is not None:
+        st.regs[ra] = va
+    if rb is not None:
+        st.regs[rb] = vb
+    st.flags = (w, ra, va, rb, vb, kind)
+    return st
+
+
+def _exclude(i, e):
+    """i with the single value e removed, when e is an end point."""
+    step = max(i.st, 1)
+    if i.hi is not None and i.hi == e and (step == 1 or (i.hi - i.lo).divisible(step)):
+        return with_hi(i, e + (-step))
+    if i.lo is not None and i.lo == e:
+        return iv(e + step, i.hi, i.st)
+    return i
+
+
+# ---------------------------------------------------------------- calls and returns
+
+def check_ret(st, cx):
+    if sp_off(st, cx) != 0:
+        cx.fail('ret with stack pointer not restored')
+    for r in CALLEE_SAVED:
+        if st.regs[r] != Val(None, exact(Aff.of(0, {REGS[r]: 1}))):
+            cx.fail('ret with callee-saved %s not restored' % REGS[r])
+    ret = cx.contract.ret
+    if ret is not None and not (st.regs[RAX].reg is None and within(st.regs[RAX].iv, ret[0], ret[1], st.env)):
+        cx.fail('return value may be outside the declared range')
+
+
+def do_call(ins, st, cx):
+    callee = cx.callees.get(ins.target)
+    sp = sp_off(st, cx)
+    if callee is None:
+        cx.fail('call to a target without a contract')
+    elif sp is not None:
+        env = st.env
+        if 8 - sp + callee.frame > cx.frame:
+            cx.fail('call would exceed the stack budget')
+        for name, (lo, hi) in callee.ints.items():
+            v = st.regs[REGS.index(name)]
+            if not (v.reg is None and within(v.iv, lo, hi, env)):
+                cx.fail('call: argument %s may violate the callee contract' % name)
+        for name, (size, writable) in callee.regions.items():
+            p, need = st.regs[REGS.index(name)], Aff(size.c)
+            for sym, k in size.t:  # upper bound of the callee's size in our terms
+                u = st.regs[REGS.index(sym)]
+                b = u.iv.hi if k > 0 else u.iv.lo
+                if b is None or not signed_ok(u, 8, env):
+                    need = None
+                    break
+                need = need + b.scale(k)
+            ok = need is not None and p.iv.lo is not None and p.iv.hi is not None
+            if ok and p.reg == STACK:
+                ok = amin(p.iv.lo, env) >= sp and amax(p.iv.hi + need, env) <= 0
+            elif ok and p.reg in cx.regions:
+                rsize, rw = cx.regions[p.reg]
+                ok = amin(p.iv.lo, env) >= 0 and leq(p.iv.hi + need, rsize, env) and (rw or not writable)
+            else:
+                ok = False
+            if not ok:
+                cx.fail('call: pointer argument %s may violate the callee contract' % name)
+                st.stack.clear()
+            elif p.reg == STACK:
+                lo, hi = amin(p.iv.lo, env), amax(p.iv.hi + need, env)
+                for off in [o for o, (s, _) in st.stack.items() if o < hi and o + s > lo]:
+                    del st.stack[off]
+    if sp is not None:
+        for off in [o for o in st.stack if o < sp]:
+            del st.stack[off]
+    else:
+        st.stack.clear()
+    for r in CALLER_SAVED:
+        st.regs[r] = TOP
+    if callee is not None and callee.ret is not None:
+        st.regs[RAX] = Val(None, rng(*callee.ret))
+    st.flags = None
+
+
+# ---------------------------------------------------------------- transfer function
+
+def step(ins, st, cx):
+    """Execute ins on st (mutated). Returns [(target, state)]; target None = next insn."""
+    m, ops, w, env = ins.mnem, ins.ops, ins.w, st.env
+    nxt = [(None, st)]
+    if m in ('nop', 'endbr64'):
+        return nxt
+    if m == 'jmp':
+        return [(ins.target, st)]
+    if m == 'jcc':
+        out = ((ins.target, refine(st.copy(), cx, ins.cc)), (None, refine(st, cx, ins.cc ^ 1)))
+        return [(t, s) for t, s in out if s is not None]
+    if m == 'ret':
+        check_ret(st, cx)
+        return []
+    if m in ('ud2', 'int3'):
+        return []
+    if m == 'call':
+        do_call(ins, st, cx)
+        return nxt
+    if m == 'mov':
+        write(st, cx, ops[0], read(st, cx, ops[1]), w)
+        return nxt
+    if m == 'lea':
+        write(st, cx, ops[0], ea(st, ops[1]), w)
+        return nxt
+    if m in ('movzx', 'movsx', 'movsxd'):
+        s = ops[1][2] if ops[1][0] == 'r' else ops[1][5]
+        v = read(st, cx, ops[1])
+        write(st, cx, ops[0], fit(v, s, env) if m == 'movzx' else sext(v, s, env), w)
+        return nxt
+    if m == 'cmp':
+        a, b = read(st, cx, ops[0]), read(st, cx, ops[1])
+        ra, rb = regof(ops[0]), regof(ops[1])
+        st.flags = (w, None, a, None, b, 'cmp') if ra is not None and ra == rb else (w, ra, a, rb, b, 'cmp')
+        return nxt
+    if m == 'test':
+        a = read(st, cx, ops[0])
+        read(st, cx, ops[1])
+        st.flags = (w, regof(ops[0]), a, None, ZERO, 'cmp') if ops[0] == ops[1] else None
+        return nxt
+    if m in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'inc', 'dec', 'neg'):
+        a = read(st, cx, ops[0])
+        if m in ('inc', 'dec'):
+            r = vadd(a, vconst(1 if m == 'inc' else -1))
+        elif m == 'neg':
+            r = vsub(ZERO, a)
+        else:
+            r = alu(m, a, read(st, cx, ops[1]), w, ops[0] == ops[1] and ops[0][0] == 'r', env)
+        r = fit(r, w, env)
+        write(st, cx, ops[0], r, w)
+        if m in ('adc', 'sbb'):
+            st.flags = None
+        else:
+            kind = 'cmp' if m in ('and', 'or', 'xor') else 'res'
+            st.flags = (w, regof(ops[0]) if w >= 4 else None, r, None, ZERO, kind)
+        return nxt
+    if m == 'not':
+        write(st, cx, ops[0], fit(vsub(vconst(-1), read(st, cx, ops[0])), w, env), w)
+        return nxt
+    if m in ('shl', 'shr', 'sar', 'rol', 'ror'):
+        a, r = read(st, cx, ops[0]), TOP
+        if ops[1][0] == 'i':
+            k = ops[1][1] & (63 if w == 8 else 31)
+            if m == 'shl':
+                r = vscale(a, 1 << k)
+            elif m == 'shr':
+                if unsigned_ok(a, w, env):
+                    r = Val(None, rng(amin(a.iv.lo, env) >> k, amax(a.iv.hi, env) >> k))
+                else:
+                    r = Val(None, rng(0, ((1 << (8 * w)) - 1) >> k))
+            elif m == 'sar' and signed_ok(a, w, env):
+                r = Val(None, rng(amin(a.iv.lo, env) >> k, amax(a.iv.hi, env) >> k))
+        write(st, cx, ops[0], fit(r, w, env), w)
+        st.flags = None
+        return nxt
+    if m == 'imul':
+        a = read(st, cx, ops[1])
+        b = vconst(ops[2][1]) if len(ops) == 3 else read(st, cx, ops[0])
+        ca, cb, r = const_of(a), const_of(b), TOP
+        if cb is not None:
+            r = vscale(a, cb)
+        elif ca is not None:
+            r = vscale(b, ca)
+        elif signed_ok(a, 8, env) and signed_ok(b, 8, env):
+            c = [x * y for x in (amin(a.iv.lo, env), amax(a.iv.hi, env))
+                 for y in (amin(b.iv.lo, env), amax(b.iv.hi, env))]
+            r = Val(None, rng(min(c), max(c)))
+        write(st, cx, ops[0], fit(r, w, env), w)
+        st.flags = None
+        return nxt
+    if m in ('mul', 'imul1', 'div', 'idiv'):
+        read(st, cx, ops[0])
+        set_reg(st, cx, RAX, TOP)
+        set_reg(st, cx, RDX, TOP)
+        st.flags = None
+        return nxt
+    if m in ('cdqe', 'cwde'):
+        set_reg(st, cx, RAX, fit(sext(st.regs[RAX], 4 if m == 'cdqe' else 2, env), w, env))
+        return nxt
+    if m in ('cqo', 'cdq'):
+        a = st.regs[RAX]
+        nonneg = a.reg is None and within(a.iv, 0, (1 << (8 * w - 1)) - 1, env)
+        set_reg(st, cx, RDX, ZERO if nonneg else fit(TOP, w, env))
+        return nxt
+    if m == 'push':
+        v, sp = read(st, cx, ops[0]), sp_off(st, cx)
+        if sp is not None:
+            a = Val(STACK, exact(Aff(sp - 8)))
+            set_reg(st, cx, RSP, a)
+            store(st, cx, a, 8, v)
+        return nxt
+    if m in ('pop', 'leave'):
+        dst = ops[0] if m == 'pop' else ('r', RBP, 8)
+        if m == 'leave':
+            set_reg(st, cx, RSP, st.regs[RBP])
+        sp = sp_off(st, cx)
+        if dst[0] != 'r' or dst[1] == RSP:
+            cx.fail('unsupported pop operand')
+        elif sp is not None:
+            v = load(st, cx, Val(STACK, exact(Aff(sp))), 8)
+            set_reg(st, cx, RSP, Val(STACK, exact(Aff(sp + 8))))
+            set_reg(st, cx, dst[1], v)
+        return nxt
+    if m == 'cmov':
+        src = read(st, cx, ops[1])
+        taken, skipped = refine(st.copy(), cx, ins.cc), refine(st.copy(), cx, ins.cc ^ 1)
+        vals = []
+        if taken is not None:
+            vals.append(taken.regs[ops[1][1]] if ops[1][0] == 'r' else src)
+        if skipped is not None:
+            vals.append(skipped.regs[ops[0][1]])
+        if not vals:
+            return []
+        r = vals[0] if len(vals) == 1 else hull(vals[0], vals[1], env)
+        write(st, cx, ops[0], r, w)
+        return nxt
+    if m == 'set':
+        write(st, cx, ops[0], Val(None, rng(0, 1)), 1)
+        return nxt
+    cx.fail('instruction not allowed by the policy: %s' % m)
+    return []

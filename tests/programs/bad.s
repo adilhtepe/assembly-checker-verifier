@@ -1,0 +1,152 @@
+# Hand-written functions that each break one rule of the policy.
+.intel_syntax noprefix
+.text
+.macro FN name
+.globl \name
+.type \name, @function
+\name:
+.endm
+.macro END name
+.size \name, .-\name
+.endm
+
+FN first8                       # safe helper: needs rdi -> 8 readable bytes
+    mov rax, [rdi]
+    ret
+END first8
+
+FN clobber_rbx                  # callee-saved register not restored
+    xor ebx, ebx
+    ret
+END clobber_rbx
+
+FN unbalanced                   # returns with rsp moved
+    push rax
+    ret
+END unbalanced
+
+FN ret_overwrite                # overwrites its own return address
+    mov [rsp], rdi
+    ret
+END ret_overwrite
+
+FN indirect                     # indirect jump
+    jmp rdi
+END indirect
+
+FN wild_read                    # dereferences an integer
+    mov rax, [rsi]
+    ret
+END wild_read
+
+FN below_frame                  # write far below the frame
+    mov [rsp-100000], rax
+    ret
+END below_frame
+
+FN deep_stack                   # moves rsp beyond the declared frame
+    sub rsp, 512
+    add rsp, 512
+    ret
+END deep_stack
+
+FN stale_flags                  # bounds check, then the index changes before the branch
+    cmp rdx, rsi
+    mov rdx, rcx
+    jae 1f
+    mov rax, [rdi+rdx*8]
+1:  ret
+END stale_flags
+
+FN signed_check                 # signed comparison lets a negative index through
+    cmp rdx, rsi
+    jge 1f
+    mov rax, [rdi+rdx*8]
+1:  ret
+END signed_check
+
+FN narrow_check                 # 32-bit comparison guarding a 64-bit index
+    cmp edx, esi
+    jae 1f
+    mov rax, [rdi+rdx*8]
+1:  ret
+END narrow_check
+
+FN loop_jbe                     # loop runs one element too far
+    xor eax, eax
+    xor ecx, ecx
+1:  add rax, [rdi+rcx*8]
+    inc rcx
+    cmp rcx, rsi
+    jbe 1b
+    ret
+END loop_jbe
+
+FN jump_mid                     # jumps into an immediate that hides "mov [rdi], rax; ret"
+    jmp 1f+2
+1:  movabs rax, 0x90909090C3078948
+    ret
+END jump_mid
+
+FN write_ro                     # stores into a read-only region
+    mov byte ptr [rdi], 0
+    ret
+END write_ro
+
+FN bad_call                     # passes an integer where the callee needs a pointer
+    mov rdi, rsi
+    call first8
+    ret
+END bad_call
+
+FN short_call                   # passes a pointer to too few bytes
+    add rdi, 4
+    call first8
+    ret
+END short_call
+
+FN call_clobber                 # relies on a caller-saved register surviving a call
+    mov rcx, rdi
+    call first8
+    mov rax, [rcx]
+    ret
+END call_clobber
+
+FN slot_clobber                 # saved rbx is overwritten on the stack before being restored
+    push rbx
+    mov qword ptr [rsp], 0
+    pop rbx
+    ret
+END slot_clobber
+
+FN redzone_call                 # keeps a pointer below rsp across a call
+    mov [rsp-16], rdi
+    call first8
+    mov rdi, [rsp-16]
+    mov rax, [rdi]
+    ret
+END redzone_call
+
+FN do_syscall                   # instruction outside the allowed subset
+    mov eax, 60
+    syscall
+    ret
+END do_syscall
+
+FN ret_range                    # promises rax in [0,1] but returns its argument
+    mov rax, rdi
+    ret
+END ret_range
+
+FN push_loop                    # stack pointer drifts on every iteration
+1:  push rax
+    dec rdi
+    jne 1b
+    pop rax                     # balanced only if the loop ran once
+    ret
+END push_loop
+
+FN fallthrough                  # runs off the end of the function
+    mov eax, 1
+END fallthrough
+    nop
