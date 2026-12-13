@@ -90,7 +90,7 @@ def canon_mine(ins):
     m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp'}.get(m, m)
     ops = []
     for o in ins.ops:
-        if o[0] == 'r':
+        if o[0] in 'rh':
             ops.append(fmt_op(o))
         elif o[0] == 'i':
             ops.append(o[1] & ((1 << (8 * ins.w)) - 1))
@@ -194,6 +194,14 @@ class DecoderTest(unittest.TestCase):
                       'mov %s, -1' % a, 'call %s' % a, 'jmp %s' % a, 'push qword ptr %s' % rnd.choice(mems)]
             for cc in CC:
                 lines += ['set%s %s' % (cc, sub[1](a)), 'set%s byte ptr %s' % (cc, rnd.choice(mems))]
+        high, low = ['ah', 'ch', 'dh', 'bh'], ['al', 'cl', 'dl', 'bl']
+        for h in high:  # high-byte registers: never together with a REX prefix
+            for op in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'cmp', 'mov', 'test'):
+                lines += ['%s %s, %s' % (op, h, rnd.choice(low + high)), '%s %s, %s' % (op, rnd.choice(low), h),
+                          '%s %s, 0x7f' % (op, h), '%s byte ptr [rbx+rsi*2+4], %s' % (op, h)]
+            lines += ['mov %s, byte ptr [rdi]' % h, 'movzx eax, %s' % h, 'movsx edx, %s' % h, 'movzx cx, %s' % h,
+                      'inc %s' % h, 'neg %s' % h, 'not %s' % h, 'shl %s, 3' % h, 'shr %s, cl' % h, 'mul %s' % h,
+                      'sete %s' % h]
         for cc in CC:
             lines += ['j%s f' % cc, 'j%s 1f' % cc, '.skip 300, 0x90', '1:']
         lines += ['jmp f', 'jmp 2f', '2:', 'call f', 'cdqe', 'cwde', 'cqo', 'cdq', 'leave', 'ret', 'ud2', 'int3',
@@ -210,7 +218,7 @@ class DecoderTest(unittest.TestCase):
 
     def test_rejects_outside_subset(self):
         for code in (b'\x0f\x05', b'\xf0\x48\x01\x07', b'\x64\x48\x8b\x04\x25\0\0\0\0', b'\x67\x8b\x07',
-                     b'\x0f\x10\x07', b'\xc5\xf8\x10\x07', b'\xf4', b'\xcd\x80', b'\x8a\xe0', b'\x48', b'\x48\x8b',
+                     b'\x0f\x10\x07', b'\xc5\xf8\x10\x07', b'\xf4', b'\xcd\x80', b'\x48', b'\x48\x8b',
                      b'\x66' * 15 + b'\x90', b'\xc2\x08\x00', b'\xf3\xa4', b'\x0f\x01\xd0', b'\x48\x87\x07'):
             with self.assertRaises(Unsupported, msg=code.hex()):
                 decode(code, 0, 0)

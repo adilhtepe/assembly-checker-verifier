@@ -202,11 +202,24 @@ def read(st, cx, op):
         return st.regs[op[1]]
     if op[0] == 'i':
         return vconst(op[1])
+    if op[0] == 'h':  # bits 8-15 of the register
+        c = const_of(st.regs[op[1]])
+        return vconst((c >> 8) & 0xFF) if c is not None else Val(None, rng(0, 255))
     return load(st, cx, ea(st, op), op[5])
 
 
 def write(st, cx, op, v, size):
-    if op[0] != 'r':
+    if op[0] == 'h':  # replaces bits 8-15, keeps the rest
+        old, new = st.regs[op[1]], fit(v, 1, st.env)
+        co, cn = const_of(old), const_of(new)
+        if co is not None and cn is not None:
+            r = vconst((co % (1 << 64)) & ~0xFF00 | cn << 8)
+        elif old.reg is None and within(old.iv, 0, 0xFFFF, st.env):
+            r = Val(None, rng(0, 0xFFFF))
+        else:
+            r = TOP
+        set_reg(st, cx, op[1], r)
+    elif op[0] != 'r':
         store(st, cx, ea(st, op), size, v)
     elif size >= 4:
         set_reg(st, cx, op[1], fit(v, size, st.env))
@@ -508,7 +521,7 @@ def step(ins, st, cx):
         write(st, cx, ops[0], ea(st, ops[1]), w)
         return nxt
     if m in ('movzx', 'movsx', 'movsxd'):
-        s = ops[1][2] if ops[1][0] == 'r' else ops[1][5]
+        s = ops[1][5] if ops[1][0] == 'm' else ops[1][2]
         v = read(st, cx, ops[1])
         write(st, cx, ops[0], fit(v, s, env) if m == 'movzx' else sext(v, s, env), w)
         return nxt

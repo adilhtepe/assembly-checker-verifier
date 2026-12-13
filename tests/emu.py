@@ -87,11 +87,15 @@ def execute(ins, c, mem):
             return c.r[o[1]] & _mask(o[2])
         if o[0] == 'i':
             return o[1] & _mask(s or w)
+        if o[0] == 'h':
+            return c.r[o[1]] >> 8 & 0xFF
         return mem.read(ea(o), o[5])
 
     def put(o, v, s):
         v &= _mask(s)
-        if o[0] != 'r':
+        if o[0] == 'h':
+            c.r[o[1]] = c.r[o[1]] & ~0xFF00 & M64 | v << 8
+        elif o[0] != 'r':
             mem.write(ea(o), s, v)
         elif s >= 4:
             c.r[o[1]] = v
@@ -126,7 +130,7 @@ def execute(ins, c, mem):
     elif m == 'lea':
         put(ops[0], ea(ops[1]), w)
     elif m in ('movzx', 'movsx', 'movsxd'):
-        s = ops[1][2] if ops[1][0] == 'r' else ops[1][5]
+        s = ops[1][5] if ops[1][0] == 'm' else ops[1][2]
         v = get(ops[1])
         put(ops[0], v if m == 'movzx' else _sx(v, s), w)
     elif m in ('add', 'sub', 'cmp', 'and', 'or', 'xor', 'test', 'inc', 'dec', 'neg'):

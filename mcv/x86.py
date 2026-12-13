@@ -5,6 +5,7 @@ which the verifier turns into a rejection.
 
 Operands are tuples:
   ('r', index, size)                      register, size in bytes
+  ('h', index, 1)                         high byte (bits 8-15) of rax/rcx/rdx/rbx
   ('i', value)                            immediate, sign-extended as encoded
   ('m', base, index, scale, disp, size)   memory; base is a register index,
                                           None, or 'rip' (disp then absolute)
@@ -66,7 +67,7 @@ def decode(code, off, addr, end=None):
 
     def R(i, s):
         if s == 1 and not rex and 4 <= i <= 7:
-            raise Unsupported('high-byte register')
+            return ('h', i - 4, 1)  # ah, ch, dh, bh: only without a REX prefix
         return ('r', i, s)
 
     def modrm(s):
@@ -260,6 +261,8 @@ def reg_name(i, s):
 def fmt_op(o):
     if o[0] == 'r':
         return reg_name(o[1], o[2])
+    if o[0] == 'h':
+        return 'acdb'[o[1]] + 'h'
     if o[0] == 'i':
         return str(o[1])
     _, base, idx, scale, disp, size = o

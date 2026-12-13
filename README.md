@@ -121,9 +121,10 @@ invariant stored there. By induction every reachable state is covered.
   (`tests/emu.py`), and abstractly in lockstep. The interpreter must agree with
   the CPU, every concrete register must lie inside its abstract value at every
   instruction, and no branch the abstraction calls impossible may be taken.
-- **Safe code is accepted.** 11 C functions × 8 compiler configurations
-  (gcc at `-O1`, `-O2`, `-Os`; clang at `-O1`, `-O2`, `-Os`, `-O3`, with and
-  without loop unrolling): all 88 certify and verify. Each verified function is also run in the
+- **Safe code is accepted.** 11 C functions × 9 compiler configurations
+  (gcc at `-O1`, `-O2`, `-Os`, `-O3`; clang at `-O1`, `-O2`, `-Os`, `-O3`,
+  with and without loop unrolling): 98 of 99 certify and verify. The miss is
+  listed under limits. Each verified function is also run in the
   interpreter on random inputs with only the contract's memory mapped, in
   lockstep with the abstract semantics, and its result compared with the C
   source.
@@ -135,8 +136,8 @@ invariant stored there. By induction every reachable state is covered.
   thousands of "wishful" certificates that assert exactly the false invariant
   the code would need.
 
-The suite itself is checked by injecting 33 deliberate bugs into the trusted
-modules, one at a time (`python3 tests/mutants.py`, a few minutes): all 33
+The suite itself is checked by injecting 38 deliberate bugs into the trusted
+modules, one at a time (`python3 tests/mutants.py`, a few minutes): all 38
 make at least one test fail. Earlier versions of the suite missed some, which
 is why the fuzzer, the wishful-certificate test and the domain unit tests exist.
 
@@ -153,8 +154,10 @@ is why the fuzzer, the wishful-certificate test and the domain unit tests exist.
 - **Analyzer incompleteness.** Unrolled loops with a power-of-two step and a
   remainder loop are handled. Relations between two loop variables are not
   inferred, and loops outside the shapes in the test set may still be rejected
-  although safe. GCC `-O3` can emit high-byte registers (`ah`…), which the
-  decoder refuses.
+  although safe. One case in the test set: GCC `-O3` compiles `fill` into
+  byte writes up to 8-byte alignment followed by 8-byte writes, and proving
+  that needs inequality facts relating several quantities, which the domain
+  cannot hold.
 - **Cost.** In Python the verifier checks about 8,000 instructions per second
   on the test set and is roughly 3× faster than inference. Certificates are
   verbose JSON, about 10× the size of the code they cover.

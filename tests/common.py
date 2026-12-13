@@ -16,6 +16,7 @@ CONFIGS = {
     'gcc-O1': ['gcc', '-O1', '-fno-ipa-ra'],
     'gcc-O2': ['gcc', '-O2', '-fno-ipa-ra', '-fno-tree-loop-distribute-patterns'],
     'gcc-Os': ['gcc', '-Os', '-fno-ipa-ra'],
+    'gcc-O3': ['gcc', '-O3', '-fno-ipa-ra'],
     'clang-O1': ['clang', '-O1'],
     'clang-O2': ['clang', '-O2', '-fno-unroll-loops'],
     'clang-Os': ['clang', '-Os'],
@@ -24,8 +25,11 @@ CONFIGS = {
 }
 
 # Safe functions the analyzer cannot yet certify (the verifier rejects them: a
-# false alarm, never a soundness problem). Currently none.
-KNOWN_GAPS = set()
+# false alarm, never a soundness problem).
+# GCC -O3 fill: writes bytes until the pointer is 8-aligned, then eight bytes at a
+# time. The proof needs facts relating several quantities by inequality ("the
+# rounded-down remaining length is at least 8"), which the domain cannot hold.
+KNOWN_GAPS = {('gcc-O3', 'fill')}
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')
 

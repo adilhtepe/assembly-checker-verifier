@@ -59,7 +59,7 @@ def gen_function(rnd, name):
             out.append(pending.pop(0) + ':')
             flags = False
         s = rnd.choice([8, 8, 8, 4, 4, 4, 2, 1])
-        kind = rnd.choice(['alu', 'alu', 'alu', 'cmpj', 'cmpj', 'cmpj', 'bitj', 'bitj', 'mov', 'mov', 'lea', 'ext', 'shift',
+        kind = rnd.choice(['alu', 'alu', 'alu', 'cmpj', 'cmpj', 'cmpj', 'bitj', 'bitj', 'high', 'high', 'mov', 'mov', 'lea', 'ext', 'shift',
                            'imul', 'un', 'cx', 'set', 'cmov', 'jcc', 'jcc'])
         if kind == 'alu':
             op = rnd.choice(['add', 'sub', 'and', 'or', 'xor'] + (['adc', 'sbb'] if flags else []))
@@ -70,6 +70,18 @@ def gen_function(rnd, name):
                 imm = (imm & 0xffff) - (65536 if imm & 0x8000 else 0)
             out.append('%s %s, %s' % (op, R(rnd, s), R(rnd, s) if rnd.random() < 0.6 else imm))
             flags = True
+        elif kind == 'high':  # ah/ch/dh: bits 8-15, usable only with the legacy byte registers
+            hi, lo8 = rnd.choice(['ah', 'ch', 'dh']), rnd.choice(['al', 'cl', 'dl', 'ah', 'ch', 'dh'])
+            k = rnd.random()
+            if k < 0.25:
+                out.append('movzx %s, %s' % (R(rnd, 4).replace('r8d', 'eax').replace('r9d', 'ecx').replace('r10d', 'edx').replace('r11d', 'esi'), hi))
+            elif k < 0.5:
+                out.append('mov %s, %s' % (hi, lo8 if rnd.random() < 0.6 else rnd.choice([0, 1, 0x7f, -1, -128])))
+            else:
+                op = rnd.choice(['add', 'sub', 'and', 'or', 'xor', 'cmp', 'test'])
+                a, b = (hi, lo8) if rnd.random() < 0.5 else (lo8, hi)
+                out.append('%s %s, %s' % (op, a, b if rnd.random() < 0.7 else rnd.choice([1, 0x7f, -1, 0x10])))
+                flags = True
         elif kind == 'bitj':  # bit tests on (often symbolic) values, then a branch on the outcome
             s = rnd.choice([8, 4, 4, 1])
             if rnd.random() < 0.4:
