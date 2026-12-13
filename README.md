@@ -4,6 +4,8 @@
 working on the machine code itself, so the compiler and assembler do not have
 to be trusted.
 
+Repository: https://github.com/adilhtepe/assembly-checker-verifier
+
 It follows the proof-carrying-code split:
 
 | Part | Role | Trusted? |
@@ -20,6 +22,10 @@ comparison of two bounds).
 ## Quick start
 
 No dependencies beyond Python 3. The input is a linked ELF with a symbol table.
+
+```bash
+git clone https://github.com/adilhtepe/assembly-checker-verifier.git && cd assembly-checker-verifier
+```
 
 ```bash
 gcc -O1 -fno-ipa-ra -mgeneral-regs-only -fno-builtin -fno-stack-protector -nostdlib -static -Wl,-e,0 -o good.elf tests/programs/good.c
