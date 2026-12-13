@@ -200,8 +200,7 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. The list holds 94. The last complete run was on the 77
-that existed before nested loops were added, and all of those were caught.
+least one test fail. All 94 on the list do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
 
@@ -226,12 +225,13 @@ wishful-certificate tests, the twins and the domain unit tests exist.
   fact at most once per proof, always to cancel a symbol, gives up after 200
   steps, and paths keep at most eight facts. It is not a complete decision
   procedure for linear arithmetic.
-- **Cost.** In Python the verifier checks about 8,000 instructions per second
-  on the first test set and about 4,500 on the two-variable loops, where facts
-  are combined more often. Inference takes roughly 3× and 8× as long, since it
-  now runs the verifier on its own result and tries again with loop symbols if
-  that fails. Certificates are verbose JSON, roughly 11× the size of the code
-  they cover.
+- **Cost.** In Python the verifier checks about 9,000 instructions per second
+  on the first test set, about 4,900 on the two-variable loops and about 3,800
+  on the nested loops, where facts are combined more often. Inference takes
+  roughly 3×, 8× and 23× as long: it runs the verifier on its own result,
+  tries again with loop symbols if that fails, and for an outer loop walks the
+  inner ones many times. Certificates are verbose JSON, roughly 11×, 16× and
+  21× the size of the code they cover.
 
 ## Layout
 
