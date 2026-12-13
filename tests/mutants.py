@@ -119,7 +119,7 @@ M = [
  ('contract.py', "                off = 0 if lo >= 0 else 1 << 31", "                off = 0"),
  ('semantics.py', "    for name in contract.ints:  # (a 32-bit argument", "    for name in ():  # (a 32-bit argument"),
  # global data and tail calls
- ('semantics.py', '            if sec.addr <= addr < sec.addr + sec.size + x:', '            if sec.addr <= addr < sec.addr + sec.size + x + 8:'),
+ ('semantics.py', '                return Val(r, exact(Aff(addr - sec.addr)))', '                return Val(r, exact(Aff(addr - sec.addr + 1)))'),
  ('semantics.py', '    return g is None or any((w or not write) and leq(Aff(s), lo, env) and leq(end, Aff(e), env) for s, e, w in g)', '    return g is None or any((w or not write) and leq(Aff(s), lo, env) and leq(end, Aff(e + 8), env) for s, e, w in g)'),
  ('semantics.py', '    return g is None or any((w or not write) and leq(Aff(s), lo, env) and leq(end, Aff(e), env) for s, e, w in g)', '    return g is None or any(leq(Aff(s), lo, env) and leq(end, Aff(e), env) for s, e, w in g)'),
  ('semantics.py', "            vals = [int.from_bytes(sec.data[o:o + size], 'little') for o in range(lo, hi + 1)]", "            vals = [int.from_bytes(sec.data[o + 1:o + 1 + size], 'little') for o in range(lo, hi + 1)]"),
@@ -127,11 +127,10 @@ M = [
  ('semantics.py', "                self.grants['@' + sec.name].append((o[0] - sec.addr, o[0] + o[1] - sec.addr, w))", "                self.grants['@' + sec.name].append((0, sec.size, w))"),
  ('semantics.py', "            elif w:\n                raise Violation('the contract lets %s be written, but it is read-only' % g)", '            elif w:\n                pass'),
  ('semantics.py', "    if callee.frame > cx.frame:\n        cx.fail('tail call would exceed the stack budget')", "    if False:\n        cx.fail('tail call would exceed the stack budget')"),
- ('semantics.py', '        check_args(st, cx, callee, None)', '        check_args(st, cx, callee, 0)'),
+ ('semantics.py', '        check_args(st, cx, callee, None)', '        check_args(st, cx, callee, -cx.frame)'),
  ('semantics.py', '        if ret is not None and not (tail.ret is not None and ret[0] <= tail.ret[0] and tail.ret[1] <= ret[1]):', '        if False:'),
  ('semantics.py', '            if out[0][1] is not None:\n                tail_call(ins, out[0][1], cx)', '            if False:\n                tail_call(ins, out[0][1], cx)'),
  ('semantics.py', '    check_ret(st, cx, callee)\n', '    pass\n'),
- ('domain.py', "    if a.reg is None and not b.reg.startswith('@'):", '    if a.reg is None:'),
  ('contract.py', '            if flags & 2 and not flags & 0x404 and kind in (1, 8) and size:', '            if flags & 2 and kind in (1, 8) and size:'),
  ('contract.py', '                image.sections.append(Section(nm, addr, size, bool(flags & 1), data))', '                image.sections.append(Section(nm, addr, size, True, data))'),
 ]

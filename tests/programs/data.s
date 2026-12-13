@@ -145,3 +145,13 @@ FN bad_tail_cond                # a conditional tail call with a buffer too shor
     jne ok_fill
     ret
 END bad_tail_cond
+
+FN ok_pusher                    # uses 8 bytes of stack
+    push rbx
+    pop rbx
+    ret
+END ok_pusher
+
+FN bad_tail_budget              # has no stack of its own to give ok_pusher
+    jmp ok_pusher
+END bad_tail_budget

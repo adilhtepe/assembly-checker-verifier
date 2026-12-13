@@ -479,6 +479,15 @@ class DomainTest(unittest.TestCase):
         self.assertGreater(accepted, 600)
         self.assertGreater(with_two, 20)                         # the two-fact path really is exercised
 
+    def test_residue_through_a_known_remainder(self):
+        """rsi + 1 mod 8 is unknown, unless the path knows rsi mod 8: then it is that plus 1."""
+        from mcv.domain import residue, Symbols, parse_aff, LOOP_SYMS
+        P = lambda x: parse_aff(x, Symbols(REGS, LOOP_SYMS))
+        self.assertIsNone(residue(P('rsi+1'), 8, {}))
+        self.assertEqual(residue(P('rsi+1'), 8, {'mod8(rsi)': (3, 3)}), 4)
+        self.assertEqual(residue(P('5-rsi'), 8, {'mod8(rsi)': (3, 3)}), 2)
+        self.assertEqual(residue(P('rsi+1'), 4, {'mod8(rsi)': (7, 7)}), 0)
+
     def test_congruences_survive_truncation(self):
         """What is known of a value modulo a power of two: kept when it is cut to 8 or 32 bits,
         used when it is masked, and never taken for more than it is."""
@@ -928,7 +937,7 @@ class DataTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 20)
+        self.assertEqual(len(results), 22)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
@@ -937,15 +946,18 @@ class DataTest(PairTest):
         for name, text in (('bad_count', 'outside the data objects'), ('bad_ungranted', 'outside the data objects'),
                            ('bad_rodata_write', 'read-only'), ('bad_code_read', 'not a known pointer'),
                            ('bad_tail_frame', 'stack pointer not restored'), ('bad_tail_stack', 'pointer argument'),
-                           ('bad_tail_ret', 'return range'), ('bad_tail_cond', 'pointer argument')):
+                           ('bad_tail_ret', 'return range'), ('bad_tail_cond', 'pointer argument'),
+                           ('bad_tail_budget', 'stack budget')):
             self.assertIn(text, results[name], name)
 
     def test_contracts_must_fit_the_file(self):
         from mcv.contract import Contract
         for g in ({'nosuch': {}}, {'perm': {'write': True}}, {'ok_perm': {}}):
-            c = Contract('ok_count', {'globals': g})
+            c = Contract('ok_small', {'globals': g, 'frame': 0})   # (a function that uses no data at all)
             with self.assertRaises(Reject, msg=str(g)):
-                verify_function(self.funcs['ok_count'], c, self.callees, {'points': {}})
+                verify_function(self.funcs['ok_small'], c, self.callees, {'points': {}})
+        verify_function(self.funcs['ok_small'], Contract('ok_small', {'globals': {'perm': {}, 'count': {'write': True}},
+                                                                     'frame': 0}), self.callees, {'points': {}})
         with self.assertRaises(ValueError):
             Contract('f', {'globals': {'count': {'write': 1}}})
 

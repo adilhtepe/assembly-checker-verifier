@@ -18,5 +18,7 @@
  "ok_small":         {"frame": 0, "ret": [0, 0]},
  "ok_tail_ret":      {"frame": 0, "ret": [0, 7]},
  "bad_tail_ret":     {"args": {"rdi": {"ptr": 64, "write": true}}, "frame": 0, "ret": [0, 7]},
- "bad_tail_cond":    {"args": {"rdi": {"ptr": 56, "write": true}, "rsi": {"int": [0, 1]}}, "frame": 0}
+ "bad_tail_cond":    {"args": {"rdi": {"ptr": 56, "write": true}, "rsi": {"int": [0, 1]}}, "frame": 0},
+ "ok_pusher":        {"frame": 8},
+ "bad_tail_budget":  {"frame": 0}
 }}
