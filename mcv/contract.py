@@ -57,6 +57,7 @@ from .x86 import REGS, decode
 
 ARG_REGS = ('rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9')
 MAX_FRAME = 1 << 20
+MAX_DEPTH = 3  # records named from an argument: it and two below it
 NARROW = {'int32': (-(1 << 31), (1 << 31) - 1), 'uint32': (0, (1 << 32) - 1)}
 
 
@@ -187,16 +188,35 @@ class Contract:
         # field at offset 8 of the object rdi points to), and the buffer that the field at offset 0
         # points to is a region of the same name, "rdif0", of scale * rdif8 bytes (as the region "rdi"
         # starts at the entry value of rdi, "rdif0" starts at the entry value of that field).
-        self.objregions, self.fieldsyms = {}, {}  # register -> type; symbol -> (register, offset, width)
-        for reg, (t, null) in self.objs.items():
+        # A record a named one points to through a non-null pointer field of a read-only type is one
+        # object too, as no store can change that field: "rdif0", where the field's entry value (a
+        # symbol of that name) points, its own fields "rdif0f8" and so on, MAX_DEPTH records deep.
+        self.objregions, self.fieldsyms = {}, {}  # name -> type; symbol -> (register or symbol, offset, width)
+        self.children = {}  # name -> {offset: name of the record its pointer field there points to}
+
+        def reaches(t, depth):  # (does a record of type t lead to a buffer, through such fields?)
             ty = self.types[t]
-            if ty.bufs and not null:
-                self.objregions[reg] = t
-                for off in ty.bufs:
-                    self.fieldsyms['%sf%d' % (reg, off)] = (reg, off, 8)
-                for at, (width, mx) in ty.lens.items():
-                    sym = '%sf%d' % (reg, at)
-                    self.fieldsyms[sym], self.entry_env[sym] = (reg, at, width), (0, mx)
+            return bool(ty.bufs) or depth > 1 and not ty.write and \
+                any(not null and reaches(u, depth - 1) for u, null in ty.ptrs.values())
+
+        def name(obj, t, depth):
+            ty = self.types[t]
+            self.objregions[obj] = t
+            for off in ty.bufs:
+                self.fieldsyms['%sf%d' % (obj, off)] = (obj, off, 8)
+            for at, (width, mx) in ty.lens.items():
+                sym = '%sf%d' % (obj, at)
+                self.fieldsyms[sym], self.entry_env[sym] = (obj, at, width), (0, mx)
+            if not ty.write:
+                for off, (u, null) in sorted(ty.ptrs.items()):
+                    if not null and reaches(u, depth - 1):
+                        child = '%sf%d' % (obj, off)
+                        self.fieldsyms[child] = (obj, off, 8)
+                        self.children.setdefault(obj, {})[off] = child
+                        name(child, u, depth - 1)
+        for reg, (t, null) in self.objs.items():
+            if not null and reaches(t, MAX_DEPTH):
+                name(reg, t, MAX_DEPTH)
         self.frame = spec.get('frame', 256)
         if not (isinstance(self.frame, int) and 0 <= self.frame <= MAX_FRAME):
             raise ValueError('%s: bad frame' % name)

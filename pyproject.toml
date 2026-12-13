@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcv"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Certificate-based safety verification of x86-64 machine code"
 readme = "README.md"
 license = "MIT"
@@ -28,3 +28,6 @@ mcv = "mcv.__main__:main"
 
 [tool.setuptools]
 packages = ["mcv"]
+
+[tool.setuptools.dynamic]
+version = { attr = "mcv.__version__" }

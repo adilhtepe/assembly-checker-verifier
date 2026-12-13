@@ -1,0 +1,27 @@
+name: mutants
+
+# The mutation check of the test suite (tests/mutants.py): every deliberate bug in the trusted
+# modules must make a test fail. Too slow for every push, so weekly, on 16 machines.
+on:
+  schedule:
+    - cron: '17 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Mutants of shard ${{ matrix.shard }} of 16
+        run: python tests/mutants.py "$RUNNER_TEMP/mut/copy" ${{ matrix.shard }}/16

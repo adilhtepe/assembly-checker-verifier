@@ -60,7 +60,7 @@ def state_from_json(j, cx):
         if type(lo) is not int or type(hi) is not int:
             raise ValueError('bad env entry')
         if sym.endswith('%'):  # congruence (modulus, remainder)
-            if sym[:-1] not in REGS or not (2 <= lo <= 1 << 32 and 0 <= hi < lo):
+            if sym[:-1] not in SYMS.bases or not (2 <= lo <= 1 << 32 and 0 <= hi < lo):  # (of an entry symbol)
                 raise ValueError('bad env entry')
             env[sym] = (lo, hi)
         elif sym not in SYMS or lo > hi:

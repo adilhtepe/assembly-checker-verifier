@@ -1,0 +1,33 @@
+name: proofs
+
+# Checks proofs/Domain.lean: the arithmetic the trusted comparison relies on, in Lean 4.
+on:
+  push:
+    paths: ['proofs/**', '.github/workflows/proofs.yml']
+  pull_request:
+    paths: ['proofs/**', '.github/workflows/proofs.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install Lean (elan v4.5.0, checked against its SHA-256; the toolchain is proofs/lean-toolchain)
+        run: |
+          curl -sSfL -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz" | sha256sum -c -
+          tar xzf elan.tar.gz
+          ./elan-init -y --no-modify-path --default-toolchain "$(cat proofs/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check the proofs (no sorry, no warning)
+        run: |
+          cd proofs
+          lean --version
+          ! grep -n "sorry\|^axiom" Domain.lean
+          lean Domain.lean 2>&1 | tee out.txt
+          test ! -s out.txt

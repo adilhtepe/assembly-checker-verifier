@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from common import PROGRAMS, KNOWN_GAPS, FP_BASE, build, configs, have, _dir  # noqa: E402
+HERE_ROOT = os.path.abspath(__file__)  # (its directory's parent is the repository)
 from emu import Cpu, Mem, Fault, SENTINEL, run_checked, run_concrete, M64  # noqa: E402
 from mcv.__main__ import certify_all, verify_all  # noqa: E402
 from mcv.contract import load_contracts, load_elf  # noqa: E402
@@ -941,7 +942,8 @@ class GoodTest(unittest.TestCase):
 
     def test_lengths_in_fields_are_verified(self):
         """fields.c: buffers whose length another field of the record holds, summed, cleared, indexed,
-        walked by pointer, two records compared, and a record passed on to callees."""
+        walked by pointer, two records compared, a record passed on to callees, and records reached
+        through read-only pointer fields, two deep."""
         total = 0
         for tag, cmd in configs().items():
             contracts, funcs, callees = load(build('fields-' + tag, ['fields.c'], cmd), 'fields.json')
@@ -950,12 +952,15 @@ class GoodTest(unittest.TestCase):
             for name, why in results.items():
                 self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
                 total += 1
-        self.assertEqual(total, 9 * len(configs()))
+        self.assertEqual(total, 12 * len(configs()))
 
     def test_lengths_in_fields_with_vectors(self):
         """fields.c built with SSE: the compilers vectorize the sums, by index and by pointer. Only
         gcc's byte count is left (it counts with the low half of a pointer)."""
-        total, left = 0, {('gcc-O2', 'bcount'), ('gcc-O3', 'bcount')}
+        # (and clang's psum, where the second loop's bound is lost at a join that takes the first
+        # vector's length, known on one path, for a relation)
+        total, left = 0, {('gcc-O2', 'bcount'), ('gcc-O3', 'bcount'), ('clang-O2', 'psum'), ('clang-O2-unroll', 'psum'),
+                          ('clang-O3', 'psum')}
         for tag, cmd in configs().items():
             contracts, funcs, callees = load(build('fields-fp-' + tag, ['fields.c'], cmd, FP_BASE), 'fields.json')
             cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
@@ -964,7 +969,23 @@ class GoodTest(unittest.TestCase):
                 if (tag, name) not in left:
                     self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
                     total += 1
-        self.assertGreaterEqual(total, 79 if len(configs()) == 9 else 1)
+        self.assertGreaterEqual(total, 103 if len(configs()) == 9 else 1)
+
+    def test_certificates_do_not_depend_on_hash_order(self):
+        """The analyzer picks among candidates kept in sets, whose order changes with the interpreter's
+        hash seed: the certificate must not (two records of one type make candidates that tie)."""
+        tag = 'clang-O2' if 'clang-O2' in configs() else next(iter(configs()))
+        elf = build('fields-fp-' + tag, ['fields.c'], configs()[tag], FP_BASE)
+        certs = []
+        for seed in ('1', '2', '3'):
+            out = os.path.join(_dir.name, 'seed%s.json' % seed)
+            subprocess.run([sys.executable, '-m', 'mcv', 'certify', elf, os.path.join(PROGRAMS, 'fields.json'), '-o', out],
+                           cwd=os.path.dirname(os.path.dirname(HERE_ROOT)), env=dict(os.environ, PYTHONHASHSEED=seed),
+                           stdout=subprocess.DEVNULL)
+            with open(out) as f:
+                certs.append(f.read())
+        self.assertEqual(certs[0], certs[1])
+        self.assertEqual(certs[0], certs[2])
 
     def test_min_bounds_are_verified(self):
         """clamp.c: loops to the smaller of two lengths, or of a length and a constant (a cmov)."""
@@ -1281,6 +1302,18 @@ class PtrTest(PairTest):
         self.assertEqual(c.objregions, {'rsi': 'v'})  # (a maybe-null one is not named)
         self.assertEqual(c.fieldsyms, {'rsif0': ('rsi', 0, 8), 'rsif8': ('rsi', 8, 8), 'rsif16': ('rsi', 16, 8)})
         self.assertEqual(c.entry_env, {'rsif16': (0, ((1 << 63) - 1) // 8)})
+        # records below a named one: through non-null fields of read-only types, three deep at most
+        t = load_types({'types': {'v': {'size': 16, 'bufs': {'0': {'len': 8}}},
+                                  'p': {'size': 24, 'ptrs': {'0': {'to': 'v'}, '8': {'to': 'v', 'null': True}, '16': {'to': 'w'}}},
+                                  'w': {'size': 8, 'write': True, 'ptrs': {'0': {'to': 'v'}}},
+                                  'b': {'size': 8, 'ptrs': {'0': {'to': 'p'}}}, 'c': {'size': 8, 'ptrs': {'0': {'to': 'b'}}}}})
+        c = Contract('f', {'args': {'rdi': {'obj': 'p'}, 'rsi': {'obj': 'c'}}}, t)
+        # (not the maybe-null field's, nor through the writable w, nor rsi's: c, b, p, v is four deep)
+        self.assertEqual(c.objregions, {'rdi': 'p', 'rdif0': 'v'})
+        self.assertEqual(c.children, {'rdi': {0: 'rdif0'}})
+        self.assertEqual(c.fieldsyms['rdif0f8'], ('rdif0', 8, 8))
+        c = Contract('f', {'args': {'rsi': {'obj': 'b'}}}, t)  # (three deep: b, p, v)
+        self.assertEqual(c.objregions, {'rsi': 'b', 'rsif0': 'p', 'rsif0f0': 'v'})
 
     def test_field_symbols_are_the_contracts(self):
         """A certificate may name the fields of the objects its contract names, and no others."""
@@ -1291,6 +1324,16 @@ class PtrTest(PairTest):
         for sym in ('rsif8', 'rdif4', 'rdif'):
             forged = copy.deepcopy(cert)
             forged['points'][k]['env'][sym] = [0, 5]
+            with self.assertRaisesRegex(Reject, 'malformed', msg=sym):
+                verify_function(funcs['ok_sum'], contracts['ok_sum'], callees, forged)
+        # a congruence may be stated of a field the contract names (and must then be implied), of no other
+        forged = copy.deepcopy(cert)
+        forged['points'][k]['env']['rdif8%'] = [2, 0]
+        with self.assertRaisesRegex(Reject, 'congruence of rdif8'):
+            verify_function(funcs['ok_sum'], contracts['ok_sum'], callees, forged)
+        for sym in ('rsif8%', 'v0%', 'mod2(rdif8)%'):
+            forged = copy.deepcopy(cert)
+            forged['points'][k]['env'][sym] = [2, 0]
             with self.assertRaisesRegex(Reject, 'malformed', msg=sym):
                 verify_function(funcs['ok_sum'], contracts['ok_sum'], callees, forged)
         forged = copy.deepcopy(cert)  # a length smaller than the contract's: not implied at entry... nor true
@@ -1473,6 +1516,7 @@ class ColdTest(PairTest):
 
 class FieldTest(PairTest):
     """fields.s: pairs for buffers whose length another field of the record holds."""
+    NEVER_FAULT = {'bad_child_alias': 'the runs never make the two records one; the point is that they may be'}
 
     def setUp(self):
         self.elf = build('fields_s', ['fields.s'], ['gcc'])
@@ -1481,7 +1525,7 @@ class FieldTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 19)
+        self.assertEqual(len(results), 24)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
@@ -2100,6 +2144,13 @@ class SoundnessTest(unittest.TestCase):
             self.assertEqual(rax, (sum(v) + (v[-1] if v else -1)) & M64)
         elif name == 'bcount':
             self.assertEqual(rax & 0xFFFFFFFF, vec(before[7], width=4, scale=1, signed=False).count(ints['rsi']))
+        elif name in ('psum', 'pdot'):  # rdi -> pair -> two vecs
+            a, b = vec(mem.read(before[7], 8)), vec(mem.read(before[7] + 8, 8))
+            want = sum(a) + sum(b) if name == 'psum' else sum(x * y for x, y in zip(a, b)) if len(a) == len(b) else 0
+            self.assertEqual(rax, want & M64)
+        elif name == 'bsum':  # rdi -> box -> pair -> vec
+            k, a = mem.read(before[7] + 8, 8), vec(mem.read(mem.read(before[7], 8), 8))
+            self.assertEqual(rax, sum(k * x for x in a) & M64)
         # fnptr.c
         if name == 'pick':
             self.assertEqual(rax, (2 * before[6] if before[7] else -before[6]) & M64)

@@ -8,6 +8,7 @@ import argparse
 import json
 import sys
 import time
+from . import __version__
 from .contract import load_contracts, load_elf
 from .verifier import verify_function, Reject
 from .x86 import decode, fmt, Unsupported
@@ -46,6 +47,7 @@ def certify_all(contracts, funcs, callees):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='mcv', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--version', action='version', version='mcv ' + __version__)
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('certify')
     p.add_argument('elf'), p.add_argument('spec'), p.add_argument('-o', '--out', required=True)

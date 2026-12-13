@@ -2,8 +2,12 @@
   "vec":   {"size": 16, "write": true, "bufs": {"0": {"len": 8, "scale": 8, "write": true}}},
   "rovec": {"size": 16, "write": true, "bufs": {"0": {"len": 8, "scale": 8}}},
   "bytes": {"size": 16, "write": true, "bufs": {"0": {"len": 8, "width": 4}}},
-  "holder": {"size": 8, "ptrs": {"0": {"to": "vec"}}},
-  "wide":   {"size": 16, "bufs": {"0": {"len": 8, "scale": 16}}}
+  "holder": {"size": 8, "write": true, "ptrs": {"0": {"to": "vec"}}},
+  "wide":   {"size": 16, "bufs": {"0": {"len": 8, "scale": 16}}},
+  "pair":   {"size": 16, "ptrs": {"0": {"to": "vec"}, "8": {"to": "vec"}}},
+  "pairn":  {"size": 16, "ptrs": {"0": {"to": "vec", "null": true}}},
+  "slot":   {"size": 24, "write": true, "ptrs": {"0": {"to": "vec"}}, "bufs": {"8": {"len": 16}}},
+  "slots":  {"size": 8, "write": true, "ptrs": {"0": {"to": "slot"}}}
  },
  "functions": {
   "ok_sum":         {"args": {"rdi": {"obj": "vec"}}},
@@ -24,5 +28,10 @@
   "bad_maybe_null": {"args": {"rdi": {"obj": "vec", "null": true}}},
   "ok_wide":        {"args": {"rdi": {"obj": "wide"}}},
   "bad_wrong_type": {"args": {"rdi": {"obj": "vec"}}},
-  "bad_grow_top":   {"args": {"rdi": {"obj": "vec"}}}
+  "bad_grow_top":   {"args": {"rdi": {"obj": "vec"}}},
+  "ok_child":       {"args": {"rdi": {"obj": "pair"}}},
+  "bad_child_cross": {"args": {"rdi": {"obj": "pair"}}},
+  "bad_child_null": {"args": {"rdi": {"obj": "pairn"}}},
+  "bad_child_repointed": {"args": {"rdi": {"obj": "slot"}, "rsi": {"obj": "vec"}}},
+  "bad_child_alias": {"args": {"rdi": {"obj": "slot"}, "rsi": {"obj": "vec"}, "rdx": {"obj": "slots"}}}
  }}

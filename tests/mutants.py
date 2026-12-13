@@ -1,7 +1,8 @@
 """Mutation check of the test suite (slow; not run by unittest discovery).
 
 Injects one deliberate bug at a time into a copy of the trusted modules and
-reports whether the suite notices (each run stops at its first failing test).  Usage: python3 tests/mutants.py [SCRATCH_DIR [N,N,...]]   (can take over ten minutes)
+reports whether the suite notices (each run stops at its first failing test).  Usage: python3 tests/mutants.py [SCRATCH_DIR [N,N,... | I/K]]
+(can take hours: I/K runs every K-th mutant from the I-th, for one of K machines). Exits with 1 if any is missed.
 """
 import subprocess, shutil, os, sys
 import tempfile
@@ -197,7 +198,7 @@ M = [
  ('contract.py', "        if any(a + n > b for (a, n), (b, _) in zip(spans, spans[1:])):", "        if False:"),
  ('contract.py', "            if self.lens.setdefault(at, (width, mx)) != (width, mx):", "            if False:"),
  ('contract.py', " or mx * scale > (1 << 63) - 1:", ":"),
- ('contract.py', "            if ty.bufs and not null:", "            if ty.bufs:"),
+ ('contract.py', "            if not null and reaches(t, MAX_DEPTH):", "            if reaches(t, MAX_DEPTH):"),
  ('contract.py', " or not 0 <= at <= self.size - width:", ":"),
  ('semantics.py', "        if ro_field(cx, a, size, st.env) is not None:\n            cx.fail('store to a field that holds a buffer or its length')\n        elif", "        if"),
  ('semantics.py', "    if len(hit) == 1 and a.iv.st == 0 and a.iv.lo == Aff(hit[0]) and size == fs[hit[0]][0]:", "    if len(hit) == 1 and a.iv.st == 0 and a.iv.lo == Aff(hit[0]):"),
@@ -219,6 +220,11 @@ M = [
  ('semantics.py', "                v = st.mem[mkey(o)] = fit(v, w, env)", "                v = st.mem[mkey(o)] = v"),
  ('domain.py', "        return Val(None, iv_add(i, exact(Aff.of(0, {x: 1}))))  # (base + offset with -base in it: a number)", "        return Val(None, iv_add(i, exact(Aff.of(0, {x: 2}))))  # (base + offset with -base in it: a number)"),
  ('semantics.py', "                    if d is not None and (a.iv.lo - Aff(d)).divisible(1 << k):", "                    if d is not None:"),
+ ('contract.py', "            if not ty.write:\n                for off, (u, null) in sorted(ty.ptrs.items()):", "            if True:\n                for off, (u, null) in sorted(ty.ptrs.items()):"),
+ ('contract.py', "                    if not null and reaches(u, depth - 1):", "                    if reaches(u, depth - 1):"),
+ ('contract.py', "            return bool(ty.bufs) or depth > 1 and not ty.write and \\", "            return bool(ty.bufs) or depth > 0 and not ty.write and \\"),
+ ('semantics.py', "            for off, child in contract.children.get(reg, {}).items():  # (a field of a read-only type)\n                fields[off] = (8, Val(child, exact(Aff(0))))", "            for off, child in contract.children.get(reg, {}).items():  # (a field of a read-only type)\n                fields[off ^ 8] = (8, Val(child, exact(Aff(0))))"),
+ ('verifier.py', "            if sym[:-1] not in SYMS.bases or not (2 <= lo <= 1 << 32 and 0 <= hi < lo):", "            if not (2 <= lo <= 1 << 32 and 0 <= hi < lo):"),
 ]
 from concurrent.futures import ThreadPoolExecutor
 
@@ -237,9 +243,15 @@ def run(job):
     return n, f, sorted({l.split()[1] for l in r.stderr.splitlines() if l.startswith(('FAIL:', 'ERROR:'))})
 
 
-jobs = [j for j in enumerate(M) if len(sys.argv) < 3 or str(j[0]) in sys.argv[2].split(',')]  # optional: only these
+pick = sys.argv[2] if len(sys.argv) > 2 else None
+if pick and '/' in pick:  # a shard: every K-th from the I-th
+    i, k = map(int, pick.split('/'))
+    jobs = [j for j in enumerate(M) if j[0] % k == i]
+else:  # optional: only these
+    jobs = [j for j in enumerate(M) if pick is None or str(j[0]) in pick.split(',')]
 with ThreadPoolExecutor(max_workers=max(1, min(16, (os.cpu_count() or 2) // 2))) as ex:
     results = list(ex.map(run, jobs))
 for n, f, fails in results:
     print('M%-2d %-13s %-9s %s' % (n, f, 'CAUGHT' if fails else 'MISSED', ' '.join(fails)[:110]))
 print(sum(bool(r[2]) for r in results), 'of', len(jobs), 'caught')
+sys.exit(0 if all(r[2] for r in results) else 1)

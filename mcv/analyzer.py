@@ -71,14 +71,14 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
         # (not the variable's own value plus a constant: that is no bound)
         ok = [c for c in pool[0] if len(c.t) > 1 and (c - old).t and (c - new).t and le(old, c, eo) and le(new, c + g, en)]
         if ok:
-            return min(ok, key=lambda c: amax(c, ej))
+            return min(ok, key=lambda c: (amax(c, ej), repr(c)))
     if mode == 'split' and old is not None and new is not None:
         # The paths differ in a parity fact, typically a peeled loop iteration:
         # a bound relative to what the code compares against may hold on both.
         # (bounds that are just the variable's own value plus a constant say nothing)
         ok = [c for c in pool[0] if (c - old).t and (c - new).t and le(old, c, eo) and le(new, c, en)]
         if ok:
-            return min(ok, key=(lambda c: amax(c, ej)) if upper else (lambda c: -amin(c, ej)))
+            return min(ok, key=(lambda c: (amax(c, ej), repr(c))) if upper else (lambda c: (-amin(c, ej), repr(c))))
     if mode in ('join', 'split'):
         if le(old, new, eo):
             return new
@@ -88,7 +88,7 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
             # against may cover both (n, for i = 1 when n = 1 and i = n - n mod 2 otherwise).
             ok = [c for cands in pool[:2] for c in cands if c.t and le(old, c, eo) and le(new, c, en)]
             if ok:
-                return min(ok, key=(lambda c: amax(c, ej)) if upper else (lambda c: -amin(c, ej)))
+                return min(ok, key=(lambda c: (amax(c, ej), repr(c))) if upper else (lambda c: (-amin(c, ej), repr(c))))
         return Aff(max(amax(old, eo), amax(new, en)) if upper else min(amin(old, eo), amin(new, en)))
     if mode == 'widen' and old is not None and new is not None:
         ok = []
@@ -97,8 +97,10 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
             if ok:
                 break
         if ok:
-            key = (lambda c: (amax(c, ej), len(c.t), abs(c.c))) if upper else \
-                  (lambda c: (-amin(c, ej), len(c.t), abs(c.c)))
+            # (the candidates come from sets: a last key that orders them all, so that the choice
+            # does not depend on the order the set happens to give them in)
+            key = (lambda c: (amax(c, ej), len(c.t), abs(c.c), repr(c))) if upper else \
+                  (lambda c: (-amin(c, ej), len(c.t), abs(c.c), repr(c)))
             return min(ok, key=key)
     return None
 

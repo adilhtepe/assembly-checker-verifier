@@ -105,6 +105,8 @@ class Ctx:
                 buf = '%sf%d' % (reg, off)
                 self.regions[buf] = (Aff.of(0, {'%sf%d' % (reg, at): scale}), w)
                 fields[off] = (8, Val(buf, exact(Aff(0))))
+            for off, child in contract.children.get(reg, {}).items():  # (a field of a read-only type)
+                fields[off] = (8, Val(child, exact(Aff(0))))
             self.ro[reg] = fields
         self.fnptrs = {a: c.fntype for a, c in callees.items() if c.fntype is not None}  # entry -> function type
         for r, (t, null) in contract.elems.items():

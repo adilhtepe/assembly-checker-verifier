@@ -183,3 +183,80 @@ FN bad_grow_top                 # sets the top byte of the length, then sums
     mov byte ptr [rdi+15], 1
     jmp ok_sum
 END bad_grow_top
+
+FN ok_child                     # the sum of the vector a read-only record's first field points to
+    mov rdi, [rdi]
+    mov rcx, [rdi+8]
+    mov rdx, [rdi]
+    xor eax, eax
+    xor esi, esi
+1:  cmp rsi, rcx
+    jae 2f
+    add rax, [rdx+rsi*8]
+    inc rsi
+    jmp 1b
+2:  ret
+END ok_child
+
+FN bad_child_cross              # the first vector's buffer, the second's length
+    mov rcx, [rdi+8]
+    mov rcx, [rcx+8]
+    mov rdx, [rdi]
+    mov rdx, [rdx]
+    xor eax, eax
+    xor esi, esi
+1:  cmp rsi, rcx
+    jae 2f
+    add rax, [rdx+rsi*8]
+    inc rsi
+    jmp 1b
+2:  ret
+END bad_child_cross
+
+FN bad_child_null               # the field may be null: used without a look
+    mov rdi, [rdi]
+    mov rcx, [rdi+8]
+    mov rdx, [rdi]
+    xor eax, eax
+    xor esi, esi
+1:  cmp rsi, rcx
+    jae 2f
+    add rax, [rdx+rsi*8]
+    inc rsi
+    jmp 1b
+2:  ret
+END bad_child_null
+
+FN bad_child_alias              # a writable record (named: it has a buffer), re-pointed through another
+                                # pointer to one like it
+    mov rax, [rdi]
+    mov rcx, [rax+8]
+    mov rax, [rdx]
+    mov [rax], rsi
+    mov rax, [rdi]
+    mov rdx, [rax]
+    xor eax, eax
+    xor esi, esi
+1:  cmp rsi, rcx
+    jae 2f
+    add rax, [rdx+rsi*8]
+    inc rsi
+    jmp 1b
+2:  ret
+END bad_child_alias
+
+FN bad_child_repointed          # a writable record: its field is pointed elsewhere between the reads
+    mov rax, [rdi]
+    mov rcx, [rax+8]
+    mov [rdi], rsi
+    mov rax, [rdi]
+    mov rdx, [rax]
+    xor eax, eax
+    xor esi, esi
+1:  cmp rsi, rcx
+    jae 2f
+    add rax, [rdx+rsi*8]
+    inc rsi
+    jmp 1b
+2:  ret
+END bad_child_repointed

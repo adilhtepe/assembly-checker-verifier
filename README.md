@@ -25,7 +25,12 @@ comparison of two bounds).
 
 No dependencies beyond Python 3 (3.9 or later). The input is a linked ELF with a symbol table.
 `pip install .` adds an `mcv` command; without installing, run `python3 -m mcv` from the
-repository, as below.
+repository, as below. A release can be installed without cloning, from its tag (or from the
+wheel attached to its [GitHub release](https://github.com/adilhtepe/assembly-checker-verifier/releases)):
+
+```bash
+pip install "git+https://github.com/adilhtepe/assembly-checker-verifier@v0.1.0"
+```
 
 ```bash
 git clone https://github.com/adilhtepe/assembly-checker-verifier.git && cd assembly-checker-verifier
@@ -218,6 +223,12 @@ store to those fields, in any object of the type, both stay what they were at
 entry. A store that touches either is refused, and a load of part of one, or of
 one in an object reached any other way, yields an unknown integer.
 
+A record such an object points to through a non-null pointer field of a
+read-only type is one object too, since no store can change that field: a
+load of the field yields the region `rdif0`, where it pointed at entry, whose
+own buffer and length are `rdif0f0` and `rdif0f8`. Records are named this way
+three deep at most (the argument's and two below it).
+
 A call or jump through a register or memory goes to whatever the value is:
 the address of a function with a contract (taken with `lea`, or read from
 read-only data), or a pointer of a function type, which must not be null. It is
@@ -291,12 +302,13 @@ invariant stored there. By induction every reachable state is covered.
 - The program runs at the addresses it was linked for (or, for code that only
   uses `rip`-relative addresses, at any uniform shift of them), and its
   read-only sections are mapped read-only with the contents of the file.
-- The trusted modules are correct. They are tested (below) but not formally
-  proved or independently reviewed.
+- The trusted modules are correct. They are tested (below) and the arithmetic
+  of the comparison is proved (Formal proofs), but the code itself is not
+  formally proved or independently reviewed.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 94 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 95 tests in about ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -398,21 +410,26 @@ invariant stored there. By induction every reachable state is covered.
   an unmasked conversion result or a 4-bit sign mask as an index, 16 bytes
   stored over the return address, and a right shift scaled back by too little,
   or after the register changed.
-- **Lengths in fields.** 9 more C functions (`tests/programs/fields.c`: a
+- **Lengths in fields.** 12 more C functions (`tests/programs/fields.c`: a
   `struct vec { long *data; u64 len; }` summed by index and by pointer,
   cleared, indexed with a check, its last element, two of them of equal length
   multiplied, one passed on to callees; a 32-bit length; two buffers sharing
-  one length) × the same 9 configurations: all 81 verify, and are run on
-  records whose buffers hold random lengths, compared with the C source.
+  one length; vectors reached through a read-only record of two pointers, and
+  through a record that points to one) × the same 9 configurations: all 108
+  verify, and are run on records whose buffers hold random lengths, compared
+  with the C source.
   `tests/programs/fields.s` adds pairs: one element too far, the length grown
   (whole, or one byte of it) or the pointer moved to a smaller buffer before
   the sum, the top byte of the length set, one record's buffer with another's
   length, a record passed as one of another type with buffer fields, a write into a
   read-only buffer, the record lent to a callee that may write any of its
   bytes, a 32-bit length read as 64 bits, the length of a record reached
-  through a pointer field grown, and a record that may be null used unchecked.
-  Built with SSE, the same file verifies 79 of 81, vectorized sums included,
-  and is run: the 2 left are gcc's byte count (see Limits).
+  through a pointer field grown, a record that may be null used unchecked, one
+  pointed record's buffer with another's length, a maybe-null field followed,
+  and a writable record re-pointed between two reads, directly or through an
+  alias. Built with SSE, the same file verifies 103 of 108, vectorized sums
+  included, and is run: the 5 left are gcc's byte count and clang's sum of two
+  pointed vectors in a row (see Limits).
 - **Bounds chosen by `cmov`.** 3 more C functions (`tests/programs/clamp.c`:
   a product and a copy to the smaller of two lengths, a sum of at most 32
   elements) × the same 9 configurations: 21 of 27 verify (before, none did;
@@ -454,9 +471,37 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. All 204 on the list do.
+least one test fail. All 209 on the list do; a weekly GitHub Actions run
+(`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
+
+## Formal proofs
+
+`proofs/Domain.lean` proves, in Lean 4 with its core library only, the
+arithmetic that each step of the trusted comparison relies on: 24 theorems,
+checked by `lean proofs/Domain.lean` (the version is in
+`proofs/lean-toolchain`) and by a GitHub Actions job.
+
+- `amax` and `amin` bound an affine expression wherever every symbol lies in
+  its range (over a model of `Aff` as a constant and a list of terms), so
+  `amax(a - b) <= 0` gives `a <= b`.
+- A fact `f <= 0` gives `d <= d - f`; one combination step is sound (`m*d -
+  k*f <= 0` with `m > 0`, `k >= 0` gives `d <= 0`).
+- The roundings: dividing by a gcd, rounding a bound down onto a residue
+  class, and the two forms in which a fact is recorded.
+- Remainders: `e mod m <= e` and `= e` in range, `e mod m <= e' mod M`, and the
+  two rewritings `_residue` uses.
+- Of the semantics: the exact right shift, the quotient scaled back, what
+  `fit` keeps of a congruence, the hull of two values.
+
+This is a start, and it has a gap that matters: the theorems are about the
+mathematics, not about the Python code. Nothing is extracted from `domain.py`
+or linked to it mechanically; each theorem names the function whose step it
+states, and the two have to be compared by reading. The search that chooses
+which facts to combine, the parser, the decoder, the transfer function and the
+verifier's loop are not covered; the tests and mutants above are what checks
+them.
 
 ## Limits
 
@@ -472,6 +517,9 @@ wishful-certificate tests, the twins and the domain unit tests exist.
   joins and loops, and 4 of `fp.c`'s 72 cases are rejected though safe. So is
   gcc `-O3`'s byte fill in `narrow.c`, whose tail starts at an alignment peel
   set to a different constant on each of eight paths.
+- **Two loops in a row over different lengths** can lose the second loop's
+  bound when a join takes the first length, fixed on one path, for a relation
+  (clang's `psum` in `fields.c` built with SSE).
 - **gcc's vectorized byte count** (`n += b[i] == c` over a 32-bit count, gcc
   `-O2` and `-O3` with SSE) is rejected: its scalar tail counts with the low
   32 bits of a pointer, which the analysis does not follow.
@@ -481,11 +529,12 @@ wishful-certificate tests, the twins and the domain unit tests exist.
   before the paths meet, and the relations are lost there (6 of
   `clamp.c`'s 27 cases). Only the first `cmov` after a certified point is
   split; a later one in the same block gives the hull of its two values.
-- **A buffer's size is known only for an argument.** A record reached through
-  a pointer field, an array of pointers, or an argument that may be null is
-  some object of its type, and its buffer cannot be used: its length is not
-  named. Neither field can be written, so code that builds or resizes such a
-  record cannot be verified. Buffers hold bytes, not pointers.
+- **A buffer's size is known only for a named record**: a non-null argument,
+  or one reached from it through non-null pointer fields of read-only types,
+  three deep at most. A record reached through a writable or maybe-null field,
+  or through an array of pointers, is some object of its type, and its buffer
+  cannot be used. Neither field can be written, so code that builds or resizes
+  such a record cannot be verified. Buffers hold bytes, not pointers.
   A byte left by `setcc` may be stated across a jump target only when it
   records a test of a register against zero (a null test, say).
 - **Analyzer incompleteness.** Unrolled loops with a power-of-two step and a
@@ -521,6 +570,7 @@ mcv/contract.py    contract parsing, ELF loading                        trusted
 mcv/analyzer.py    invariant inference, emits certificates              untrusted
 mcv/__main__.py    command line
 tests/             sample programs, emulator oracle, test suite
+proofs/            Lean 4 proofs of the comparison's arithmetic
 ```
 
 ## License

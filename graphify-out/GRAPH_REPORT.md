@@ -1,17 +1,17 @@
-# Graph Report - assembly-checker-verifier  (2026-12-13)
+# Graph Report - assembly-checker-verifier  (2026-12-14)
 
 ## Corpus Check
-- 58 files · ~72,000 words
+- 61 files · ~73,982 words
 - Verdict: corpus is large enough that graph structure adds value.
-- Unclassified: 15 file(s) not represented in the graph (top: .s 13, (none) 2)
+- Unclassified: 17 file(s) not represented in the graph (top: .s 13, (none) 3, .lean 1)
 
 ## Summary
-- 785 nodes · 2133 edges · 51 communities (38 shown, 13 thin omitted)
-- Extraction: 98% EXTRACTED · 2% INFERRED · 0% AMBIGUOUS · INFERRED: 42 edges (avg confidence: 0.92)
+- 852 nodes · 2194 edges · 52 communities (41 shown, 11 thin omitted)
+- Extraction: 99% EXTRACTED · 1% INFERRED · 0% AMBIGUOUS · INFERRED: 32 edges (avg confidence: 0.91)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `65e41a08`
+- Built from commit: `ae988eca`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -19,78 +19,81 @@
 - analyze
 - test
 - emu.py
-- exact
-- amax
+- semantics.py
+- _analyze
 - u64
 - build
 - good.c
 - Function
 - bad.c
+- divisible
 - Findings
-- semantics.py
-- const_of
+- derived
+- test_fuzz.py
 - narrow.c
 - cold.c
 - mcv
 - fp.c
 - Aff
+- domain.py
 - analyzer.py
-- x86.py
 - load
 - contract.py
-- test_mcv.py
+- load
 - clamp.c
-- Mem
+- proofs.yml
 - make_run
-- .check_elf
-- PairTest
+- decode
+- test_mcv.py
 - switch.c
-- DomainTest
+- verifier.py
 - configs
 - fnptr.c
 - mcv — certificate-based safety verification of x86-64 machine code
 - heap.c
 - globals.c
 - fields.c
-- parse_aff
+- amax
+- mutants
 - __main__.py
-- test_fuzz.py
-- domain.py
-- derived
-- decode
-- check_args
-- step
-- exact
-- ClampTest
+- Mem
+- steps
+- fit
+- leq
+- common.py
+- semantics.py
+- loop_syms
+- _solve
+- state_to_json
 
 ## God Nodes (most connected - your core abstractions)
-1. `Aff` - 88 edges
+1. `Aff` - 81 edges
 2. `step()` - 50 edges
 3. `load()` - 46 edges
-4. `build()` - 43 edges
+4. `build()` - 44 edges
 5. `certify_all()` - 42 edges
 6. `leq()` - 39 edges
-7. `configs()` - 37 edges
-8. `verify_all()` - 34 edges
-9. `exact()` - 34 edges
-10. `amax()` - 33 edges
+7. `configs()` - 38 edges
+8. `exact()` - 34 edges
+9. `amax()` - 34 edges
+10. `verify_all()` - 33 edges
 
 ## Surprising Connections (you probably didn't know these)
+- `Formal proofs` --references--> `Aff`  [INFERRED]
+  README.md → mcv/domain.py
+- `Formal proofs` --references--> `_residue()`  [INFERRED]
+  README.md → mcv/domain.py
+- `Formal proofs` --references--> `fit()`  [INFERRED]
+  README.md → mcv/semantics.py
 - `Evidence` --references--> `nth()`  [INFERRED]
   README.md → tests/programs/heap.c
-- `HalfTest` --uses--> `Reject`  [INFERRED]
-  tests/test_mcv.py → mcv/verifier.py
-- `DataTest` --uses--> `Aff`  [INFERRED]
-  tests/test_mcv.py → mcv/domain.py
-- `DomainTest` --uses--> `Aff`  [INFERRED]
-  tests/test_mcv.py → mcv/domain.py
-- `PtrTest` --uses--> `Aff`  [INFERRED]
-  tests/test_mcv.py → mcv/domain.py
+- `Formal proofs` --references--> `amax()`  [INFERRED]
+  README.md → mcv/domain.py
 
 ## Import Cycles
 - None detected.
 
-## Communities (51 total, 13 thin omitted)
+## Communities (52 total, 11 thin omitted)
 
 ### Community 1 - "test"
 Cohesion: 0.09
@@ -98,15 +101,15 @@ Nodes (21): jobs, test, python, name, on, pull_request, push, workflow_dispatch 
 
 ### Community 2 - "emu.py"
 Cohesion: 0.06
-Nodes (33): _add(), _arith(), _bind(), contains(), _covers(), Cpu, _eval(), execute() (+25 more)
+Nodes (32): _add(), _arith(), _bind(), contains(), _covers(), _eval(), execute(), ea() (+24 more)
 
-### Community 3 - "exact"
-Cohesion: 0.17
-Nodes (11): base_sym(), exact(), iv(), iv_add(), iv_neg(), iv_scale(), typed(), vsub() (+3 more)
+### Community 3 - "semantics.py"
+Cohesion: 0.14
+Nodes (15): constrain_mod(), constrain_ne0(), empty(), _set_range(), tighter_hi(), tighter_lo(), with_hi(), with_lo() (+7 more)
 
-### Community 4 - "amax"
-Cohesion: 0.26
-Nodes (11): _scrub(), fix(), amax(), amin(), access(), hull(), bound(), load() (+3 more)
+### Community 4 - "_analyze"
+Cohesion: 0.23
+Nodes (18): _accepted(), _analyze(), around(), certificate(), fixpoint(), flows(), insn(), join_pins() (+10 more)
 
 ### Community 5 - "u64"
 Cohesion: 0.21
@@ -114,7 +117,7 @@ Nodes (14): block4(), fill_rows(), isort(), pairs(), rev_rows(), spread_sums(), 
 
 ### Community 6 - "build"
 Cohesion: 0.11
-Nodes (7): Reject, verify_function(), bad_elf(), ColdTest, load(), mutate(), TamperTest
+Nodes (5): verify_function(), bad_elf(), HistoryTest, mutate(), TamperTest
 
 ### Community 7 - "good.c"
 Cohesion: 0.26
@@ -124,17 +127,21 @@ Nodes (11): copy(), count(), fill(), first(), get(), local(), max(), pair() (+3 
 Cohesion: 0.43
 Nodes (4): fill_too_far(), get_unchecked(), smash(), sum_off_by_one()
 
+### Community 10 - "divisible"
+Cohesion: 0.15
+Nodes (9): const_of(), divisible(), hi_le(), is_top(), iv_entails(), lo_ge(), val_entails(), alu() (+1 more)
+
 ### Community 11 - "Findings"
 Cohesion: 0.11
 Nodes (18): 10. Confidence: medium (votes: 3-0), 1. Confidence: high (votes: 3-0 on all merged claims), 2. Confidence: high (votes: 3-0 on all merged claims), 3. Confidence: high (votes: 3-0 on all merged claims), 4. Confidence: medium (votes: 3-0), 5. Confidence: medium (votes: 3-0), 6. Confidence: medium (votes: 3-0), 7. Confidence: medium (votes: 3-0) (+10 more)
 
-### Community 12 - "semantics.py"
-Cohesion: 0.18
-Nodes (12): constrain_eq0(), constrain_le0(), constrain_mod(), constrain_ne0(), empty(), _set_range(), srange(), _in_region() (+4 more)
+### Community 12 - "derived"
+Cohesion: 0.12
+Nodes (14): _project(), bound(), add_fact(), _Any, _combine(), constrain_eq0(), constrain_le0(), derived() (+6 more)
 
-### Community 13 - "const_of"
-Cohesion: 0.21
-Nodes (7): const_of(), alu(), and_parity(), and_symbolic(), bit_flags(), bit_test(), unsigned_ok()
+### Community 13 - "test_fuzz.py"
+Cohesion: 0.26
+Nodes (6): fmt_op(), reg_name(), gen_function(), branch(), gen_sse(), R()
 
 ### Community 15 - "cold.c"
 Cohesion: 0.52
@@ -145,56 +152,60 @@ Cohesion: 0.22
 Nodes (7): bcopy16(), count_pos(), dscale(), dsum(), fmax_of(), iadd(), trunc_all()
 
 ### Community 18 - "Aff"
-Cohesion: 0.11
-Nodes (8): bound(), Aff, dsym(), vadd(), vscale(), data_ptr(), ea(), scaled()
+Cohesion: 0.09
+Nodes (5): Aff, dsym(), bit_test(), scaled(), DomainTest
 
-### Community 19 - "analyzer.py"
-Cohesion: 0.07
-Nodes (46): _accepted(), _analyze(), around(), certificate(), fixpoint(), merge(), flows(), insn() (+38 more)
+### Community 19 - "domain.py"
+Cohesion: 0.14
+Nodes (15): base_sym(), exact(), iv(), iv_add(), iv_neg(), iv_scale(), parse_aff(), typed() (+7 more)
 
-### Community 20 - "x86.py"
-Cohesion: 0.38
-Nodes (4): fmt(), fmt_op(), Insn, canon_mine()
+### Community 20 - "analyzer.py"
+Cohesion: 0.17
+Nodes (12): merge(), _bools(), _bound(), join(), _join_env(), _join_val(), _known(), _pinned() (+4 more)
 
 ### Community 21 - "load"
-Cohesion: 0.12
-Nodes (4): certify_all(), verify_all(), build(), GoodTest
+Cohesion: 0.09
+Nodes (3): certify_all(), verify_all(), GoodTest
 
 ### Community 22 - "contract.py"
-Cohesion: 0.23
-Nodes (5): Contract, load_contracts(), load_types(), pointee(), Type
+Cohesion: 0.15
+Nodes (9): Contract, name(), reaches(), load_contracts(), load_types(), pointee(), Type, CallTest (+1 more)
 
-### Community 23 - "test_mcv.py"
-Cohesion: 0.12
-Nodes (4): have(), run(), FieldTest, ReloadTest
+### Community 23 - "load"
+Cohesion: 0.16
+Nodes (3): build(), load(), ReloadTest
 
 ### Community 24 - "clamp.c"
 Cohesion: 0.60
 Nodes (3): copy_min(), head32(), mdot()
 
-### Community 25 - "Mem"
-Cohesion: 0.27
-Nodes (3): Mem, pick(), SemanticsFuzzTest
+### Community 25 - "proofs.yml"
+Cohesion: 0.11
+Nodes (17): jobs, lean, runs-on, steps, timeout-minutes, name, on, pull_request (+9 more)
 
 ### Community 26 - "make_run"
-Cohesion: 0.17
-Nodes (5): run_concrete(), HistoryTest, make_run(), new_obj(), parsed()
+Cohesion: 0.19
+Nodes (4): run_concrete(), make_run(), new_obj(), parsed()
 
-### Community 27 - ".check_elf"
-Cohesion: 0.18
-Nodes (5): _canon_mem(), canon_objdump(), DecoderTest, objdump(), sse_lines()
+### Community 27 - "decode"
+Cohesion: 0.12
+Nodes (13): decode(), imm(), modrm(), R(), sse(), u8(), Insn, Unsupported (+5 more)
 
-### Community 28 - "PairTest"
-Cohesion: 0.08
-Nodes (7): BadTest, CallTest, DataTest, PairTest, PtrTest, TableTest, VecTest
+### Community 28 - "test_mcv.py"
+Cohesion: 0.12
+Nodes (10): BadTest, _canon_mem(), canon_objdump(), ClampTest, ColdTest, DataTest, FieldTest, PairTest (+2 more)
+
+### Community 30 - "verifier.py"
+Cohesion: 0.12
+Nodes (9): Symbols, Ctx, entails(), Violation, Reject, state_from_json(), symbols(), _verify() (+1 more)
 
 ### Community 32 - "fnptr.c"
 Cohesion: 0.17
 Nodes (3): call_opt(), map(), read_pair()
 
 ### Community 33 - "mcv — certificate-based safety verification of x86-64 machine code"
-Cohesion: 0.20
-Nodes (9): Assumptions (the trusted base beyond the code), Contracts, How it works, Layout, License, Limits, mcv — certificate-based safety verification of x86-64 machine code, Quick start (+1 more)
+Cohesion: 0.22
+Nodes (8): Assumptions (the trusted base beyond the code), Contracts, How it works, Layout, License, mcv — certificate-based safety verification of x86-64 machine code, Quick start, What is proved
 
 ### Community 34 - "heap.c"
 Cohesion: 0.20
@@ -205,64 +216,68 @@ Cohesion: 0.29
 Nodes (4): fill8(), init(), lookup(), sum_buf()
 
 ### Community 37 - "fields.c"
-Cohesion: 0.24
-Nodes (4): vget(), vlast(), vsum(), vtwice()
+Cohesion: 0.18
+Nodes (6): Limits, psum(), vget(), vlast(), vsum(), vtwice()
 
-### Community 40 - "parse_aff"
-Cohesion: 0.17
-Nodes (10): loop_syms(), parse_aff(), val_from_json(), Ctx, entails(), Violation, state_from_json(), symbols() (+2 more)
+### Community 39 - "amax"
+Cohesion: 0.15
+Nodes (15): fix(), amax(), amin(), _slack(), access(), granted(), hull(), bound() (+7 more)
+
+### Community 40 - "mutants"
+Cohesion: 0.09
+Nodes (21): jobs, mutants, shard, runs-on, steps, strategy, timeout-minutes, name (+13 more)
 
 ### Community 41 - "__main__.py"
-Cohesion: 0.23
-Nodes (4): load_elf(), Section, _load(), main()
+Cohesion: 0.18
+Nodes (5): load_elf(), Section, _load(), main(), fmt()
 
-### Community 42 - "test_fuzz.py"
-Cohesion: 0.26
-Nodes (5): reg_name(), gen_function(), branch(), gen_sse(), R()
+### Community 42 - "Mem"
+Cohesion: 0.21
+Nodes (4): Cpu, Mem, pick(), SemanticsFuzzTest
 
-### Community 43 - "domain.py"
+### Community 43 - "steps"
+Cohesion: 0.11
+Nodes (18): GH_TOKEN, jobs, release, name, on, push, permissions, contents (+10 more)
+
+### Community 44 - "fit"
+Cohesion: 0.18
+Nodes (9): flat(), low_bits(), rng(), arg_value(), fit(), sext(), sse_step(), via_known() (+1 more)
+
+### Community 45 - "leq"
 Cohesion: 0.17
-Nodes (9): divisible(), hi_le(), is_top(), iv_entails(), leq(), lo_ge(), tighter_hi(), tighter_lo() (+1 more)
+Nodes (8): _propose(), covers(), harvest(), holds(), known(), with_facts(), leq(), _instantiate()
 
-### Community 44 - "derived"
-Cohesion: 0.14
-Nodes (9): _Any, _combine(), derived(), _known_residues(), _le0(), residue(), _residue(), _slack() (+1 more)
+### Community 47 - "semantics.py"
+Cohesion: 0.11
+Nodes (19): within(), check_args(), check_ret(), do_call(), forget_mem(), indirect_callee(), mkey(), narrow() (+11 more)
 
-### Community 45 - "decode"
-Cohesion: 0.33
-Nodes (8): decode(), imm(), modrm(), R(), sse(), u8(), Unsupported, reaches()
+### Community 48 - "loop_syms"
+Cohesion: 0.32
+Nodes (4): _defs(), _loopy(), _scrub(), loop_syms()
 
-### Community 46 - "check_args"
-Cohesion: 0.22
-Nodes (5): check_args(), granted(), narrow(), points_to(), signed_ok()
-
-### Community 47 - "step"
-Cohesion: 0.12
-Nodes (14): check_ret(), do_call(), forget_mem(), indirect_callee(), mkey(), note_entry(), read(), regof() (+6 more)
-
-### Community 48 - "exact"
-Cohesion: 0.17
-Nodes (11): flat(), low_bits(), rng(), vconst(), within(), arg_value(), fit(), sext() (+3 more)
+### Community 49 - "_solve"
+Cohesion: 0.40
+Nodes (3): end(), fix(), _solve()
 
 ## Knowledge Gaps
 - **1 isolated node(s):** `mcv`
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 290 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **13 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 323 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **11 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Aff` connect `Aff` to `emu.py`, `exact`, `amax`, `parse_aff`, `domain.py`, `derived`, `semantics.py`, `const_of`, `check_args`, `exact`, `step`, `analyzer.py`, `contract.py`, `test_mcv.py`, `PairTest`, `DomainTest`?**
-  _High betweenness centrality (0.085) - this node is a cross-community bridge._
-- **Are the 8 inferred relationships involving `Aff` (e.g. with `and_symbolic()` and `check_ret()`) actually correct?**
-  _`Aff` has 8 INFERRED edges - model-reasoned connections that need verification._
+- **Why does `mcv — certificate-based safety verification of x86-64 machine code` connect `mcv — certificate-based safety verification of x86-64 machine code` to `heap.c`, `fields.c`, `amax`?**
+  _High betweenness centrality (0.145) - this node is a cross-community bridge._
 - **What connects `mcv` to the rest of the system?**
   _1 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `test` be split into smaller, more focused modules?**
   _Cohesion score 0.09090909090909091 - nodes in this community are weakly interconnected._
-- **Why does `load()` connect `build` to `analyze`, `__main__.py`, `exact`, `ClampTest`, `load`, `contract.py`, `test_mcv.py`, `make_run`, `PairTest`, `configs`?**
-  _High betweenness centrality (0.027) - this node is a cross-community bridge._
+- **Why does `Formal proofs` connect `amax` to `mcv — certificate-based safety verification of x86-64 machine code`, `Aff`, `derived`, `fit`?**
+  _High betweenness centrality (0.144) - this node is a cross-community bridge._
 - **Should `emu.py` be split into smaller, more focused modules?**
-  _Cohesion score 0.06144393241167435 - nodes in this community are weakly interconnected._
-- **Why does `verify_function()` connect `build` to `analyze`, `parse_aff`, `__main__.py`, `ClampTest`, `analyzer.py`, `load`, `test_mcv.py`, `PairTest`?**
-  _High betweenness centrality (0.025) - this node is a cross-community bridge._
+  _Cohesion score 0.06497175141242938 - nodes in this community are weakly interconnected._
+- **Why does `Aff` connect `Aff` to `emu.py`, `semantics.py`, `_analyze`, `amax`, `divisible`, `derived`, `leq`, `fit`, `semantics.py`, `loop_syms`, `_solve`, `domain.py`, `analyzer.py`, `contract.py`, `test_mcv.py`, `verifier.py`?**
+  _High betweenness centrality (0.136) - this node is a cross-community bridge._
+- **Should `semantics.py` be split into smaller, more focused modules?**
+  _Cohesion score 0.14492753623188406 - nodes in this community are weakly interconnected._
