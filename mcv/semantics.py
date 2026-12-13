@@ -418,6 +418,14 @@ def alu(m, a, b, w, same, env):
     if m in ('or', 'xor'):
         if same:
             return ZERO if m == 'xor' else a
+        for x, y in ((a, b), (b, a)):  # bits set only where the other operand has zeros: an addition
+            c = const_of(y)
+            if c is not None and x.reg is None and x.iv.lo is not None and 0 < c % (1 << (8 * w)) < 1 << 32:
+                c %= 1 << (8 * w)
+                k = 1 << c.bit_length()
+                if (x.iv.st == 0 and divisible(x.iv.lo, k, env)) or \
+                        (x.iv.st > 1 and x.iv.st % k == 0 and divisible(x.iv.an, k, env)):
+                    return vadd(x, vconst(c))
         if unsigned_ok(a, w, env) and unsigned_ok(b, w, env):
             top = max(amax(a.iv.hi, env), amax(b.iv.hi, env))
             return Val(None, rng(0, (1 << top.bit_length()) - 1))
