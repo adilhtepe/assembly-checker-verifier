@@ -1,0 +1,16 @@
+{"functions": {
+ "ok_load16":     {"args": {"rdi": {"ptr": 16}}},
+ "bad_load16":    {"args": {"rdi": {"ptr": 8}}},
+ "ok_store8":     {"args": {"rdi": {"ptr": 16, "write": true}}},
+ "bad_store16":   {"args": {"rdi": {"ptr": 16, "write": true}}},
+ "ok_fp_branch":  {"args": {"rdi": {"ptr": 64}, "rsi": {"int": [0, 1000]}}},
+ "bad_fp_branch": {"args": {"rdi": {"ptr": 64}, "rsi": {"int": [0, 1000]}}},
+ "ok_cvt":        {"args": {"rdi": {"ptr": 64}}},
+ "bad_cvt":       {"args": {"rdi": {"ptr": 64}}},
+ "ok_mask":       {"args": {"rdi": {"ptr": 32}}},
+ "bad_mask":      {"args": {"rdi": {"ptr": 32}}},
+ "bad_ret16":     {"frame": 64},
+ "ok_quot":        {"args": {"rdi": {"ptr": 64}, "rsi": {"int": [0, 63]}}},
+ "bad_quot":       {"args": {"rdi": {"ptr": 16}, "rsi": {"int": [0, 64]}}},
+ "bad_quot_stale": {"args": {"rdi": {"ptr": 64}, "rsi": {"int": [0, 63]}, "rdx": {"int": [0, 1000]}}}
+}}

@@ -269,10 +269,13 @@ def _residue(e, m, env):
         if k % m == 0:
             continue
         d = derived(s)
-        if d is None:
-            terms[s] = terms.get(s, 0) + k
-            continue
         r = env.get(s)
+        if d is None:
+            if r is not None and r[0] == r[1]:  # value known on this path
+                c += k * r[0]
+            else:
+                terms[s] = terms.get(s, 0) + k
+            continue
         if r is not None and r[0] == r[1]:  # value known on this path
             c += k * r[0]
         elif (k * d[1]) % m:  # cannot be rewritten; it may still cancel against other terms

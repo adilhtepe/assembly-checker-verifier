@@ -13,7 +13,7 @@ It follows the proof-carrying-code split:
 | Part | Role | Trusted? |
 |---|---|---|
 | `mcv/analyzer.py` | Infers loop invariants and writes a **certificate**. Slow, heuristic. | No |
-| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 1,800 lines) |
+| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `sse.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 2,300 lines) |
 
 A wrong, stale or malicious certificate can only make the verifier say
 "REJECT". That is what makes checking both reliable (small trusted core, no
@@ -71,9 +71,9 @@ state satisfying the contract:
    direct jump to another function's entry is a tail call: it is checked as a
    call followed by `ret`, and may not pass on a pointer into the frame it
    leaves.
-4. **Only allowed instructions execute.** Anything outside the decoded integer
-   subset (SSE/AVX, `syscall`, segment overrides, indirect branches, `lock`,
-   string ops, …) is rejected.
+4. **Only allowed instructions execute.** Anything outside the decoded subset
+   (integer instructions and SSE/SSE2; not AVX, MMX, x87, `syscall`, segment
+   overrides, `lock`, string ops, …) is rejected.
 5. Optionally, the return value lies in a declared range.
 
 Termination and functional correctness are not proved.
@@ -204,6 +204,16 @@ type's region has size 0, so a function pointer is never read through. Within a
 block, a register moved into another is remembered as a copy until either
 changes, so testing one for null tells about the other.
 
+SSE instructions are decoded from a table (`mcv/sse.py`) of mandatory prefix
+and opcode to mnemonic, operand form and memory size. Their XMM registers are
+not tracked: what the semantics checks is each memory operand, at its size (4,
+8 or 16 bytes), and a general register an SSE instruction writes becomes
+unknown, or the range of a sign mask. A floating-point comparison leaves flags
+that are not modelled, so a branch on them teaches nothing. Vector loops count
+in quotients: within a block, a register shifted right by `k` from a known
+non-negative `e` and scaled back by `2**j >= 2**k` is `2**(j-k) * (e - e mod
+2**k)`, exactly.
+
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
@@ -233,16 +243,19 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 65 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 69 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
-  objdump; 20,000 random byte strings must decode or be refused without
+  objdump, every SSE form among them, both as written by GNU as and as raw
+  bytes for each table entry, so that objdump and not the table names them; 20,000 random byte strings must decode or be refused without
   crashing.
 - **Semantics vs the real CPU** (`tests/test_fuzz.py`). 400 random
   register-only functions, some with 32-bit arguments whose upper half is
-  random, are run natively, in a small x86 interpreter
-  (`tests/emu.py`), and abstractly in lockstep. The interpreter must agree with
+  random, and with SSE integer and floating-point arithmetic, conversions,
+  shuffles, sign masks and branches on `ucomisd`, are run natively, in a small
+  x86 interpreter (`tests/emu.py`, `tests/emu_sse.py`), and abstractly in
+  lockstep. The interpreter must agree with
   the CPU, every concrete register must lie inside its abstract value at every
   instruction, and no branch the abstraction calls impossible may be taken.
 - **Safe code is accepted.** 11 C functions × 9 compiler configurations
@@ -321,6 +334,16 @@ invariant stored there. By induction every reachable state is covered.
   given an integer (directly, or found in a read-only slot), a function of the
   wrong type installed into a field, and a null test of one pointer taken for
   another, or for a register no longer a copy of it.
+- **Floating point and vectors.** 8 more C functions (`tests/programs/fp.c`,
+  built without `-mgeneral-regs-only`: sums, scaling, counting by comparison,
+  integer vector addition, truncation, a float maximum, a byte transform, a dot
+  product) × the same 9 configurations: 62 of 72 verify (see Limits), and are
+  run in the interpreter, with random XMM contents, and compared with the C
+  source. `tests/programs/vec.s` adds pairs: 16 bytes read from 8, written at
+  offset 8 of 16, a branch on a floating-point comparison taken for a bound,
+  an unmasked conversion result or a 4-bit sign mask as an index, 16 bytes
+  stored over the return address, and a right shift scaled back by too little,
+  or after the register changed.
 - **Unsafe code is rejected.** 31 more functions (off-by-one loops, signed or 32-bit
   bounds checks, stale flags, return-address overwrite, hidden instructions
   reached by jumping into an immediate, bad calls, unrolled loops with a missing
@@ -340,9 +363,17 @@ wishful-certificate tests, the twins and the domain unit tests exist.
 
 ## Limits
 
-- **Instruction subset.** 64-bit integer code only: no floating point or
-  vectors, and no jump tables (an indirect jump needs one known target, not a
-  table's worth). Compile with `-mgeneral-regs-only`.
+- **Instruction subset.** Integer code and SSE/SSE2 (the x86-64 baseline: build
+  without `-mavx`), no x87, and no jump tables (an indirect jump needs one known
+  target, not a table's worth). XMM contents are not tracked, so a value that
+  passes through a vector register (a vectorized index computation, say) is
+  unknown afterwards. An aligned SSE access to an address that is not aligned
+  faults before touching memory; that is a crash, like `ud2`, and is not ruled
+  out.
+- **Vectorized loops are not all certified.** A vector loop whose scalar
+  remainder is entered from several places (gcc `-O3`) or that runs behind
+  clang's run-time checks that the arrays do not overlap may be rejected,
+  though safe: 10 of `fp.c`'s 72 cases.
 - **A minimum of two bounds is one of them.** `n = min(n, 32)` (a `cmov`) has
   two upper bounds, `n` and 32; an interval keeps one, preferring the relation.
 - **Pointers in memory have fixed sizes.** A pointer field leads to a record
@@ -374,6 +405,7 @@ wishful-certificate tests, the twins and the domain unit tests exist.
 ```
 mcv/domain.py      abstract values, entailment, branch constraints      trusted
 mcv/x86.py         instruction decoder (fail-closed)                    trusted
+mcv/sse.py         the SSE/SSE2 instructions the decoder accepts        trusted
 mcv/semantics.py   abstract transfer function and the safety policy     trusted
 mcv/verifier.py    linear certificate checker                           trusted
 mcv/contract.py    contract parsing, ELF loading                        trusted

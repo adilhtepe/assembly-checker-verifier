@@ -1,0 +1,10 @@
+{"functions": {
+ "dsum":      {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000000]}}},
+ "dscale":    {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "count_pos": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000000]}}},
+ "iadd":      {"args": {"rdi": {"ptr": "4*rcx", "write": true}, "rsi": {"ptr": "4*rcx"}, "rdx": {"ptr": "4*rcx"}, "rcx": {"int": [0, 1000000000]}}},
+ "trunc_all": {"args": {"rdi": {"ptr": "8*rdx", "write": true}, "rsi": {"ptr": "8*rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "fmax_of":   {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [1, 1000000000]}}},
+ "bcopy16":   {"args": {"rdi": {"ptr": "rdx", "write": true}, "rsi": {"ptr": "rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "dot3":      {"args": {"rdi": {"ptr": 24}, "rsi": {"ptr": 24}}}
+}}

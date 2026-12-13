@@ -18,6 +18,7 @@ from .domain import (loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL,
                      derived, dsym, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
                      lo_ge, hi_le, typed, meet_reg)
 from .x86 import REGS, RAX, RCX, RDX, RSP, RBP
+from .sse import MNEMONICS as SSE, COMPARES as SSE_COMPARES
 
 CALLEE_SAVED = (3, 5, 12, 13, 14, 15)
 CALLER_SAVED = (0, 1, 2, 6, 7, 8, 9, 10, 11)
@@ -30,9 +31,9 @@ class Violation(Exception):
 
 
 class State:
-    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies')
+    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot')
 
-    def __init__(self, regs, stack, env, flags=None, bools=None, copies=None):
+    def __init__(self, regs, stack, env, flags=None, bools=None, copies=None, quot=None):
         self.regs = regs    # 16 Vals
         self.stack = stack  # entry-rsp-relative offset -> (size, Val)
         self.env = env      # symbol -> (lo, hi)
@@ -43,9 +44,13 @@ class State:
         # register -> group: registers of one group hold the same word, one having been moved
         # into the other and neither changed since. Not part of invariants.
         self.copies = copies or {}
+        # register -> (e, k): it holds e >> k, for an expression e known not to be negative. Scaling it
+        # back by 2**j >= 2**k gives 2**(j-k) * (e - e mod 2**k) exactly. Not part of invariants.
+        self.quot = quot or {}
 
     def copy(self):
-        return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools), dict(self.copies))
+        return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools), dict(self.copies),
+                     dict(self.quot))
 
 
 class Ctx:
@@ -193,6 +198,11 @@ def entails(s, i, defs=None):
                 return 'congruence of %s' % sym[:-1]
             continue
         slo, shi = srange(sym, s.env)
+        d = derived(sym) if sym not in s.env else None
+        if d is not None:  # a remainder s does not name, but may determine (n mod 2, where n = 1)
+            r = residue(d[0], d[1], s.env)
+            if r is not None:
+                slo = shi = r
         if slo < lo or shi > hi:
             return 'range of %s' % sym
     for r in range(16):
@@ -296,6 +306,7 @@ def set_reg(st, cx, r, v):
     st.regs[r] = v
     st.bools.pop(r, None)
     st.copies.pop(r, None)
+    st.quot.pop(r, None)
     f = st.flags
     if f is not None and (f[1] == r or f[3] == r):
         st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6])
@@ -325,8 +336,19 @@ def ea(st, m, cx):
     if base not in (None, 'rip'):
         v = vadd(v, st.regs[base])
     if idx is not None:
-        v = vadd(v, vscale(st.regs[idx], scale))
+        v = vadd(v, scaled(st, idx, scale))
     return v
+
+
+def scaled(st, r, k):
+    """k times register r: exact if r holds e >> q (st.quot) and k is a multiple of 2**q."""
+    q = st.quot.get(r)
+    if q is not None and k % (1 << q[1]) == 0:
+        low = low_bits(q[0], 1 << q[1])
+        rem = Aff(low) if isinstance(low, int) else Aff.of(0, {low: 1}) if low is not None else None
+        if rem is not None:
+            return Val(None, exact((q[0] - rem).scale(k >> q[1])))
+    return vscale(st.regs[r], k)
 
 
 def access(st, cx, a, size, write):
@@ -432,7 +454,7 @@ def store(st, cx, a, size, v):
         lo, hi = amin(a.iv.lo, st.env), amax(a.iv.hi, st.env) + size
         for off in [o for o, (s, _) in st.stack.items() if o < hi and o + s > lo]:
             del st.stack[off]
-        if a.iv.st == 0 and not a.iv.lo.t:
+        if a.iv.st == 0 and not a.iv.lo.t and size <= 8:  # (a 16-byte store only clears what it covers)
             st.stack[a.iv.lo.c] = (size, fit(v, size, st.env))
 
 
@@ -883,6 +905,7 @@ def do_call(ins, st, cx, callee=None):
     for r in CALLER_SAVED:
         st.regs[r] = TOP
         st.copies.pop(r, None)
+        st.quot.pop(r, None)
     if callee is not None and callee.ret is not None:
         st.regs[RAX] = Val(None, rng(*callee.ret))
     st.flags = None
@@ -1033,18 +1056,23 @@ def step(ins, st, cx):
         return nxt
     if m in ('shl', 'shr', 'sar', 'rol', 'ror'):
         a, r = read(st, cx, ops[0]), TOP
+        quot = None
         if ops[1][0] == 'i':
             k = ops[1][1] & (63 if w == 8 else 31)
             if m == 'shl':
-                r = vscale(a, 1 << k)
+                r = scaled(st, ops[0][1], 1 << k) if ops[0][0] == 'r' else vscale(a, 1 << k)
             elif m == 'shr':
                 if unsigned_ok(a, w, env):
                     r = Val(None, rng(amin(a.iv.lo, env) >> k, amax(a.iv.hi, env) >> k))
+                    if a.iv.st == 0 and k and ops[0][0] == 'r':
+                        quot = (a.iv.lo, k)
                 else:
                     r = Val(None, rng(0, ((1 << (8 * w)) - 1) >> k))
             elif m == 'sar' and signed_ok(a, w, env):
                 r = Val(None, rng(amin(a.iv.lo, env) >> k, amax(a.iv.hi, env) >> k))
         write(st, cx, ops[0], fit(r, w, env), w)
+        if quot is not None:
+            st.quot[ops[0][1]] = quot
         st.flags = None
         return nxt
     if m == 'imul':
@@ -1114,5 +1142,30 @@ def step(ins, st, cx):
         if f is not None and ops[0][0] == 'r':  # (set_reg drops a register from them once it changes)
             st.bools[ops[0][1]] = (ins.cc, f)
         return nxt
+    if m in SSE:
+        return sse_step(ins, st, cx)
     cx.fail('instruction not allowed by the policy: %s' % m)
     return []
+
+
+MASKS = {'movmskps': 15, 'movmskpd': 3, 'pmovmskb': 0xFFFF}
+
+
+def sse_step(ins, st, cx):
+    """An SSE instruction. XMM registers are not tracked: what is checked is the memory it reads
+    or writes, at the size it does; a general register it writes becomes unknown (or the range of
+    a sign mask); a floating-point comparison leaves flags that are not modelled. (An aligned
+    access to an address that is not aligned faults before touching memory, like ud2: that is
+    a crash, not an unsafe access, and is not ruled out.)"""
+    m, ops = ins.mnem, ins.ops
+    dst = ops[0]
+    for o in ops[1:] if m not in SSE_COMPARES else ops:
+        if o[0] == 'm':
+            load(st, cx, ea(st, o, cx), o[5])
+    if m in SSE_COMPARES:
+        st.flags = None
+    elif dst[0] == 'm':
+        store(st, cx, ea(st, dst, cx), dst[5], TOP)
+    elif dst[0] == 'r':
+        write(st, cx, dst, Val(None, rng(0, MASKS[m])) if m in MASKS else TOP, dst[2])
+    return [(None, st)]

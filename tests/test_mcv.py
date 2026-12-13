@@ -7,12 +7,14 @@
   DataTest       global data through rip-relative addresses, and tail calls
   PtrTest        pointers kept in memory: typed objects, null checks, arrays of pointers
   CallTest       calls through function pointers of declared function types
+  VecTest        SSE: memory operands of 4, 8 and 16 bytes, flags from floating-point comparisons
   HistoryTest    bugs that other sandboxing toolchains and verifiers have had are rejected
   TamperTest     corrupted or forged certificates never crash and never help unsafe code
   SoundnessTest  verified functions run in a concrete emulator in lockstep with the
                  abstract semantics; the abstraction must cover every execution
 """
 import copy
+import struct
 import json
 import os
 import random
@@ -24,7 +26,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from common import PROGRAMS, KNOWN_GAPS, build, configs, have, _dir  # noqa: E402
+from common import PROGRAMS, KNOWN_GAPS, FP_BASE, build, configs, have, _dir  # noqa: E402
 from emu import Cpu, Mem, Fault, SENTINEL, run_checked, run_concrete, M64  # noqa: E402
 from mcv.__main__ import certify_all, verify_all  # noqa: E402
 from mcv.contract import load_contracts, load_elf  # noqa: E402
@@ -54,7 +56,7 @@ def bad_elf():
 # ------------------------------------------------------------------ decoder
 
 _PREFIX = {'data16', 'cs', 'ds', 'es', 'ss', 'rep', 'repz', 'notrack', 'bnd'}
-_SIZE = {'BYTE': 'byte', 'WORD': 'word', 'DWORD': 'dword', 'QWORD': 'qword'}
+_SIZE = {'BYTE': 'byte', 'WORD': 'word', 'DWORD': 'dword', 'QWORD': 'qword', 'XMMWORD': 'xmmword'}
 
 
 def _canon_mem(size, expr):
@@ -104,12 +106,12 @@ def canon_mine(ins):
     m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp'}.get(m, m)
     ops = []
     for o in ins.ops:
-        if o[0] in 'rh':
+        if o[0] in 'rhx':
             ops.append(fmt_op(o))
         elif o[0] == 'i':
             ops.append(o[1] & ((1 << (8 * ins.w)) - 1))
         else:
-            size = '' if ins.mnem == 'lea' else {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword'}[o[5]]
+            size = '' if ins.mnem == 'lea' else {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 16: 'xmmword'}[o[5]]
             base = o[1] if o[1] in (None, 'rip') else REGS[o[1]]
             ops.append(('m', size, base, REGS[o[2]] if o[2] is not None else None, o[3],
                         0 if o[1] == 'rip' else o[4] & M64))
@@ -128,6 +130,53 @@ def objdump(elf):
         if m and '(bad)' not in m.group(2):
             insns[int(m.group(1), 16)] = m.group(2)
     return insns
+
+
+def sse_lines(rnd, mems):
+    """Every SSE form the decoder accepts, between registers (REX ones too) and with memory."""
+    from mcv.sse import TABLE, SHIFTS, MEM_ONLY
+    ptr = {4: 'dword ptr', 8: 'qword ptr', 16: 'xmmword ptr'}
+    x = lambda: rnd.choice(['xmm0', 'xmm3', 'xmm7', 'xmm8', 'xmm15'])
+    g = lambda s: rnd.choice({4: ['eax', 'ecx', 'esi', 'r9d', 'r15d'], 8: ['rax', 'rdx', 'rbp', 'r8', 'r13']}[s])
+    out = []
+    for (pfx, op), (m, form, size) in sorted(TABLE.items()):
+        for _ in range(3):
+            mem = rnd.choice(mems)
+            if form in ('xx', 'cmp'):
+                if (pfx, op) not in MEM_ONLY:
+                    out.append('%s %s, %s' % ({'movlps': 'movhlps', 'movhps': 'movlhps'}.get(m, m), x(), x()))
+                out.append('%s %s, %s %s' % (m, x(), ptr[size], mem))
+            elif form == 'mx':
+                out.append('%s %s %s, %s' % (m, ptr[size], mem, x()))
+            elif form == 'xxi':
+                out += ['%s %s, %s, %d' % (m, x(), x(), rnd.randrange(256)), '%s %s, %s %s, 0x1b' % (m, x(), ptr[size], mem)]
+            elif form in ('xr', 'mr'):
+                for s in (4, 8):
+                    n = 'movq' if m == 'movd' and s == 8 else m
+                    a, b = (x(), g(s)) if form == 'xr' else (g(s), x())
+                    out.append('%s %s, %s' % (n, a, b))
+                    out.append('%s %s, %s %s' % (n, x(), ptr[s], mem) if form == 'xr' else '%s %s %s, %s' % (n, ptr[s], mem, x()))
+            elif form == 'rx':
+                for s in (4, 8):
+                    out += ['%s %s, %s' % (m, g(s), x()), '%s %s, %s %s' % (m, g(s), ptr[size], mem)]
+            elif form == 'rxr':
+                out.append('%s %s, %s' % (m, g(4), x()))
+            elif form == 'cmpi':
+                k = rnd.randrange(8)
+                out += ['%s %s, %s, %d' % (m, x(), x(), k), '%s %s, %s %s, %d' % (m, x(), ptr[size], mem, k)]
+    for (op, k), m in sorted(SHIFTS.items()):
+        out += ['%s %s, %d' % (m, x(), rnd.randrange(256)) for _ in range(3)]
+    # The same opcodes as raw bytes, so that objdump, not the table, names what each one is.
+    pfx_byte = {'': [], '66': [0x66], 'F3': [0xF3], 'F2': [0xF2]}
+    for (pfx, op), (m, form, size) in sorted(TABLE.items()):
+        for rex in ([], [0x41], [0x44]) + (([0x48], [0x4D]) if form in ('xr', 'mr', 'rx', 'rxr') else ()):
+            for modrm in ([0xC1] if (pfx, op) not in MEM_ONLY else []) + ([0x07, 0x44, 0x8E] if form != 'rxr' else []):
+                tail = {0x44: [0x24, 0x08], 0x8E: [0x00, 0x10, 0x00, 0x00]}.get(modrm, [])  # [rsp+8], [rsi+0x1000]
+                imm = [rnd.randrange(256)] if form == 'xxi' else [rnd.randrange(8)] if form == 'cmpi' else []
+                out.append('.byte ' + ','.join('0x%02x' % b for b in pfx_byte[pfx] + rex + [0x0F, op, modrm] + tail + imm))
+    for (op, k) in sorted(SHIFTS):
+        out.append('.byte 0x66,0x0f,0x%02x,0x%02x,0x05' % (op, 0xC0 | k << 3 | 3))
+    return out
 
 
 @unittest.skipUnless(have('objdump') and have('gcc'), 'needs gcc and objdump')
@@ -160,6 +209,9 @@ class DecoderTest(unittest.TestCase):
         self.check_elf(build('data', ['data.s'], ['gcc']), must_decode=True)
         self.check_elf(build('ptrs', ['ptrs.s'], ['gcc']), must_decode=True)
         self.check_elf(build('calls', ['calls.s'], ['gcc']), must_decode=True)
+        self.check_elf(build('vec', ['vec.s'], ['gcc']), must_decode=True)
+        for tag, cmd in configs().items():
+            self.check_elf(build('fp-' + tag, ['fp.c'], cmd, FP_BASE), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('fnptr-' + tag, ['fnptr.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
@@ -233,6 +285,7 @@ class DecoderTest(unittest.TestCase):
                   'endbr64', 'push 5', 'push 0x12345', 'nop', 'nop dword ptr [rax+rax]',
                   'lea rax, [rip+f]', 'mov eax, dword ptr [rip+f]', 'test al, 1', 'test eax, 0x100',
                   '.size f, .-f']
+        lines[-1:-1] = sse_lines(rnd, mems)  # (inside f: before its .size)
         src = os.path.join(_dir.name, 'enc.s')
         with open(src, 'w') as f:
             f.write('\n'.join(lines) + '\n')
@@ -243,7 +296,10 @@ class DecoderTest(unittest.TestCase):
 
     def test_rejects_outside_subset(self):
         for code in (b'\x0f\x05', b'\xf0\x48\x01\x07', b'\x64\x48\x8b\x04\x25\0\0\0\0', b'\x67\x8b\x07',
-                     b'\x0f\x10\x07', b'\xc5\xf8\x10\x07', b'\xf4', b'\xcd\x80', b'\x48', b'\x48\x8b',
+                     b'\x0f\x6f\x07', b'\x66\x0f\x38\x00\xc1', b'\x66\xf2\x0f\x58\xc1', b'\x0f\x13\xc1',
+                     b'\x66\x0f\xd7\x07', b'\xf2\x48\x01\x07', b'\x0f\x77', b'\x48\x0f\x10\xc1',
+                     b'\x66\x0f\xc2\xc1\x08',
+                     b'\xc5\xf8\x10\x07', b'\xf4', b'\xcd\x80', b'\x48', b'\x48\x8b',
                      b'\x66' * 15 + b'\x90', b'\xc2\x08\x00', b'\xf3\xa4', b'\x0f\x01\xd0', b'\x48\x87\x07'):
             with self.assertRaises(Unsupported, msg=code.hex()):
                 decode(code, 0, 0)
@@ -495,6 +551,9 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(residue(P('rsi+1'), 8, {'mod8(rsi)': (3, 3)}), 4)
         self.assertEqual(residue(P('5-rsi'), 8, {'mod8(rsi)': (3, 3)}), 2)
         self.assertEqual(residue(P('rsi+1'), 4, {'mod8(rsi)': (7, 7)}), 0)
+        self.assertEqual(residue(P('rsi'), 2, {'rsi': (1, 1)}), 1)          # a symbol the path pins down
+        self.assertEqual(residue(P('3*rsi+rdx'), 4, {'rsi': (3, 3), 'rdx': (5, 9)}), None)
+        self.assertEqual(residue(P('3*rsi+rdx'), 4, {'rsi': (3, 3), 'rdx': (6, 6)}), 3)
 
     def test_congruences_survive_truncation(self):
         """What is known of a value modulo a power of two: kept when it is cut to 8 or 32 bits,
@@ -840,6 +899,20 @@ class GoodTest(unittest.TestCase):
                 total += 1
         self.assertGreater(total, 80)
 
+    def test_floating_point_and_vectors_are_verified(self):
+        """fp.c, built without -mgeneral-regs-only: double and float arithmetic, comparisons,
+        conversions, and loops the compilers vectorize with SSE2."""
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('fp-' + tag, ['fp.c'], cmd, FP_BASE), 'fp.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                if (tag, name) not in KNOWN_GAPS:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                    total += 1
+        self.assertGreater(total, 60)
+
     def test_empty_certificate_suffices_only_without_jumps(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
         verify_function(funcs['first'], contracts['first'], callees, {'points': {}})
@@ -1095,6 +1168,28 @@ class CallTest(PairTest):
                 json.dump({'types': {'f': {'fn': {}}, 'row': {'size': 8}}, 'functions': {'g': fn}}, f)
             with self.assertRaises(ValueError, msg=str(fn)):
                 load_contracts(path)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class VecTest(PairTest):
+    """vec.s: pairs for SSE instructions."""
+
+    def setUp(self):
+        self.elf = build('vec', ['vec.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'vec.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 14)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name, text in (('bad_load16', 'movups'), ('bad_store16', 'movups'), ('bad_fp_branch', 'outside region'),
+                           ('bad_ret16', 'outside the frame')):
+            self.assertIn(text, results[name], name)
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
@@ -1416,7 +1511,7 @@ def reaches(funcs, name):
 def make_run(contracts, funcs, name, rnd, small=24):
     """Random concrete entry state satisfying the contract. Returns (cpu, mem, buffers, ints)."""
     c = contracts[name]
-    cpu, mem = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem()
+    cpu, mem = Cpu([rnd.getrandbits(64) for _ in range(16)], [rnd.getrandbits(128) for _ in range(16)]), Mem()
     ints = {r: rnd.randint(lo, min(hi, max(lo, small))) for r, (lo, hi) in c.ints.items()}
     for r, v in ints.items():
         # (a 32-bit argument: the upper half is whatever the caller left there)
@@ -1484,8 +1579,9 @@ def make_run(contracts, funcs, name, rnd, small=24):
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
 class SoundnessTest(unittest.TestCase):
-    def run_all(self, prog, tag, cmd, runs=40):
-        contracts, funcs, callees = load(build('%s-%s' % (prog, tag), [prog + '.c'], cmd), prog + '.json')
+    def run_all(self, prog, tag, cmd, runs=40, base=None):
+        contracts, funcs, callees = load(build('%s-%s' % (prog, tag), [prog + '.c'], cmd, *([base] if base else [])),
+                                         prog + '.json')
         cert = certify_all(contracts, funcs, callees)
         results = verify_all(contracts, funcs, callees, cert, out=None)
         by_addr = {f.addr: f for f in funcs.values()}
@@ -1592,6 +1688,20 @@ class SoundnessTest(unittest.TestCase):
         elif name == 'nth':
             ps = chain(before[7])
             self.assertEqual(rax, val(ps[before[6]]) if before[6] < len(ps) else M64)
+        # fp.c (the interpreter's floating point is itself checked against the CPU by the fuzzer)
+        f64 = lambda reg: [struct.unpack('<d', bufs[reg][1][i:i + 8])[0] for i in range(0, len(bufs[reg][1]), 8)]
+        if name == 'dsum':
+            s = 0.0
+            for x in f64('rdi'):
+                s += x
+            got = struct.unpack('<d', (cpu.x[0] & M64).to_bytes(8, 'little'))[0]
+            self.assertTrue(got == s or (got != got and s != s), (got, s))
+        elif name == 'count_pos':
+            self.assertEqual(rax, sum(x > 0 for x in f64('rdi')))
+        elif name == 'iadd':
+            self.assertEqual(out(4), [((x + y + (1 << 31)) % (1 << 32)) - (1 << 31) for x, y in zip(words('rsi', 4), words('rdx', 4))])
+        elif name == 'bcopy16':
+            self.assertEqual(bytes(mem.regions[0][1]), bytes(b ^ 0x5A for b in bufs['rsi'][1]))
         # fnptr.c
         if name == 'pick':
             self.assertEqual(rax, (2 * before[6] if before[7] else -before[6]) & M64)
@@ -1656,6 +1766,11 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('fnptr', tag, cmd)
+
+    def test_floating_point_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('fp', tag, cmd, base=FP_BASE)
 
     def test_emulator_catches_real_violations(self):
         """Sanity check of the oracle: rejected functions do go wrong when run."""

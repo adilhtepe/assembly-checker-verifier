@@ -9,6 +9,8 @@ from math import gcd
 from mcv.domain import derived, srange, Aff, Val, LOOP_SYMS
 from mcv.semantics import Ctx, initial_state, step, STACK
 from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, decode
+from mcv.sse import MNEMONICS as SSE_MNEMONICS, COMPARES as SSE_COMPARES
+import emu_sse
 
 M64 = (1 << 64) - 1
 SENTINEL = 0xDEAD0000
@@ -47,12 +49,14 @@ class Mem:
 
 
 class Cpu:
-    def __init__(self, regs):
+    def __init__(self, regs, xmm=None):
         self.r = list(regs)
+        self.x = list(xmm) if xmm is not None else [0] * 16
         self.zf = self.sf = self.cf = self.of = False
+        self.pf = None  # known only after an SSE comparison
 
     def cond(self, cc):
-        v = [self.of, self.cf, self.zf, self.cf or self.zf, self.sf, None,
+        v = [self.of, self.cf, self.zf, self.cf or self.zf, self.sf, self.pf,
              self.sf != self.of, self.zf or self.sf != self.of][cc >> 1]
         if v is None:
             raise NotImplementedError('parity flag')
@@ -70,6 +74,11 @@ def _sign(v, s):
 def _sx(v, s):
     v &= _mask(s)
     return v - (1 << (8 * s)) if _sign(v, s) else v
+
+
+KEEPS_FLAGS = {'nop', 'endbr64', 'jmp', 'jcc', 'call', 'ret', 'call_ind', 'jmp_ind', 'mov', 'lea', 'movzx', 'movsx',
+               'movsxd', 'push', 'pop', 'leave', 'cmov', 'set', 'cdqe', 'cwde', 'cqo', 'cdq'} | \
+    (SSE_MNEMONICS - SSE_COMPARES)
 
 
 def execute(ins, c, mem):
@@ -115,6 +124,11 @@ def execute(ins, c, mem):
         c.r[RSP] = (c.r[RSP] + 8) & M64
         return v
 
+    if m not in KEEPS_FLAGS:
+        c.pf = None  # (the interpreter does not compute parity for integer results)
+    if m in SSE_MNEMONICS:
+        emu_sse.execute(ins, c, get, put, mem.read, lambda a, n, v: mem.write(a, n, v), ea)
+        return nxt
     if m in ('nop', 'endbr64'):
         pass
     elif m == 'jmp':

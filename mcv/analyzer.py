@@ -19,6 +19,14 @@ TYPE_BOUNDS = [Aff(c) for c in (0, 255, 65535, (1 << 31) - 1, (1 << 32) - 1, -(1
 
 def _join_env(a, b):
     out = {}
+    for s in set(a) ^ set(b):  # a remainder named on one path that the other determines (n = 1 there)
+        d = derived(s) if not s.endswith('%') and s != '<=' else None
+        if d is not None:
+            here, there = (a, b) if s in a else (b, a)
+            r = residue(d[0], d[1], there)
+            if r is not None:
+                lo, hi = here[s]
+                out[s] = (min(lo, r), max(hi, r))
     for s in set(a) & set(b):
         if s == '<=':
             facts = tuple(f for f in a[s] if f in b[s])
@@ -63,6 +71,12 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
     if mode in ('join', 'split'):
         if le(old, new, eo):
             return new
+        if mode == 'join' and old is not None and new is not None and (old.t or new.t):
+            # Two relational bounds, neither of which covers the other path: what the code compares
+            # against may cover both (n, for i = 1 when n = 1 and i = n - n mod 2 otherwise).
+            ok = [c for cands in pool[:2] for c in cands if c.t and le(old, c, eo) and le(new, c, en)]
+            if ok:
+                return min(ok, key=(lambda c: amax(c, ej)) if upper else (lambda c: -amin(c, ej)))
         return Aff(max(amax(old, eo), amax(new, en)) if upper else min(amin(old, eo), amin(new, en)))
     if mode == 'widen' and old is not None and new is not None:
         ok = []

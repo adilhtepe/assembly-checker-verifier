@@ -9,7 +9,10 @@ Operands are tuples:
   ('i', value)                            immediate, sign-extended as encoded
   ('m', base, index, scale, disp, size)   memory; base is a register index,
                                           None, or 'rip' (disp then absolute)
+  ('x', index)                            xmm register (SSE: see sse.py)
 """
+from .sse import TABLE as SSE, SHIFTS as SSE_SHIFTS, MEM_ONLY as SSE_MEM_ONLY, MNEMONICS as SSE_MNEMONICS, \
+    PREDICATES as SSE_PREDICATES
 REGS = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi'] + ['r%d' % i for i in range(8, 16)]
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = range(8)
 CC = ['o', 'no', 'b', 'ae', 'e', 'ne', 'be', 'a', 's', 'ns', 'p', 'np', 'l', 'ge', 'le', 'g']
@@ -49,14 +52,16 @@ def decode(code, off, addr, end=None):
         p += n
         return int.from_bytes(code[p - n:p], 'little', signed=True)
 
-    p66 = rep = seg = False
+    p66 = rep = repne = seg = False
     rex = 0
     b = u8()
-    while b in (0x66, 0xF3, 0x2E, 0x3E, 0x26, 0x36):
+    while b in (0x66, 0xF3, 0xF2, 0x2E, 0x3E, 0x26, 0x36):
         if b == 0x66:
             p66 = True
         elif b == 0xF3:
             rep = True
+        elif b == 0xF2:
+            repne = True
         else:
             seg = True
         b = u8()
@@ -96,6 +101,52 @@ def decode(code, off, addr, end=None):
         elif mod == 2:
             disp = imm(4)
         return reg, ('m', base, idx, scale, disp, s), reg | xr
+
+    def sse(op):
+        """An SSE instruction 0F op: (mnemonic, operands, width of an immediate or GPR)."""
+        if p66 + rep + repne > 1:
+            raise Unsupported('conflicting SSE prefixes')
+        pfx = '66' if p66 else 'F3' if rep else 'F2' if repne else ''
+        g = 8 if rex & 8 else 4  # a general register operand: REX.W, never 66
+        X = lambda o: ('x', o[1]) if o[0] == 'r' else o
+        if rex & 8 and not (pfx, op) in SSE or rex & 8 and SSE[(pfx, op)][1] not in ('xr', 'mr', 'rx', 'rxr'):
+            raise Unsupported('REX.W where it selects nothing')  # (the CPU ignores it; refused, to stay closed)
+        if pfx == '66' and op in (0x71, 0x72, 0x73):
+            k, rm, _ = modrm(16)
+            if rm[0] != 'r' or (op, k) not in SSE_SHIFTS:
+                raise Unsupported('66 0f %02x /%d' % (op, k))
+            return SSE_SHIFTS[(op, k)], (X(rm), ('i', imm(1))), 1
+        if (pfx, op) not in SSE:
+            raise Unsupported('opcode %s0f %02x' % (pfx and pfx.lower() + ' ', op))
+        mnem, form, size = SSE[(pfx, op)]
+        if form in ('xr', 'mr'):  # with a general register or memory of its size
+            _, rm, reg = modrm(g)
+            if op in (0x6E, 0x7E) and g == 8:
+                mnem = 'movq'
+            return mnem, ((('x', reg), rm) if form == 'xr' else (rm, ('x', reg))), g
+        if form == 'rx':
+            _, rm, reg = modrm(size)
+            return mnem, (('r', reg, g), X(rm)), g
+        if form == 'rxr':
+            _, rm, reg = modrm(16)
+            if rm[0] != 'r':
+                raise Unsupported('%s with a memory operand' % mnem)
+            return mnem, (('r', reg, g), X(rm)), g
+        _, rm, reg = modrm(size)
+        if rm[0] == 'r':
+            if (pfx, op) in SSE_MEM_ONLY:
+                raise Unsupported('%s between registers' % mnem)
+            mnem = {'movlps': 'movhlps', 'movhps': 'movlhps'}.get(mnem, mnem) if op in (0x12, 0x16) else mnem
+        if form == 'mx':
+            return mnem, (X(rm), ('x', reg)), W
+        if form == 'xxi':
+            return mnem, (('x', reg), X(rm), ('i', imm(1))), 1
+        if form == 'cmpi':
+            k = imm(1) & 0xFF
+            if k >= len(SSE_PREDICATES):
+                raise Unsupported('%s predicate %d' % (mnem, k))
+            return 'cmp' + SSE_PREDICATES[k] + mnem[-2:], (('x', reg), X(rm)), W
+        return mnem, (('x', reg), X(rm)), W  # xx, cmp
 
     ins = Insn()
     ins.addr, ins.cc, ins.target, ins.w = addr, None, None, W
@@ -223,11 +274,14 @@ def decode(code, off, addr, end=None):
             _, rm, reg = modrm(1 if b & 1 == 0 else 2)
             mnem, ops = ('movzx' if b < 0xBE else 'movsx'), (R(reg, W), rm)
         else:
-            raise Unsupported('opcode 0f %02x' % b)
+            mnem, ops, ins.w = sse(b)
     else:
         raise Unsupported('opcode %02x' % b)
 
-    if rep and mnem not in ('endbr64', 'ret', 'nop'):
+    is_sse = mnem in SSE_MNEMONICS
+    if repne and not is_sse:
+        raise Unsupported('repne prefix on %s' % mnem)
+    if rep and mnem not in ('endbr64', 'ret', 'nop') and not is_sse:
         raise Unsupported('rep prefix on %s' % mnem)
     if seg and mnem != 'nop':
         raise Unsupported('segment prefix on %s' % mnem)
@@ -245,7 +299,7 @@ def decode(code, off, addr, end=None):
 
 
 _R8 = ['al', 'cl', 'dl', 'bl', 'spl', 'bpl', 'sil', 'dil']
-_SZ = {0: '', 1: 'byte', 2: 'word', 4: 'dword', 8: 'qword'}
+_SZ = {0: '', 1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 16: 'xmmword'}
 
 
 def reg_name(i, s):
@@ -261,6 +315,8 @@ def reg_name(i, s):
 def fmt_op(o):
     if o[0] == 'r':
         return reg_name(o[1], o[2])
+    if o[0] == 'x':
+        return 'xmm%d' % o[1]
     if o[0] == 'h':
         return 'acdb'[o[1]] + 'h'
     if o[0] == 'i':

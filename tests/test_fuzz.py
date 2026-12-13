@@ -42,9 +42,52 @@ def R(rnd, size):
     return reg_name(REGS.index(rnd.choice(POOL)), size)
 
 
+XMM = ['xmm0', 'xmm1', 'xmm2', 'xmm9']
+SSE_RR = ['paddb', 'paddw', 'paddd', 'paddq', 'psubb', 'psubd', 'psubq', 'pand', 'pandn', 'por', 'pxor',
+          'pcmpeqb', 'pcmpeqd', 'pcmpgtb', 'pcmpgtd', 'pmullw', 'pmulhw', 'pmulhuw', 'pmuludq', 'pmaddwd', 'psadbw',
+          'punpcklbw', 'punpckhwd', 'punpckldq', 'punpckhqdq', 'packsswb', 'packssdw', 'packuswb', 'paddsb',
+          'psubusw', 'paddusb', 'psubsw', 'pminub', 'pmaxsw', 'pavgb', 'pavgw', 'psrlw', 'psrad', 'psllq',
+          'unpcklps', 'unpckhpd', 'andps', 'xorpd', 'orps', 'andnpd', 'movaps', 'movdqa', 'movq', 'movss', 'movsd',
+          'movhlps', 'movlhps']
+SSE_FP = [op + k for op in ('add', 'sub', 'mul', 'div', 'min', 'max', 'sqrt', 'cmplt', 'cmpunord', 'cmpnle', 'cmpeq')
+          for k in ('ss', 'sd', 'ps', 'pd')]
+SSE_CVT = ['cvtss2sd', 'cvtsd2ss', 'cvtps2pd', 'cvtpd2ps', 'cvtdq2ps', 'cvtps2dq', 'cvttps2dq', 'cvtdq2pd',
+           'cvttpd2dq', 'cvtpd2dq']
+
+
+def gen_sse(rnd, R, branch):
+    """A few SSE instructions, with what they compute brought back into general registers."""
+    x = lambda: rnd.choice(XMM)
+    k = rnd.random()
+    if k < 0.15:
+        return ['movq %s, %s' % (x(), R(rnd, 8)) if rnd.random() < 0.6 else 'movd %s, %s' % (x(), R(rnd, 4))]
+    if k < 0.3:
+        return ['%s %s, %s' % (rnd.choice(SSE_RR), x(), x())]
+    if k < 0.45:
+        return ['%s %s, %s' % (rnd.choice(SSE_FP), x(), x())]
+    if k < 0.52:
+        return ['%s %s, %s' % (rnd.choice(SSE_CVT), x(), x())]
+    if k < 0.6:
+        return [rnd.choice(['pshufd %s, %s, %d', 'shufps %s, %s, %d', 'shufpd %s, %s, %d', 'pshuflw %s, %s, %d',
+                            'pshufhw %s, %s, %d']) % (x(), x(), rnd.randrange(256))]
+    if k < 0.66:
+        return ['%s %s, %d' % (rnd.choice(['psrlw', 'psraw', 'pslld', 'psrad', 'psrlq', 'psllq', 'psrldq', 'pslldq']),
+                               x(), rnd.choice([0, 1, 3, 7, 8, 15, 16, 31, 33, 63, 64]))]
+    if k < 0.74:
+        return ['%s %s, %s' % (rnd.choice(['cvtsi2sd', 'cvtsi2ss']), x(), R(rnd, rnd.choice([4, 8])))]
+    if k < 0.82:
+        return ['%s %s, %s' % (rnd.choice(['cvttsd2si', 'cvtsd2si', 'cvttss2si', 'cvtss2si']), R(rnd, rnd.choice([4, 8])), x())]
+    if k < 0.9:
+        return ['%s %s, %s' % (rnd.choice(['pmovmskb', 'movmskps', 'movmskpd']), R(rnd, 4), x()),
+                'movq %s, %s' % (R(rnd, 8), x()) if rnd.random() < 0.5 else 'movd %s, %s' % (R(rnd, 4), x())]
+    return ['%s %s, %s' % (rnd.choice(['ucomisd', 'comisd', 'ucomiss', 'comiss']), x(), x()),
+            'j%s %s' % (rnd.choice(['p', 'np', 'b', 'ae', 'e', 'ne', 'be', 'a']), branch())]
+
+
 def gen_function(rnd, name):
-    out = ['.globl %s' % name, '.type %s, @function' % name, '%s:' % name,
-           'mov rax, rdx', 'mov r8, rsi', 'mov r9, rcx', 'mov r10, rdi', 'mov r11, rsi']
+    out = ['.globl %s' % name, '.type %s, @function' % name, '%s:' % name]
+    out += ['movq %s, %s' % (xm, g) for xm, g in zip(XMM, ['rdi', 'rsi', 'rdx', 'rcx'])]  # (no garbage from the caller)
+    out += ['mov rax, rdx', 'mov r8, rsi', 'mov r9, rcx', 'mov r10, rdi', 'mov r11, rsi']
     pending, flags, nlabel = [], False, 0
 
     def branch():
@@ -60,7 +103,12 @@ def gen_function(rnd, name):
             flags = False
         s = rnd.choice([8, 8, 8, 4, 4, 4, 2, 1])
         kind = rnd.choice(['alu', 'alu', 'alu', 'cmpj', 'cmpj', 'cmpj', 'bitj', 'bitj', 'high', 'high', 'mov', 'mov', 'lea', 'ext', 'shift',
-                           'imul', 'un', 'cx', 'set', 'cmov', 'jcc', 'jcc'])
+                           'imul', 'un', 'cx', 'set', 'cmov', 'jcc', 'jcc', 'sse', 'sse', 'sse'])
+        if kind == 'sse':
+            body = gen_sse(rnd, R, branch)
+            out += body
+            flags = False if body[-1].startswith('j') else flags  # (a jump after an SSE compare: parity is fine)
+            continue
         if kind == 'alu':
             op = rnd.choice(['add', 'sub', 'and', 'or', 'xor'] + (['adc', 'sbb'] if flags else []))
             imm = rnd.choice(EDGE)
@@ -147,7 +195,10 @@ def gen_function(rnd, name):
             out.append('j%s %s' % (rnd.choice(CCS), branch()))
     out += [lab + ':' for lab in pending]
     out += ['add rax, rcx', 'xor rax, rdx', 'add rax, rsi', 'xor rax, rdi', 'add rax, r8', 'xor rax, r9',
-            'add rax, r10', 'xor rax, r11', 'ret', '.size %s, .-%s' % (name, name)]
+            'add rax, r10', 'xor rax, r11']
+    for xm in XMM:  # what the vector registers hold counts too
+        out += ['movq rcx, %s' % xm, 'add rax, rcx', 'psrldq %s, 8' % xm, 'movq rcx, %s' % xm, 'xor rax, rcx']
+    out += ['ret', '.size %s, .-%s' % (name, name)]
     spec = {'args': {}}
     for a in ARGS:
         if rnd.random() < 0.3:  # a C int or unsigned: only the low half of the register is promised

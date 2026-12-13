@@ -28,16 +28,25 @@ CONFIGS = {
 # false alarm, never a soundness problem), as (configuration, function).
 KNOWN_GAPS = {
     ('gcc-O3', 'ufill'),  # narrow.c: the word loop runs ((n - peel) >> 3) * 8 bytes; a quotient is not expressible
-} | {(tag, 'nth') for tag in ('clang-O1', 'clang-O2', 'clang-Os', 'clang-O2-unroll', 'clang-O3')}
+} | {(tag, 'nth') for tag in ('clang-O1', 'clang-O2', 'clang-Os', 'clang-O2-unroll', 'clang-O3')} | {
+    # fp.c: vectorized loops whose scalar remainder is entered from several places (gcc -O3, clang),
+    # or behind clang's run-time checks that the arrays do not overlap
+    ('gcc-O3', 'count_pos'), ('gcc-O3', 'iadd'), ('gcc-O3', 'bcopy16'), ('clang-O2', 'bcopy16'),
+    ('clang-O2-unroll', 'count_pos'), ('clang-O2-unroll', 'iadd'), ('clang-O2-unroll', 'bcopy16'),
+    ('clang-O3', 'count_pos'), ('clang-O3', 'iadd'), ('clang-O3', 'bcopy16')}
 # (heap.c: clang keeps "p is not null" in a byte, set before a join point; invariants hold no such bytes)
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')
 
 
-def build(tag, sources, cmd):
+# The same without -mgeneral-regs-only: code with floating point and vectors (SSE2, the x86-64 baseline).
+FP_BASE = [f for f in BASE if f != '-mgeneral-regs-only']
+
+
+def build(tag, sources, cmd, base=BASE):
     out = os.path.join(_dir.name, tag)
     if not os.path.exists(out):
-        subprocess.run(cmd + BASE + ['-o', out] + [os.path.join(PROGRAMS, s) for s in sources],
+        subprocess.run(cmd + base + ['-o', out] + [os.path.join(PROGRAMS, s) for s in sources],
                        check=True, stderr=subprocess.DEVNULL)
     return out
 
