@@ -57,14 +57,19 @@ def srange(s, env):
     return (0, d[1] - 1) if d else FULL
 
 
+MAX_FACTS = 8
+LOOP_SYMS = ('v0', 'v1', 'v2', 'v3')  # per-invariant symbols, each defined by a register
+
+
 class Symbols:
     """The set of valid symbol names over the given base symbols."""
 
-    def __init__(self, bases):
+    def __init__(self, bases, extra=()):
         self.bases = bases
+        self.extra = extra  # loop symbols: valid on their own, not inside a derived name
 
     def __contains__(self, name):
-        if name in self.bases:
+        if name in self.bases or name in self.extra:
             return True
         m = re.fullmatch(r'mod(\d{1,10})\((.+)\)', name)
         if not m or len(name) > MAX_NAME:
@@ -73,7 +78,7 @@ class Symbols:
         if not (2 <= mod <= 1 << 32 and mod & (mod - 1) == 0):
             return False
         try:
-            inner = parse_aff(m.group(2), self)
+            inner = parse_aff(m.group(2), Symbols(self.bases))
         except ValueError:
             return False
         return bool(inner.t) and dsym(inner, mod) == name  # only the canonical spelling
@@ -129,6 +134,15 @@ class Aff:
 
     def to_json(self):
         return self.c if not self.t else repr(self)
+
+    def subst(self, sub):
+        """Replace the symbols in sub (symbol -> Aff) by their expressions."""
+        if not any(x in sub for x, _ in self.t):
+            return self
+        out = Aff(self.c)
+        for x, k in self.t:
+            out = out + (sub[x].scale(k) if x in sub else Aff(0, ((x, k),)))
+        return out
 
 
 def parse_aff(x, symbols):
@@ -238,10 +252,9 @@ def residue(e, m, env):
     return r
 
 
-def _slack(d, env):
+def _slack(d, env, facts):
     """An upper bound on d: every fact f is <= 0, so d <= d - f and d <= d - f - g."""
     ub = amax(d, env)
-    facts = env.get('<=', ())
     for i, f in enumerate(facts if ub > 0 else ()):
         e = d - f
         ub = min(ub, amax(e, env))
@@ -250,16 +263,47 @@ def _slack(d, env):
     return ub
 
 
+def _combine(d, facts, env, budget):
+    """True only if d <= 0 follows from the ranges and some of the facts, each scaled as needed.
+
+    One step picks a fact f that shares a symbol with d, with the same sign, and
+    scales both so that the symbol cancels: e = m*d - k*f with m, k > 0. As
+    f <= 0, m*d <= e, so d <= 0 whenever e <= 0. Each fact is used at most once
+    per chain and the search is bounded, so the cost stays small.
+    """
+    for i, f in enumerate(facts):
+        fk = dict(f.t)
+        for s, x in d.t:
+            y = fk.get(s)
+            if not y or (x > 0) != (y > 0) or budget[0] <= 0:
+                continue
+            budget[0] -= 1
+            g = gcd(x, y)
+            e = d.scale(abs(y) // g) - f.scale(abs(x) // g)
+            if amax(e, env) <= 0 or _combine(e, facts[:i] + facts[i + 1:], env, budget):
+                return True
+    return False
+
+
 def leq(a, b, env):
     """True only if a <= b for every symbol valuation allowed by env."""
     d = a - b
-    ub = _slack(d, env)
+    facts = env.get('<=', ())
+    # a remainder is at most the number it was taken from, if that is not negative,
+    # and is that number if it is also below the modulus
+    for x in sorted({x for e in (d,) + facts for x, _ in e.t if derived(x)}):
+        inner, m = derived(x)
+        if amin(inner, env) >= 0:
+            facts += (Aff(0, ((x, 1),)) - inner,)
+            if amax(inner, env) < m:
+                facts += (inner - Aff(0, ((x, 1),)),)
+    ub = _slack(d, env, facts)
     if ub <= 0:
         return True
     g = gcd(d.c, *(k for _, k in d.t))
     if g > 1:  # d <= 0 exactly when d / g <= 0, and the smaller expression rounds better
         d = Aff(d.c // g, tuple((s, k // g) for s, k in d.t))
-        ub = min(ub // g, _slack(d, env))
+        ub = min(ub // g, _slack(d, env, facts))
         if ub <= 0:
             return True
     mods = {derived(s)[1] for s, _ in d.t if derived(s)} | {mod for _, _, mod in _known_residues(env)}
@@ -267,7 +311,7 @@ def leq(a, b, env):
         r = residue(d, m, env)  # d <= ub and d == r (mod m): round ub down onto that class
         if r is not None and ub - (ub - r) % m <= 0:
             return True
-    return False
+    return _combine(d, facts, env, [200])
 
 
 def add_fact(env, f):
@@ -276,8 +320,11 @@ def add_fact(env, f):
         r = residue(f, m, env)
         if r:  # f <= 0 and f == r (mod m): f is at most the largest such value, r - m
             f = f + (m - r)
+    g = gcd(0, *(k for _, k in f.t))
+    if g > 1:  # g*x + c <= 0 for an integer x means x <= floor(-c / g)
+        f = Aff(-(-f.c // g), tuple((s, k // g) for s, k in f.t))
     facts = env.get('<=', ())
-    if amax(f, env) <= 0 or f in facts or len(facts) >= 6:
+    if amax(f, env) <= 0 or f in facts or len(facts) >= MAX_FACTS:
         return env
     env = dict(env)
     env['<='] = facts + (f,)
@@ -505,6 +552,12 @@ def val_to_json(v):
     j = [v.reg, i.lo.to_json() if i.lo is not None else None,
          i.hi.to_json() if i.hi is not None else None, i.st]
     return j + [i.an.to_json()] if i.st > 1 else j
+
+
+def val_subst(v, sub):
+    i = v.iv
+    f = lambda e: e if e is None else e.subst(sub)
+    return Val(v.reg, iv(f(i.lo), f(i.hi), i.st, f(i.an)))
 
 
 def val_from_json(j, symbols, regions):

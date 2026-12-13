@@ -1,7 +1,7 @@
 """Mutation check of the test suite (slow; not run by unittest discovery).
 
 Injects one deliberate bug at a time into a copy of the trusted modules and
-reports whether the suite notices.  Usage: python3 tests/mutants.py [SCRATCH_DIR]   (can take over ten minutes)
+reports whether the suite notices (each run stops at its first failing test).  Usage: python3 tests/mutants.py [SCRATCH_DIR [N,N,...]]   (can take over ten minutes)
 """
 import subprocess, shutil, os, sys
 import tempfile
@@ -14,7 +14,7 @@ M = [
  ('x86.py', '(rex & 4) << 1', '0'),
  ('x86.py', 'disp = imm(1)\n        elif mod == 2', 'disp = imm(1) & 0xFF\n        elif mod == 2'),
  ('semantics.py', 'amax(i.hi, env) + size > 0', 'amax(i.hi, env) + size > 8'),
- ('verifier.py', '        why = entails(st, inv)\n        if why:', '        why = entails(st, inv)\n        if False:'),
+ ('verifier.py', '        why = entails(st, *inv)\n        if why:', '        why = entails(st, *inv)\n        if False:'),
  ('semantics.py', '    if f is not None and (f[1] == r or f[3] == r):', '    if False:'),
  ('semantics.py', '    for r in CALLER_SAVED:\n        st.regs[r] = TOP', '    for r in ():\n        st.regs[r] = TOP'),
  ('semantics.py', '    if v.reg is None and within(v.iv, -h, h - 1, env):\n        return v\n    return Val(None, rng(-h, h - 1))', '    return v'),
@@ -50,8 +50,25 @@ M = [
  ('domain.py', '        e = d - f\n', '        e = d + f\n'),
  ('domain.py', '            ub = min(ub, amax(e - g, env))', '            ub = min(ub, amax(e + g, env))'),
  ('domain.py', '            ub = min(ub, amax(e - g, env))', '            ub = min(ub, amax(e - g, env) - 1)'),
- ('domain.py', '        ub = min(ub // g, _slack(d, env))', '        ub = min(ub // g - 1, _slack(d, env))'),
- ('domain.py', '        ub = min(ub // g, _slack(d, env))', '        ub = min(ub // g, _slack(d, env) - 1)'),
+ ('domain.py', '        ub = min(ub // g, _slack(d, env, facts))', '        ub = min(ub // g - 1, _slack(d, env, facts))'),
+ ('domain.py', '        ub = min(ub // g, _slack(d, env, facts))', '        ub = min(ub // g, _slack(d, env, facts) - 1)'),
+ ('domain.py', '            e = d.scale(abs(y) // g) - f.scale(abs(x) // g)', '            e = d.scale(abs(y) // g) - f.scale(abs(x) // g) + (-1)'),
+ ('domain.py', '            e = d.scale(abs(y) // g) - f.scale(abs(x) // g)', '            e = d.scale(abs(y) // g) + f.scale(abs(x) // g)'),
+ ('domain.py', '        f = Aff(-(-f.c // g), tuple((s, k // g) for s, k in f.t))', '        f = Aff(f.c // g, tuple((s, k // g) for s, k in f.t))'),
+ ('domain.py', '        if amin(inner, env) >= 0:\n            facts +=', '        if True:\n            facts +='),
+ ('domain.py', '            if amax(inner, env) < m:', '            if True:'),
+ ('domain.py', "            facts += (Aff(0, ((x, 1),)) - inner,)", "            facts += (inner - Aff(0, ((x, 1),)),)"),
+ ('domain.py', '            inner = parse_aff(m.group(2), Symbols(self.bases))', '            inner = parse_aff(m.group(2), self)'),
+ ('domain.py', '            out = out + (sub[x].scale(k) if x in sub else Aff(0, ((x, k),)))', '            out = out + (sub[x] if x in sub else Aff(0, ((x, k),)))'),
+ ('semantics.py', '            if not (leq(Aff(lo), e, s.env) and leq(e, Aff(hi), s.env)):', '            if False:'),
+ ('semantics.py', '            if not (leq(Aff(lo), e, s.env) and leq(e, Aff(hi), s.env)):', '            if not leq(Aff(lo), e, s.env):'),
+ ('semantics.py', '        if not k or a.reg != b.reg or b.iv.st != 0:', '        if not k or a.reg != b.reg or b.iv.lo is None:'),
+ ('semantics.py', '        if any(x in LOOP_SYMS for x, _ in rest.t) or not e.divisible(abs(k)):', '        if any(x in LOOP_SYMS for x, _ in rest.t):'),
+ ('semantics.py', '        sub[sym] = Aff(e.c // k, tuple((x, q // k) for x, q in e.t))', '        sub[sym] = Aff(e.c // abs(k), tuple((x, q // abs(k)) for x, q in e.t))'),
+ ('semantics.py', "        env = {x: tuple(f.subst(sub) for f in val) if x == '<=' else val", "        env = {x: () if x == '<=' else val"),
+ ('semantics.py', "        if x != '<=' and not x.endswith('%') and val[0] == val[1]:\n            known[x] = Aff(val[0])", "        if x != '<=' and not x.endswith('%'):\n            known[x] = Aff(val[0])"),
+ ('semantics.py', '                  {off: (size, val_subst(v, sub)) for off, (size, v) in i.stack.items()}, env)', '                  {}, env)'),
+ ('verifier.py', "    if not isinstance(defs, dict) or any(v not in LOOP_SYMS or r not in REGS for v, r in defs.items()):", "    if not isinstance(defs, dict) or any(r not in REGS for v, r in defs.items()):"),
  ('domain.py', '            f = f + (m - r)', '            f = f + m'),
  ('domain.py', '    if len(e.t) != 1:\n        return add_fact(env, e)', '    if len(e.t) != 1:\n        return add_fact(env, -e)'),
  ('domain.py', "        base = Aff.of(0, {'rsp' if b.reg == 'stack' else b.reg: -1})", "        base = Aff.of(0, {'rsp' if b.reg == 'stack' else b.reg: 1})"),
@@ -81,13 +98,14 @@ def run(job):
     s = open(p).read()
     assert s.count(a) == 1, (n, f, a, s.count(a))
     open(p, 'w').write(s.replace(a, b))
-    r = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'], cwd=d, capture_output=True, text=True)
+    r = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-f', '-s', 'tests'], cwd=d, capture_output=True, text=True)
     shutil.rmtree(d, ignore_errors=True)
     return n, f, sorted({l.split()[1] for l in r.stderr.splitlines() if l.startswith(('FAIL:', 'ERROR:'))})
 
 
+jobs = [j for j in enumerate(M) if len(sys.argv) < 3 or str(j[0]) in sys.argv[2].split(',')]  # optional: only these
 with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as ex:
-    results = list(ex.map(run, enumerate(M)))
+    results = list(ex.map(run, jobs))
 for n, f, fails in results:
     print('M%-2d %-13s %-9s %s' % (n, f, 'CAUGHT' if fails else 'MISSED', ' '.join(fails)[:110]))
-print(sum(bool(r[2]) for r in results), 'of', len(M), 'caught')
+print(sum(bool(r[2]) for r in results), 'of', len(jobs), 'caught')

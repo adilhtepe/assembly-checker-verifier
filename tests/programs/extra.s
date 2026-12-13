@@ -215,3 +215,113 @@ FN bad_before                   # reads just below the region
     mov rax, [rdi-8]
     ret
 END bad_before
+
+# Loops in which two registers move together.
+
+FN ok_countdown                 # a down-counter and a pointer that moves with it
+    test rsi, rsi
+    je 2f
+    mov rcx, rsi
+1:  mov qword ptr [rdi], 0
+    add rdi, 8
+    dec rcx
+    jne 1b
+2:  ret
+END ok_countdown
+
+FN bad_countdown                # the pointer moves twice as fast as the counter allows
+    test rsi, rsi
+    je 2f
+    mov rcx, rsi
+1:  mov qword ptr [rdi], 0
+    add rdi, 16
+    dec rcx
+    jne 1b
+2:  ret
+END bad_countdown
+
+FN ok_spread                    # dst[2*i] = src[i]: the second index is twice the first
+    xor eax, eax
+    xor ecx, ecx
+    jmp 2f
+1:  mov r8, [rsi+rax*8]
+    mov [rdi+rcx*8], r8
+    inc rax
+    add rcx, 2
+2:  cmp rax, rdx
+    jb 1b
+    ret
+END ok_spread
+
+FN bad_spread                   # ... three times the first
+    xor eax, eax
+    xor ecx, ecx
+    jmp 2f
+1:  mov r8, [rsi+rax*8]
+    mov [rdi+rcx*8], r8
+    inc rax
+    add rcx, 3
+2:  cmp rax, rdx
+    jb 1b
+    ret
+END bad_spread
+
+FN ok_pack                      # copies the non-zero bytes: the write index never passes the read index
+    xor eax, eax
+    xor ecx, ecx
+    jmp 3f
+1:  movzx r8d, byte ptr [rsi+rcx]
+    test r8b, r8b
+    je 2f
+    mov [rdi+rax], r8b
+    lea rax, [rax+1]
+2:  inc rcx
+3:  cmp rcx, rdx
+    jb 1b
+    ret
+END ok_pack
+
+FN bad_pack                     # the write index advances by two
+    xor eax, eax
+    xor ecx, ecx
+    jmp 3f
+1:  movzx r8d, byte ptr [rsi+rcx]
+    test r8b, r8b
+    je 2f
+    mov [rdi+rax], r8b
+    lea rax, [rax+2]
+2:  inc rcx
+3:  cmp rcx, rdx
+    jb 1b
+    ret
+END bad_pack
+
+FN ok_meet                      # two indices walking towards each other
+    xor eax, eax
+    lea rcx, [rsi-1]
+    jmp 2f
+1:  mov r8, [rdi+rax*8]
+    mov r9, [rdi+rcx*8]
+    mov [rdi+rax*8], r9
+    mov [rdi+rcx*8], r8
+    inc rax
+    dec rcx
+2:  cmp rax, rcx
+    jl 1b
+    ret
+END ok_meet
+
+FN bad_meet                     # the upper index starts two elements too high
+    xor eax, eax
+    lea rcx, [rsi+1]
+    jmp 2f
+1:  mov r8, [rdi+rax*8]
+    mov r9, [rdi+rcx*8]
+    mov [rdi+rax*8], r9
+    mov [rdi+rcx*8], r8
+    inc rax
+    dec rcx
+2:  cmp rax, rcx
+    jl 1b
+    ret
+END bad_meet

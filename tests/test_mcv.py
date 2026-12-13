@@ -33,6 +33,15 @@ def load(elf, spec):
     return contracts, funcs, {funcs[n].addr: c for n, c in contracts.items()}
 
 
+def parsed(cert, contracts, funcs, callees):
+    """A certificate as the verifier reads it: function address -> {address: (invariant, definitions)}."""
+    from mcv.verifier import state_from_json
+    from mcv.semantics import Ctx
+    return {funcs[n].addr: {funcs[n].addr + int(k): state_from_json(js, Ctx(contracts[n], callees))
+                            for k, js in c['points'].items()}
+            for n, c in cert['functions'].items()}
+
+
 def bad_elf():
     return build('bad', ['bad.s', 'bad.c'], ['gcc', '-O2'])
 
@@ -326,7 +335,7 @@ class DomainTest(unittest.TestCase):
         many = base
         for k in range(10):
             many = add_fact(many, i.scale(k + 2) - n)
-        self.assertEqual(len(many['<=']), 6)                     # bounded
+        self.assertEqual(len(many['<=']), 8)                     # bounded
         # a new fact is rounded onto its residue class: n - n mod 8 >= 1 means >= 8
         q = parse_aff('mod8(rsi)', syms)
         self.assertEqual(add_fact(base, Aff(1) - n + q)['<='], (Aff(8) - n + q,))
@@ -343,6 +352,9 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(residue(r10, 16, {e16: (8, 8)}), 8)
         self.assertEqual(residue(r10, 16, {e16: (0, 0)}), 0)
         self.assertIsNone(residue(r10, 16, {}))
+        self.assertEqual(residue(n.scale(3), 8, {'rsi%': (8, 3)}), 1)   # 3 * 3 mod 8
+        self.assertEqual(residue(parse_aff('3*mod8(rsi)+1', syms), 16, {'mod8(rsi)': (5, 5)}), 0)   # a known remainder, scaled
+        self.assertEqual(residue(n.scale(3) + i.scale(8) + 2, 8, {'rsi%': (16, 5)}), 1)
         self.assertEqual(residue(r10, 8, {}), 0)
         self.assertEqual(residue(n - parse_aff(e16, syms) - a - d1, 16, {}), 0)   # terms that only cancel together
 
@@ -371,7 +383,7 @@ class DomainTest(unittest.TestCase):
         self.assertIsNone(bit_test(Val('rdi', exact(n)), vconst(8), 8))
 
     def test_two_facts_combine(self):
-        """leq may add up two facts (or use one twice), never more, and never with the wrong sign."""
+        """leq may combine facts, each scaled by a positive factor, and never with the wrong sign."""
         from mcv.domain import Aff, Symbols, parse_aff, leq, add_fact
         syms = Symbols(REGS)
         n, i, j, k = (parse_aff(r, syms) for r in ('rsi', 'rdx', 'rcx', 'r8'))
@@ -393,12 +405,39 @@ class DomainTest(unittest.TestCase):
         three = add_fact(add_fact(add_fact(base, i - j + 1), j - k + 1), k - n)   # i < j < k <= n
         self.assertTrue(leq(i + 2, k, three))
         self.assertTrue(leq(j + 1, n, three))
-        self.assertFalse(leq(i + 2, n, three))                   # true, but would need all three
+        self.assertTrue(leq(i + 2, n, three))                    # all three
+        self.assertFalse(leq(i + 3, n, three))
+        self.assertFalse(leq(n, i + 2, three))
+        m = parse_aff('r9', syms)
+        four = add_fact(dict(three, r9=(0, 10 ** 9)), n - m + 5)     # ... and n + 5 <= m
+        self.assertTrue(leq(i + 7, m, four))
+        self.assertFalse(leq(i + 8, m, four))
+        scaled = add_fact(add_fact(base, i.scale(3) - j), j.scale(2) - n.scale(5))   # 3i <= j, 2j <= 5n
+        self.assertTrue(leq(i.scale(6), n.scale(5), scaled))     # twice the first plus three times the second
+        self.assertFalse(leq(i.scale(6) + 1, n.scale(5), scaled))
+        self.assertFalse(leq(i.scale(7), n.scale(5), scaled))
+        self.assertFalse(leq(n.scale(5), i.scale(6), scaled))
+        # a remainder is at most its (non-negative) number, and equal to it below the modulus
+        q4 = parse_aff('mod4(rsi)', syms)
+        self.assertTrue(leq(q4, n, {'rsi': (0, 100)}))
+        self.assertFalse(leq(q4, n, {'rsi': (-5, 100)}))
+        self.assertFalse(leq(n, q4, {'rsi': (0, 100)}))
+        self.assertFalse(leq(n, q4, {'rsi': (0, 4)}))
+        self.assertTrue(leq(n, q4, {'rsi': (0, 3)}))
+        self.assertFalse(leq(n, q4, {'rsi': (-1, 7)}))
+        self.assertTrue(leq(i + q4, n, add_fact({'rsi': (0, 100), 'rdx': (0, 100)}, i)))          # i <= 0
+        self.assertFalse(leq(i + q4, n, add_fact({'rsi': (-1, 100), 'rdx': (0, 100)}, i)))
+        self.assertTrue(leq(i + 1, n, add_fact({'rsi': (0, 100), 'rdx': (0, 100)}, i + 1 - q4)))  # i < n mod 4
+        self.assertFalse(leq(i + 2, n, add_fact({'rsi': (0, 100), 'rdx': (0, 100)}, i + 1 - q4)))
+        # a new fact over integers is tightened: 8i + 1 <= 8n means i + 1 <= n
+        self.assertEqual(add_fact(base, i.scale(8) - n.scale(8) + 1)['<='], (i - n + 1,))
+        self.assertEqual(add_fact(base, i.scale(8) - n.scale(8) - 1)['<='], (i - n,))
+        self.assertEqual(add_fact(base, i.scale(8) - n.scale(8) + 8)['<='], (i - n + 1,))
 
     def test_leq_against_brute_force(self):
         """Whatever leq accepts must hold for every valuation that satisfies the ranges and facts."""
         from itertools import product
-        from mcv.domain import Aff, leq
+        from mcv.domain import Aff, leq, add_fact
         rnd = random.Random(7)
         names = ('rsi', 'rdx', 'rcx')
         accepted = with_two = 0
@@ -408,7 +447,7 @@ class DomainTest(unittest.TestCase):
                 lo = rnd.randint(-3, 3)
                 env[s] = (lo, lo + rnd.randint(0, 5))
             aff = lambda: Aff.of(rnd.randint(-4, 4), {s: rnd.randint(-2, 2) for s in names})
-            facts = tuple(aff() for _ in range(rnd.randint(0, 3)))
+            facts = tuple(aff() for _ in range(rnd.randint(0, 4)))
             if facts:
                 env['<='] = facts
             a, b = aff(), aff()
@@ -422,8 +461,113 @@ class DomainTest(unittest.TestCase):
                     self.assertLessEqual(val(a, v), val(b, v), (a, b, env, v))
                 one = [dict(env, **{'<=': (f,)}) for f in facts] + [{s: env[s] for s in names}]
                 with_two += not any(leq(a, b, e) for e in one)
+            if facts:                                            # add_fact may only store what is true
+                stored = {s: env[s] for s in names}
+                for f in facts:
+                    stored = add_fact(stored, f)
+                for g in stored.get('<=', ()):
+                    for v in worlds:
+                        self.assertLessEqual(val(g, v), 0, (facts, g, v))
         self.assertGreater(accepted, 600)
         self.assertGreater(with_two, 20)                         # the two-fact path really is exercised
+
+    def test_loop_symbol_entailment(self):
+        """An invariant may speak about a loop symbol; what it then demands of an incoming state."""
+        from mcv.domain import Aff, Symbols, parse_aff, Val, TOP, exact, iv, LOOP_SYMS
+        from mcv.semantics import State, entails
+        syms = Symbols(REGS, LOOP_SYMS)
+        self.assertIn('v0', syms)
+        self.assertNotIn('v4', syms)
+        self.assertNotIn('mod8(v0)', syms)                       # never inside a remainder
+        self.assertNotIn('mod8(rsi+v0)', syms)
+        self.assertNotIn('v0', Symbols(REGS))
+        P = lambda x: parse_aff(x, syms)
+        num = lambda x: Val(None, exact(P(x)))
+        ptr = lambda x: Val('rdi', exact(P(x)))
+
+        def st(env, **regs):
+            r = [TOP] * 16
+            for n, v in regs.items():
+                r[REGS.index(n)] = v
+            return State(r, {}, env)
+        env = {'rsi': (1, 100)}
+        rax, rdi = REGS.index('rax'), REGS.index('rdi')
+        # i = v0, j = n - v0, p = base + 8*v0, with 0 <= v0 < n
+        inv = st({'rsi': (1, 100), 'v0': (0, 100), '<=': (P('v0-rsi+1'),)},
+                 rax=num('v0'), rcx=num('rsi-v0'), rdi=ptr('8*v0'))
+        d = {'v0': rax}
+        self.assertIsNone(entails(st(env, rax=num('0'), rcx=num('rsi'), rdi=ptr('0')), inv, d))
+        self.assertIsNone(entails(st(env, rax=num('rsi-1'), rcx=num('1'), rdi=ptr('8*rsi-8')), inv, d))
+        self.assertEqual(entails(st(env, rax=num('0'), rcx=num('rsi-1'), rdi=ptr('0')), inv, d), 'rcx')
+        self.assertEqual(entails(st(env, rax=num('0'), rcx=num('rsi'), rdi=ptr('8')), inv, d), 'rdi')
+        self.assertEqual(entails(st({'rsi': (5, 100)}, rax=num('2'), rcx=num('rsi-2'), rdi=ptr('8')), inv, d), 'rdi')
+        self.assertEqual(entails(st(env, rax=num('rsi'), rcx=num('0'), rdi=ptr('8*rsi')), inv, d),
+                         'an inequality fact')                   # v0 = n is one too many
+        self.assertEqual(entails(st(env, rax=num('-1'), rcx=num('rsi+1'), rdi=ptr('-8')), inv, d), 'range of v0')
+        blurred = st(env, rax=Val(None, iv(P('0'), P('0'), 1)), rcx=num('rsi'), rdi=ptr('0'))
+        blurred.regs[rax] = Val(None, iv(P('0'), P('5')))
+        self.assertEqual(entails(blurred, inv, d), 'the definition of a loop symbol')
+        self.assertIsNotNone(entails(st(env, rax=num('0'), rcx=num('rsi'), rdi=ptr('0')), inv))   # no definition
+        # round the loop: the state reached from the invariant itself
+        again = dict(inv.env)
+        step = dict(rax=num('v0+1'), rcx=num('rsi-v0-1'), rdi=ptr('8*v0+8'))
+        self.assertEqual(entails(st(again, **step), inv, d), 'an inequality fact')   # nothing says v0 + 1 < n
+        again['<='] = (P('v0-rsi+2'),)
+        self.assertIsNone(entails(st(again, **step), inv, d))
+        self.assertEqual(entails(st(again, **dict(step, rcx=num('rsi-v0'))), inv, d), 'rcx')
+        self.assertEqual(entails(st(again, **dict(step, rdi=ptr('8*v0+16'))), inv, d), 'rdi')
+        self.assertEqual(entails(st(again, **dict(step, rdi=Val(None, exact(P('8*v0+8'))))), inv, d), 'rdi')
+        # the defining register may hold a multiple of the symbol, also a negative one
+        inv4 = st({'rsi': (1, 100), 'v0': (0, 50)}, rax=num('rsi-4*v0'), rcx=num('v0'))
+        self.assertIsNone(entails(st(env, rax=num('rsi-12'), rcx=num('3')), inv4, d))
+        self.assertEqual(entails(st(env, rax=num('rsi-12'), rcx=num('-3')), inv4, d), 'rcx')
+        self.assertEqual(entails(st(env, rax=num('rsi+12'), rcx=num('-3')), inv4, d), 'range of v0')
+        self.assertEqual(entails(st(env, rax=num('rsi-240'), rcx=num('60')), inv4, d), 'range of v0')
+        self.assertIsNone(entails(st(env, rax=num('rsi-200'), rcx=num('50')), inv4, d))
+        self.assertEqual(entails(st(env, rax=num('rsi-10'), rcx=num('3')), inv4, d), 'the definition of a loop symbol')
+        self.assertEqual(entails(st(env, rax=num('2*rsi-12'), rcx=num('3')), inv4, d), 'the definition of a loop symbol')
+        # a symbol whose value the incoming path knows counts as that value
+        invm = st({'rsi': (1, 100), 'v0': (0, 50)}, rax=num('mod2(rsi)+2*v0'), rcx=num('v0'))
+        self.assertIsNone(entails(st({'rsi': (1, 100), 'mod2(rsi)': (1, 1)}, rax=num('5'), rcx=num('2')), invm, d))
+        self.assertIsNotNone(entails(st({'rsi': (1, 100), 'mod2(rsi)': (0, 1)}, rax=num('5'), rcx=num('2')), invm, d))
+        self.assertIsNotNone(entails(st({'rsi': (1, 100), 'mod2(rsi)': (0, 0)}, rax=num('5'), rcx=num('2')), invm, d))
+        self.assertIsNotNone(entails(st({'rsi': (1, 100), 'mod2(rsi)': (1, 1)}, rax=num('5'), rcx=num('3')), invm, d))
+        # a pointer can define a symbol only against a pointer into the same region
+        invp = st({'v0': (0, 50)}, rdi=ptr('v0'), rcx=num('v0'))
+        self.assertIsNone(entails(st(env, rdi=ptr('7'), rcx=num('7')), invp, {'v0': rdi}))
+        self.assertIsNotNone(entails(st(env, rdi=num('7'), rcx=num('7')), invp, {'v0': rdi}))
+        self.assertIsNotNone(entails(st(env, rdi=Val('rsi', exact(P('7'))), rcx=num('7')), invp, {'v0': rdi}))
+        # two symbols cannot share a defining register; an unbounded symbol still has the default range
+        inv2 = st({}, rax=num('v0+v1'))
+        self.assertIsNotNone(entails(st(env, rax=num('3')), inv2, {'v0': rax, 'v1': rax}))
+        # stack slots of the invariant are instantiated like registers
+        slot = st({'v0': (0, 50)}, rax=num('v0'))
+        slot.stack[-8] = (8, num('v0+1'))
+        have = st(env, rax=num('3'))
+        have.stack[-8] = (8, num('4'))
+        self.assertIsNone(entails(have, slot, d))
+        have.stack[-8] = (8, num('5'))
+        self.assertEqual(entails(have, slot, d), 'stack slot -8')
+        # only loop symbols can be defined, and only by registers
+        from mcv.verifier import state_from_json
+        from mcv.contract import Contract
+        from mcv.semantics import Ctx
+        cx = Ctx(Contract('f', {'args': {'rsi': {'int': [0, 9]}}}), {})
+        state_from_json({'regs': {'rax': [None, 'v0', 'v0', 0]}, 'def': {'v0': 'rax'}}, cx)
+        for wrong in ({'regs': {'rax': [None, 'rsi', 'rsi', 0]}, 'def': {'rsi': 'rax'}},
+                      {'regs': {'rax': [None, 'v0', 'v0', 0]}, 'def': {'v0': 'rax', 'rsi': 'rax'}},
+                      {'regs': {'rax': [None, 'v0', 'v0', 0]}, 'def': {'v0': 'v0'}},
+                      {'regs': {'rax': [None, 'v0', 'v0', 0]}},
+                      {'regs': {'rax': [None, 0, 'v0', 1]}},
+                      {'regs': {}, 'env': {'v0': [0, 1]}},
+                      {'regs': {}, 'env': {'<=': ['v0-1']}},
+                      {'regs': {}, 'stack': {'-8': [8, [None, 'v1', 'v1', 0]]}, 'def': {'v0': 'rax'}}):
+            with self.assertRaises(ValueError, msg=wrong):
+                state_from_json(wrong, cx)
+        free = st({}, rax=num('v0'))
+        self.assertIsNone(entails(st(env, rax=num('rsi')), free, d))
+        self.assertIsNone(entails(st(env, rax=num('rbx')), free, d))
+        self.assertEqual(entails(st(env, rax=num('2*rbx')), free, d), 'range of v0')
 
     def test_relational_hull_and_pointer_difference(self):
         from mcv.domain import Aff, Symbols, parse_aff, Val, exact, vconst, vsub, add_fact
@@ -497,6 +641,20 @@ class GoodTest(unittest.TestCase):
                     total += 1
         self.assertGreater(total, 0)
 
+    def test_two_variable_loops_are_verified(self):
+        """rel.c: loops whose safety rests on how two variables move together."""
+        total = with_symbols = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('rel-' + tag, ['rel.c'], cmd), 'rel.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                total += 1
+                with_symbols += any('def' in p for p in cert['functions'][name]['points'].values())
+        self.assertGreater(total, 5)
+        self.assertGreater(with_symbols, total // 2)
+
     def test_empty_certificate_suffices_only_without_jumps(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
         verify_function(funcs['first'], contracts['first'], callees, {'points': {}})
@@ -537,13 +695,14 @@ class PairTest(unittest.TestCase):
 
     def test_against_the_emulator(self):
         by_addr = {f.addr: f for f in self.funcs.values()}
+        points = parsed(certify_all(self.contracts, self.funcs, self.callees), self.contracts, self.funcs, self.callees)
         for name in self.contracts:
             faults = 0
             for seed in range(60):
                 cpu, mem, _, _ = make_run(self.contracts, self.funcs, name, random.Random(seed), small=40)
                 try:
                     if name.startswith('ok_'):
-                        run_checked(by_addr, self.callees, self.funcs[name].addr, cpu, mem)
+                        run_checked(by_addr, self.callees, self.funcs[name].addr, cpu, mem, points=points)
                     else:
                         run_concrete(by_addr, self.funcs[name].addr, cpu, mem)
                 except Fault:
@@ -571,7 +730,9 @@ def mutate(cert, rnd):
     cert = copy.deepcopy(cert)
     junk = [0, 1, -1, 8, 4096, -(1 << 63), 1 << 70, None, True, 1.5, [], {}, 'rsi', 'rdi', 'stack', '4*rsi-4',
             'rsi+1', '8*rsi', 'nonsense', '', [2, 0], [2, 1], ['rdi', 0, 'rsi-2', 2, 'rsi'], 'mod8(rsi)', 'rsi-mod8(rsi)-8', 'mod3(rsi)', ['-rsi+8'], ['rdx-rsi'], 'mod8(7*rdi)', 'mod8(rsi', 'rsi_8_9', 'mod08(rsi)', 'x_8_0', [None, None, None, 1], [None, 0, 0, 0], ['rdi', 0, 0, 0],
-            ['rdi', 0, '8*rsi-8', 8], ['stack', 0, 0, 0], [None, 'rsi', 'rsi', 0]]
+            ['rdi', 0, '8*rsi-8', 8], ['stack', 0, 0, 0], [None, 'rsi', 'rsi', 0],
+            'v0', 'v0+1', 'rsi-v0', '8*v0', [None, 'v0', 'v0', 0], [None, 0, 'v0', 1], {'v0': 'rax'}, {'v0': 'rcx'},
+            ['v0-rsi+1'], ['-v0'], 'mod8(v0)']
     for _ in range(rnd.randint(1, 3)):
         node, path = cert, []
         while isinstance(node, (dict, list)) and node and (not path or rnd.random() < 0.85):
@@ -587,7 +748,11 @@ def mutate(cert, rnd):
         elif op < 0.4 and isinstance(parent[key], int) and not isinstance(parent[key], bool):
             parent[key] += rnd.choice((-8, -4, -1, 1, 4, 8))
         elif op < 0.5 and isinstance(parent, dict):
-            parent[rnd.choice(['0', '5', '-8', 'rax', 'rsp', 'regs', 'env', 'stack', '99999', 'rsi%', 'rsi', '<=', 'mod8(rsi)'])] = rnd.choice(junk)
+            parent[rnd.choice(['0', '5', '-8', 'rax', 'rsp', 'regs', 'env', 'stack', '99999', 'rsi%', 'rsi', '<=', 'mod8(rsi)', 'def', 'v0', 'v1'])] = rnd.choice(junk)
+        elif op < 0.75 and isinstance(parent[key], str):  # a near miss: the same expression, slightly off
+            parent[key] = rnd.choice((parent[key] + '+1', parent[key] + '-1', parent[key] + '+v0', parent[key] + '-8',
+                                      '2*' + parent[key], parent[key].replace('v0', 'v1'),
+                                      parent[key].replace('rsi', 'rdx'), parent[key].replace('8*', '4*')))
         else:
             parent[key] = rnd.choice(junk)
     return cert
@@ -670,6 +835,84 @@ class TamperTest(unittest.TestCase):
                 verify_function(funcs[name], contracts[name], callees, forged)
             self.assertIn('congruence', str(cm.exception))
 
+    def test_loop_symbol_certificates_are_checked(self):
+        """Malformed or wishful uses of loop symbols in a certificate."""
+        contracts, funcs, callees = load(build('extra', ['extra.s'], ['gcc']), 'extra.json')
+        cert = certify_all(contracts, funcs, callees)['functions']
+        tried = 0
+        for ok in ('ok_countdown', 'ok_spread', 'ok_pack', 'ok_meet'):
+            good = cert[ok]
+            verify_function(funcs[ok], contracts[ok], callees, good)
+            heads = [k for k, p in good['points'].items() if 'def' in p]
+            self.assertEqual(bool(heads), ok != 'ok_meet', ok)   # that one needs no loop symbol
+
+            def variants():
+                for k in heads:
+                    p = good['points'][k]
+                    (sym, reg), = p['def'].items()
+                    for change in ({}, [], 'rax', {sym: 'cs'}, {'v9': reg}, {sym: reg, 'v1': reg}, {sym: 7}, {'rax': reg}):
+                        yield k, dict(p, **{'def': change})
+                    yield k, {x: y for x, y in p.items() if x != 'def'}
+                    yield k, dict(p, env=dict(p.get('env', {}), **{sym + '%': [2, 0]}))
+                    yield k, dict(p, env=dict(p.get('env', {}), **{sym: [1, 5]}))            # not true on entry
+                    yield k, dict(p, env=dict(p.get('env', {}), **{'<=': [sym]}))            # not kept by the loop
+                    yield k, dict(p, env=dict(p.get('env', {}), **{'<=': ['mod8(%s)-1' % sym]}))
+                    for r, val in p['regs'].items():
+                        for i in (1, 2):
+                            if isinstance(val[i], str) and sym in val[i] and r != reg:
+                                for wrong in (val[i] + '+1', val[i] + '-1', val[i] + '+' + sym, val[i] + '-rsi'):
+                                    new = list(val)
+                                    new[1] = new[2] = wrong
+                                    yield k, dict(p, regs=dict(p['regs'], **{r: new}))
+                                break
+            for k, p in variants():
+                forged = copy.deepcopy(good)
+                forged['points'][k] = p
+                tried += 1
+                with self.assertRaises(Reject, msg='%s@%s %s' % (ok, k, json.dumps(p))):
+                    verify_function(funcs[ok], contracts[ok], callees, forged)
+            # the unsafe twin has the same layout: neither the safe one's certificate nor
+            # variations of its numbers may be accepted for it
+            bad = 'bad_' + ok[3:]
+            self.assertEqual(len(funcs[bad].code), len(funcs[ok].code))
+            text = json.dumps(good)
+            numbers = sorted(set(re.findall(r'(?<![\w.])-?\d+(?=[*+\-"])', text)))
+            trials = [text] + [re.sub(r'(?<![\w.])%s(?=[*+\-"])' % re.escape(n), str(int(n) + delta), text)
+                               for n in numbers for delta in (-2, -1, 1, 2, 8)]
+            for t in trials:
+                tried += 1
+                with self.assertRaises(Reject, msg='%s: %s' % (bad, t)):
+                    verify_function(funcs[bad], contracts[bad], callees, json.loads(t))
+        self.assertGreater(tried, 150)
+
+    def test_accepted_certificates_are_true(self):
+        """Damage certificates of safe code at random; whatever the verifier still accepts
+        must describe every concrete run (each invariant is checked as execution passes it)."""
+        accepted = 0
+        for prog, elf, spec in (('rel', build('rel-gcc-O1', ['rel.c'], configs()['gcc-O1']), 'rel.json'),
+                                ('extra', build('extra', ['extra.s'], ['gcc']), 'extra.json'),
+                                ('good', build('good-gcc-O2', ['good.c'], configs()['gcc-O2']), 'good.json')):
+            contracts, funcs, callees = load(elf, spec)
+            cert = certify_all(contracts, funcs, callees)
+            by_addr = {f.addr: f for f in funcs.values()}
+            rnd = random.Random(21)
+            for name in contracts:
+                if name.startswith('bad_') or not cert['functions'][name]['points']:
+                    continue
+                for _ in range(60):
+                    damaged = mutate(cert['functions'][name], rnd)
+                    try:
+                        verify_function(funcs[name], contracts[name], callees, damaged)
+                    except Reject:
+                        continue
+                    accepted += 1
+                    whole = dict(cert, functions=dict(cert['functions'], **{name: damaged}))
+                    points = parsed(whole, contracts, funcs, callees)
+                    for _ in range(4):
+                        cpu, mem, _, _ = make_run(contracts, funcs, name, rnd)
+                        run_checked(by_addr, callees, funcs[name].addr, cpu, mem, points=points)
+        self.assertGreater(accepted, 50)
+
     def test_damaged_certificates_never_crash(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
         cert = certify_all(contracts, funcs, callees)['functions']
@@ -708,11 +951,12 @@ def make_run(contracts, funcs, name, rnd, small=24):
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
 class SoundnessTest(unittest.TestCase):
-    def run_all(self, tag, cmd, runs=40):
-        contracts, funcs, callees = load(build('good-' + tag, ['good.c'], cmd), 'good.json')
+    def run_all(self, prog, tag, cmd, runs=40):
+        contracts, funcs, callees = load(build('%s-%s' % (prog, tag), [prog + '.c'], cmd), prog + '.json')
         cert = certify_all(contracts, funcs, callees)
         results = verify_all(contracts, funcs, callees, cert, out=None)
         by_addr = {f.addr: f for f in funcs.values()}
+        points = parsed(cert, contracts, funcs, callees)
         rnd = random.Random(11)
         for name, why in results.items():
             if why is not None:
@@ -720,7 +964,8 @@ class SoundnessTest(unittest.TestCase):
             for _ in range(runs):
                 cpu, mem, bufs, ints = make_run(contracts, funcs, name, rnd)
                 before = list(cpu.r)
-                run_checked(by_addr, callees, funcs[name].addr, cpu, mem)  # raises on any discrepancy
+                # raises on any discrepancy, including a certified invariant that does not hold
+                run_checked(by_addr, callees, funcs[name].addr, cpu, mem, points=points)
                 self.assertEqual(cpu.r[RSP], (before[RSP] + 8) & M64, name)
                 for r in CALLEE_SAVED:
                     self.assertEqual(cpu.r[r], before[r], name)
@@ -749,11 +994,34 @@ class SoundnessTest(unittest.TestCase):
             self.assertEqual(rax, sum(words('rdi', 8)) & M64)
         elif name == 'local':
             self.assertEqual(rax, 4)
+        out = lambda size: [int.from_bytes(bytes(mem.regions[0][1])[i:i + size], 'little', signed=True)
+                            for i in range(0, len(mem.regions[0][1]), size)]
+        if name == 'zero_down':
+            self.assertEqual(out(8), [0] * ints['rsi'])
+        elif name == 'spread':
+            self.assertEqual(out(8)[::2], words('rsi', 8))
+            self.assertEqual(out(8)[1::2], words('rdi', 8)[1::2])
+        elif name == 'reverse':
+            self.assertEqual(out(8), words('rdi', 8)[::-1])
+        elif name == 'copy_back':
+            self.assertEqual(out(8), words('rsi', 8)[::-1])
+        elif name == 'interleave':
+            self.assertEqual(out(8)[::2], words('rsi', 8))
+            self.assertEqual(out(8)[1::2], words('rdx', 8))
+        elif name == 'pack':
+            kept = bytes(b for b in bufs['rsi'][1] if b)
+            self.assertEqual(rax, len(kept))
+            self.assertEqual(bytes(mem.regions[0][1])[:len(kept)], kept)
 
     def test_abstraction_covers_concrete_runs(self):
         for tag, cmd in configs().items():
             with self.subTest(tag):
-                self.run_all(tag, cmd)
+                self.run_all('good', tag, cmd)
+
+    def test_loop_symbol_invariants_hold_in_concrete_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('rel', tag, cmd)
 
     def test_emulator_catches_real_violations(self):
         """Sanity check of the oracle: rejected functions do go wrong when run."""

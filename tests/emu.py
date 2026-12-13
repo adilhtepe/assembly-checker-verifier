@@ -5,7 +5,7 @@ with the abstract semantics, checks that every concrete register and stack slot
 is inside the abstract value the verifier computed, and that no access leaves
 the memory the contract grants.
 """
-from mcv.domain import derived
+from mcv.domain import derived, srange, Aff, LOOP_SYMS
 from mcv.semantics import Ctx, initial_state, step, STACK
 from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, decode
 
@@ -234,10 +234,51 @@ def contains(v, word, bases, syms):
     return False
 
 
-def run_checked(funcs, contracts, name, cpu, mem, steps=None):
+def _covers(st, cpu, mem, bases, syms, where):
+    """Raise SoundnessBug unless the concrete machine state is one that st describes."""
+    for i in range(16):
+        if not contains(st.regs[i], cpu.r[i], bases, syms):
+            raise SoundnessBug('%s: %s = %#x is outside %r' % (where, REGS[i], cpu.r[i], st.regs[i]))
+    for s, val in st.env.items():
+        if s == '<=':
+            for f in val:
+                if _eval(f, syms) > 0:
+                    raise SoundnessBug('%s: fact %r <= 0 is false' % (where, f))
+            continue
+        lo, hi = val
+        if s.endswith('%'):
+            if syms[s[:-1]] % lo != hi:
+                raise SoundnessBug('%s: symbol %s = %d is not %d mod %d' % (where, s[:-1], syms[s[:-1]], hi, lo))
+        elif not lo <= syms[s] <= hi:
+            raise SoundnessBug('%s: symbol %s = %d outside [%d, %d]' % (where, s, syms[s], lo, hi))
+    for off, (size, v) in st.stack.items():
+        if not contains(v, mem.read((bases[STACK] + off) & M64, size), bases, syms):
+            raise SoundnessBug('%s: stack slot %d does not match' % (where, off))
+
+
+def _bind(inv, defs, cpu, bases, syms, where):
+    """Give the loop symbols of an invariant the values they have in the concrete state."""
+    for v in LOOP_SYMS:
+        syms.pop(v, None)
+    for v, r in defs.items():
+        val = inv.regs[r]
+        k = dict(val.iv.lo.t)[v]
+        rest = _eval(val.iv.lo - Aff(0, ((v, k),)), syms)
+        t = (cpu.r[r] - (bases[val.reg] if val.reg is not None else 0) - rest) % (1 << 64)
+        lo, hi = srange(v, inv.env)
+        ok = [x // k for x in (t, t - (1 << 64)) if x % k == 0 and lo <= x // k <= hi]
+        if not ok:
+            raise SoundnessBug('%s: no value of %s fits register %s' % (where, v, REGS[r]))
+        syms[v] = ok[0]
+
+
+def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
     """Run function `name` to its ret, checking the abstract semantics at every step.
 
     funcs: address -> Function; contracts: address -> Contract.
+    points: optionally function address -> {address: (invariant, definitions)}, a parsed
+    certificate. Then every invariant met on the way is checked against the machine
+    state and the abstract run continues from it, as the verifier's does.
     Raises Fault (memory) or SoundnessBug (abstraction does not cover the execution).
     """
     steps = steps if steps is not None else [0]
@@ -262,30 +303,19 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None):
         if ins.mnem == 'ret':
             return
         if ins.mnem == 'call':
-            run_checked(funcs, contracts, npc, cpu, mem, steps)
+            run_checked(funcs, contracts, npc, cpu, mem, steps, points)
             npc = ins.addr + ins.size
         match = [s for t, s in succ if t == want]
         if not match:
             raise SoundnessBug('%r: concrete execution took a branch the abstraction calls impossible' % ins)
         st, pc = match[0], npc
-        for i in range(16):
-            if not contains(st.regs[i], cpu.r[i], bases, syms):
-                raise SoundnessBug('%r: %s = %#x is outside %r' % (ins, REGS[i], cpu.r[i], st.regs[i]))
-        for s, val in st.env.items():
-            if s == '<=':
-                for f in val:
-                    if _eval(f, syms) > 0:
-                        raise SoundnessBug('%r: fact %r <= 0 is false' % (ins, f))
-                continue
-            lo, hi = val
-            if s.endswith('%'):
-                if syms[s[:-1]] % lo != hi:
-                    raise SoundnessBug('%r: symbol %s = %d is not %d mod %d' % (ins, s[:-1], syms[s[:-1]], hi, lo))
-            elif not lo <= syms[s] <= hi:
-                raise SoundnessBug('%r: symbol %s = %d outside [%d, %d]' % (ins, s, syms[s], lo, hi))
-        for off, (size, v) in st.stack.items():
-            if not contains(v, mem.read((bases[STACK] + off) & M64, size), bases, syms):
-                raise SoundnessBug('%r: stack slot %d does not match' % (ins, off))
+        _covers(st, cpu, mem, bases, syms, repr(ins))
+        mine = points.get(fn.addr, {}) if points else {}
+        if pc in mine:
+            inv, defs = mine[pc]
+            _bind(inv, defs, cpu, bases, syms, 'invariant at %x' % pc)
+            _covers(inv, cpu, mem, bases, syms, 'invariant at %x' % pc)
+            st = inv.copy()
 
 
 def run_concrete(funcs, addr, cpu, mem, limit=200000):

@@ -1,6 +1,7 @@
 """The certificate checker.
 
-TRUSTED, and deliberately small: no fixpoints, no search, no heuristics.
+TRUSTED, and deliberately small: no fixpoints and no heuristics; the only
+search is the bounded one in domain.leq that combines inequality facts.
 A certificate gives an invariant (abstract state) at chosen code offsets.
 The checker starts from each invariant, executes the abstract semantics
 forward until it meets the next invariant or a terminator, and checks that
@@ -12,11 +13,11 @@ machine state at a certified offset satisfies its invariant, and every
 instruction executed in between passed the policy checks in semantics.step.
 A wrong or malicious certificate can only cause rejection.
 """
-from .domain import val_from_json, parse_aff, FULL, TOP, Symbols
+from .domain import val_from_json, parse_aff, FULL, TOP, Symbols, MAX_FACTS, LOOP_SYMS
 from .semantics import State, Ctx, Violation, initial_state, entails, step, STACK
 from .x86 import REGS, decode, Unsupported, fmt
 
-SYMS = Symbols(REGS)
+SYMS = Symbols(REGS, LOOP_SYMS)
 
 
 class Reject(Exception):
@@ -41,7 +42,7 @@ def state_from_json(j, cx):
     env = {}
     for sym, val in j.get('env', {}).items():
         if sym == '<=':  # inequality facts
-            if not isinstance(val, list) or len(val) > 6:
+            if not isinstance(val, list) or len(val) > MAX_FACTS:
                 raise ValueError('bad env entry')
             env[sym] = tuple(parse_aff(f, SYMS) for f in val)
             continue
@@ -56,7 +57,15 @@ def state_from_json(j, cx):
             raise ValueError('bad env entry')
         else:
             env[sym] = (max(lo, FULL[0]), min(hi, FULL[1]))
-    return State(regs, stack, env)
+    defs = j.get('def', {})  # loop symbol -> the register that defines it
+    if not isinstance(defs, dict) or any(v not in LOOP_SYMS or r not in REGS for v, r in defs.items()):
+        raise ValueError('bad definition')
+    used = {x for v in regs + [v for _, v in stack.values()] for e in (v.iv.lo, v.iv.hi, v.iv.an) if e is not None
+            for x, _ in e.t}
+    used |= set(env) | {x for f in env.get('<=', ()) for x, _ in f.t}
+    if not used & set(LOOP_SYMS) <= set(defs):
+        raise ValueError('loop symbol without a definition')
+    return State(regs, stack, env), {v: REGS.index(r) for v, r in defs.items()}
 
 
 def verify_function(fn, contract, callees, cert):
@@ -84,23 +93,23 @@ def _verify(fn, contract, callees, cert):
         points[a] = state_from_json(js, cx)
     init = initial_state(contract)
     if lo in points:
-        why = entails(init, points[lo])
+        why = entails(init, *points[lo])
         if why:
             raise Reject('entry state does not imply the entry invariant (%s)' % why)
     else:
-        points[lo] = init
+        points[lo] = (init, {})
 
     def flow(st, target, src):
         inv = points.get(target)
         if inv is None:
             raise Reject('%x: jump to %x, which has no invariant' % (src, target))
-        why = entails(st, inv)
+        why = entails(st, *inv)
         if why:
             raise Reject('%x: state does not imply the invariant at %x (%s)' % (src, target, why))
 
     seen = set()
     for start in sorted(points):
-        st, pc = points[start].copy(), start
+        st, pc = points[start][0].copy(), start
         while True:
             if not lo <= pc < hi:
                 raise Reject('control flow leaves the function at %x' % pc)

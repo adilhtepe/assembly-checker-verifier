@@ -1,0 +1,8 @@
+{"functions": {
+ "zero_down":  {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "spread":     {"args": {"rdi": {"ptr": "16*rdx", "write": true}, "rsi": {"ptr": "8*rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "reverse":    {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "copy_back":  {"args": {"rdi": {"ptr": "8*rdx", "write": true}, "rsi": {"ptr": "8*rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "interleave": {"args": {"rdi": {"ptr": "16*rcx", "write": true}, "rsi": {"ptr": "8*rcx"}, "rdx": {"ptr": "8*rcx"}, "rcx": {"int": [0, 1000000000]}}},
+ "pack":       {"args": {"rdi": {"ptr": "rdx", "write": true}, "rsi": {"ptr": "rdx"}, "rdx": {"int": [0, 1000000000]}}}
+}}

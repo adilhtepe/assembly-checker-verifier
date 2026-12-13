@@ -11,7 +11,7 @@ Policy enforced here, per instruction:
   * only direct jumps/calls; calls go to functions whose contract is satisfied
   * ret happens with rsp restored and callee-saved registers restored
 """
-from .domain import (Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
+from .domain import (LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
                      derived, dsym, srange, residue, add_fact, _set_range, MAX_NAME,
@@ -70,8 +70,52 @@ def initial_state(contract):
     return State(regs, {}, env)
 
 
-def entails(s, i):
-    """None if every machine state described by s is described by i, else a reason."""
+def _instantiate(s, i, defs):
+    """The values that the loop symbols of invariant i take in state s, or None.
+
+    A loop symbol v is defined by a register whose value i gives as exactly
+    rest + k*v. If s knows that register exactly, as e, then v = (e - rest) / k.
+    Symbols whose value s knows are replaced by it first, so that the division works out.
+    """
+    sub, known = {}, {}
+    for x, val in s.env.items():
+        if x != '<=' and not x.endswith('%') and val[0] == val[1]:
+            known[x] = Aff(val[0])
+    for sym, r in defs.items():
+        a, b = i.regs[r], s.regs[r]
+        k = dict(a.iv.lo.t).get(sym) if a.iv.st == 0 else None
+        if not k or a.reg != b.reg or b.iv.st != 0:
+            return None
+        rest = a.iv.lo - Aff(0, ((sym, k),))
+        e = (b.iv.lo - rest).subst(known)
+        if any(x in LOOP_SYMS for x, _ in rest.t) or not e.divisible(abs(k)):
+            return None
+        sub[sym] = Aff(e.c // k, tuple((x, q // k) for x, q in e.t))
+    return sub
+
+
+def entails(s, i, defs=None):
+    """None if every machine state described by s is described by i, else a reason.
+
+    i may speak about loop symbols (defs: symbol -> defining register). Each
+    stands for some integer in its range; s implies i if the integer can be
+    read off s, so the symbols are first replaced by what they equal in s.
+    Soundness does not rest on how those replacements are found: whatever
+    integer-valued expressions are used, the whole instantiated invariant,
+    the defining registers and the symbols' ranges included, is then checked.
+    """
+    if defs:
+        sub = _instantiate(s, i, defs)
+        if sub is None:
+            return 'the definition of a loop symbol'
+        for sym, e in sub.items():
+            lo, hi = srange(sym, i.env)
+            if not (leq(Aff(lo), e, s.env) and leq(e, Aff(hi), s.env)):
+                return 'range of %s' % sym
+        env = {x: tuple(f.subst(sub) for f in val) if x == '<=' else val
+               for x, val in i.env.items() if x not in sub}
+        i = State([val_subst(v, sub) for v in i.regs],
+                  {off: (size, val_subst(v, sub)) for off, (size, v) in i.stack.items()}, env)
     for sym, val in i.env.items():
         if sym == '<=':  # inequality facts: each must follow from what s knows
             if not all(leq(f, Aff(0), s.env) for f in val):

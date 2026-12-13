@@ -21,5 +21,13 @@
  "bad_chain2": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 3]}, "rdx": {"int": [0, 3]}, "rcx": {"int": [0, 3]}}},
  "bad_chain3": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 3]}, "rdx": {"int": [0, 3]}, "rcx": {"int": [0, 3]}}},
  "bad_differ2": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
- "bad_before":     {"args": {"rdi": {"ptr": 16}}}
+ "bad_before":     {"args": {"rdi": {"ptr": 16}}},
+ "ok_countdown": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "bad_countdown": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "ok_spread": {"args": {"rdi": {"ptr": "16*rdx", "write": true}, "rsi": {"ptr": "8*rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_spread": {"args": {"rdi": {"ptr": "16*rdx", "write": true}, "rsi": {"ptr": "8*rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "ok_pack": {"args": {"rdi": {"ptr": "rdx", "write": true}, "rsi": {"ptr": "rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_pack": {"args": {"rdi": {"ptr": "rdx", "write": true}, "rsi": {"ptr": "rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "ok_meet": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "bad_meet": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}}
 }}
