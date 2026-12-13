@@ -31,9 +31,9 @@ class Violation(Exception):
 
 
 class State:
-    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot')
+    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot', 'table')
 
-    def __init__(self, regs, stack, env, flags=None, bools=None, copies=None, quot=None):
+    def __init__(self, regs, stack, env, flags=None, bools=None, copies=None, quot=None, table=None):
         self.regs = regs    # 16 Vals
         self.stack = stack  # entry-rsp-relative offset -> (size, Val)
         self.env = env      # symbol -> (lo, hi)
@@ -47,10 +47,14 @@ class State:
         # register -> (e, k): it holds e >> k, for an expression e known not to be negative. Scaling it
         # back by 2**j >= 2**k gives 2**(j-k) * (e - e mod 2**k) exactly. Not part of invariants.
         self.quot = quot or {}
+        # register -> (section region, offset, size, signed, base): it holds the entry of `size` bytes at
+        # `offset` (exact) of a read-only section, extended as signed or not, plus the section's address
+        # and `base` if base is not None (a target from a table of relative offsets). Not part of invariants.
+        self.table = table or {}
 
     def copy(self):
         return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools), dict(self.copies),
-                     dict(self.quot))
+                     dict(self.quot), dict(self.table))
 
 
 class Ctx:
@@ -152,6 +156,19 @@ def _instantiate(s, i, defs):
     return sub
 
 
+def bool_fact(st, r):
+    """(condition, width, register) if the low byte of r is 1 exactly when that condition held for
+    `test register, register` (or `cmp register, 0`) at that width, register unchanged since; else None.
+    The one kind of setcc byte an invariant may state."""
+    b = st.bools.get(r)
+    if b is None:
+        return None
+    cc, f = b
+    if f[5] != 'cmp' or f[1] is None or f[3] is not None or const_of(f[4]) != 0 or f[6]:
+        return None
+    return cc, f[0], f[1]
+
+
 def entails(s, i, defs=None):
     """None if every machine state described by s is described by i, else a reason.
 
@@ -199,10 +216,12 @@ def entails(s, i, defs=None):
             continue
         slo, shi = srange(sym, s.env)
         d = derived(sym) if sym not in s.env else None
-        if d is not None:  # a remainder s does not name, but may determine (n mod 2, where n = 1)
-            r = residue(d[0], d[1], s.env)
+        if d is not None:  # a remainder s does not name, but may determine (n mod 2, where n = 1;
+            r = residue(d[0], d[1], s.env)  # n mod 4, where 0 <= n < 4: n itself)
             if r is not None:
                 slo = shi = r
+            elif 0 <= amin(d[0], s.env) and amax(d[0], s.env) < d[1]:
+                slo, shi = amin(d[0], s.env), amax(d[0], s.env)
         if slo < lo or shi > hi:
             return 'range of %s' % sym
     for r in range(16):
@@ -212,6 +231,9 @@ def entails(s, i, defs=None):
         have = s.stack.get(off)
         if have is None or have[0] != size or not val_entails(have[1], v, s.env):
             return 'stack slot %d' % off
+    for r in i.bools:
+        if bool_fact(i, r) is None or bool_fact(s, r) != bool_fact(i, r):
+            return 'the condition byte in %s' % REGS[r]
     return None
 
 
@@ -307,6 +329,7 @@ def set_reg(st, cx, r, v):
     st.bools.pop(r, None)
     st.copies.pop(r, None)
     st.quot.pop(r, None)
+    st.table.pop(r, None)
     f = st.flags
     if f is not None and (f[1] == r or f[3] == r):
         st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6])
@@ -675,9 +698,12 @@ def refine(st, cx, cc):
     for item in (par or ()) if rel in ('eq', 'ne') else ():
         if item[0] == 'sub':
             continue
-        if item[0] == 'bool':
+        if item[0] in ('bool', 'both'):
             # A byte left by setcc is zero: its condition did not hold. It is the only
-            # byte tested and not zero: the condition held.
+            # byte tested and not zero: the condition held. ('both': it is one of two bytes
+            # whose AND is tested: if that is not zero, both conditions held; if zero, nothing.)
+            if item[0] == 'both' and rel == 'eq':
+                continue
             if rel == 'eq' or item[3]:
                 st.flags = item[2]
                 st = refine(st, cx, item[1] ^ (rel == 'eq'))
@@ -856,6 +882,79 @@ def arg_value(st, callee, name):
     return v if kind is None else fit(v, 4, st.env) if kind == 'uint32' else sext(v, 4, st.env)
 
 
+def note_entry(st, cx, r, op, size, signed):
+    """r was just loaded from op: remember which entry (or entries) of a read-only table it holds."""
+    a = ea(st, op, cx)
+    sec = cx.data.get(a.reg)
+    if sec is not None and not sec.writable and sec.data is not None and a.iv.lo is not None and a.iv.hi is not None:
+        st.table[r] = (a.reg, a.iv, size, signed, None)
+
+
+def relative_target(st, r, dst_entry, dst_val, src_entry, src_val):
+    """r += src was just computed: an entry plus the address of its own section is a target."""
+    for entry, ptr in ((dst_entry, src_val), (src_entry, dst_val)):
+        if entry is not None and entry[4] is None and ptr.reg == entry[0] and ptr.iv.st == 0 and not ptr.iv.lo.t:
+            st.table[r] = entry[:4] + (ptr.iv.lo.c,)
+            return
+
+
+MAX_CASES = 1024
+
+
+def table_jump(ins, st, cx):
+    """A jump through a table in read-only data: one successor for each value the index may have,
+    with the index fixed to it, going where that entry says. None if this is not one."""
+    op = ins.ops[0]
+    if op[0] == 'r' and op[1] in st.table and st.table[op[1]][4] is not None:
+        reg, off, size, signed, base = st.table[op[1]]   # section address + base + entry
+    elif op[0] == 'm':
+        a = ea(st, op, cx)                               # an entry that is itself the address
+        sec = cx.data.get(a.reg)
+        if sec is None or sec.writable or sec.data is None or a.iv.st != 0:
+            return None
+        if a.iv.lo is None or a.iv.hi is None:
+            return None
+        reg, off, size, signed, base = a.reg, a.iv, 8, False, None
+    else:
+        return None
+    sec = cx.data[reg]
+    # The offsets the entry may be at: for an offset that is one expression in one symbol, each value of the
+    # symbol, which the successor is then told; otherwise each offset in the bounds, in steps of the stride.
+    if off.st == 0 and len(off.lo.t) == 1:
+        x = off.lo.t[0][0]
+        lo, hi = srange(x, st.env)
+        offsets = [(v, off.lo.subst({x: Aff(v)}).c) for v in range(lo, hi + 1)] if hi - lo < MAX_CASES else None
+    elif off.st == 0 and not off.lo.t:  # one entry: a jump to where it says, or a tail call (for indirect_callee)
+        e = int.from_bytes(sec.data[off.lo.c:off.lo.c + size], 'little', signed=signed) if 0 <= off.lo.c <= sec.size - size else None
+        t = (sec.addr + base + e) % (1 << 64) if e is not None and base is not None else e
+        return None if t is None or cx.outside(t) else [(t, st)]
+    else:
+        x, lo, hi = None, amin(off.lo, st.env), amax(off.hi, st.env)
+        step = off.st if off.st > 1 and not off.an.t else 1
+        first = lo + (off.an.c - lo) % step if step > 1 else lo
+        offsets = [(None, o) for o in range(first, hi + 1, step)] if hi - lo < MAX_CASES * size else None
+    if offsets is None:
+        cx.fail('a jump through a table with an index that may be too large')
+        return []
+    out = []
+    for v, o in offsets:
+        env = _set_range(st.env, x, v, v) if x is not None else st.env
+        if env is None or (x is not None and x + '%' in env and v % env[x + '%'][0] != env[x + '%'][1]):
+            continue
+        if not 0 <= o <= sec.size - size:
+            cx.fail('a jump through a table entry outside its section')
+            return []
+        e = int.from_bytes(sec.data[o:o + size], 'little', signed=signed)
+        t = (sec.addr + base + e) % (1 << 64) if base is not None else e
+        if cx.outside(t):
+            cx.fail('a jump through a table to %x, outside the function' % t)
+            return []
+        s2 = st.copy()
+        s2.env = env
+        out.append((t, s2))
+    return out
+
+
 def indirect_callee(st, cx, ins):
     """The contract of what an indirect call or jump goes to, or None (and a failure)."""
     v = read(st, cx, ins.ops[0])
@@ -906,6 +1005,7 @@ def do_call(ins, st, cx, callee=None):
         st.regs[r] = TOP
         st.copies.pop(r, None)
         st.quot.pop(r, None)
+        st.table.pop(r, None)
     if callee is not None and callee.ret is not None:
         st.regs[RAX] = Val(None, rng(*callee.ret))
     st.flags = None
@@ -994,12 +1094,17 @@ def step(ins, st, cx):
         do_call(ins, st, cx, indirect_callee(st, cx, ins))
         return nxt
     if m == 'jmp_ind':
+        cases = table_jump(ins, st, cx)
+        if cases is not None:
+            return cases
         callee = indirect_callee(st, cx, ins)
         if callee is not None:
             tail_call(ins, st, cx, callee)
         return []
     if m == 'mov':
         write(st, cx, ops[0], read(st, cx, ops[1]), w)
+        if ops[0][0] == 'r' and ops[1][0] == 'm' and w >= 4:
+            note_entry(st, cx, ops[0][1], ops[1], w, False)
         if w == 8 and ops[0][0] == 'r' and ops[1][0] == 'r' and ops[0][1] != ops[1][1]:
             st.copies[ops[0][1]] = st.copies.setdefault(ops[1][1], max(st.copies.values(), default=-1) + 1)
         return nxt
@@ -1010,6 +1115,8 @@ def step(ins, st, cx):
         s = ops[1][5] if ops[1][0] == 'm' else ops[1][2]
         v = read(st, cx, ops[1])
         write(st, cx, ops[0], fit(v, s, env) if m == 'movzx' else sext(v, s, env), w)
+        if ops[0][0] == 'r' and ops[1][0] == 'm' and w == 8:
+            note_entry(st, cx, ops[0][1], ops[1], s, m != 'movzx')
         return nxt
     if m == 'cmp':
         (a, wa), (b, wb) = narrow(read(st, cx, ops[0]), w, env), narrow(read(st, cx, ops[1]), w, env)
@@ -1025,7 +1132,9 @@ def step(ins, st, cx):
             st.flags = (w, regof(ops[0]) if whole else None, a, None, ZERO, 'cmp', par)
         else:  # flags describe a & b, which is not stored anywhere
             r = fit(alu('and', a, b, w, False, env), w, env)
-            st.flags = (w, None, r, None, ZERO, 'cmp', bit_flags(a, b, w))
+            both = tuple(('both',) + st.bools[o[1]] + (True,) for o in ops if w == 1 and o[0] == 'r' and o[1] in st.bools) \
+                if all(o[0] == 'r' and o[1] in st.bools for o in ops) else ()
+            st.flags = (w, None, r, None, ZERO, 'cmp', bit_flags(a, b, w) + both)
         return nxt
     if m in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'inc', 'dec', 'neg'):
         a, par = read(st, cx, ops[0]), None
@@ -1044,7 +1153,10 @@ def step(ins, st, cx):
                 # the result is zero exactly when both bytes are
                 par = tuple(('bool',) + st.bools[o[1]] + (ops[0] == ops[1],) for o in set(ops) if o[1] in st.bools)
         r = fit(r, w, env)
+        before = (st.table.get(ops[0][1]), read(st, cx, ops[1])) if m == 'add' and w == 8 and ops[0][0] == 'r' else None
         write(st, cx, ops[0], r, w)
+        if before is not None and ops[1][0] == 'r':
+            relative_target(st, ops[0][1], before[0], a, st.table.get(ops[1][1]), before[1])
         if m in ('adc', 'sbb'):
             st.flags = None
         else:
@@ -1141,6 +1253,11 @@ def step(ins, st, cx):
         write(st, cx, ops[0], Val(None, rng(0, 1)), 1)
         if f is not None and ops[0][0] == 'r':  # (set_reg drops a register from them once it changes)
             st.bools[ops[0][1]] = (ins.cc, f)
+        return nxt
+    if m == 'bt':  # reads its operands, sets CF to one bit and leaves the other flags undefined
+        for o in ops:
+            read(st, cx, o)
+        st.flags = None
         return nxt
     if m in SSE:
         return sse_step(ins, st, cx)

@@ -179,6 +179,21 @@ M = [
  ('domain.py', '        return Val(j[0], exact(parse_aff(j[1], symbols)))', '        return Val(j[0], exact(parse_aff(j[1], symbols) + 1))'),
  ('domain.py', '    if not d.t:  # (a number: what follows would come to this)\n        return d.c <= 0', '    if not d.t:  # (a number: what follows would come to this)\n        return d.c <= 1'),
  ('domain.py', '        if o.t == self.t:  # (the same terms: only the constants differ)\n            return Aff(self.c - o.c)', '        if o.t == self.t:  # (the same terms: only the constants differ)\n            return Aff(self.c + o.c)'),
+ # table jumps, bit tests, condition bytes, remainders
+ ('semantics.py', "        if cx.outside(t):\n            cx.fail('a jump through a table to %x, outside the function' % t)", "        if False:\n            cx.fail('a jump through a table to %x, outside the function' % t)"),
+ ('semantics.py', "        e = int.from_bytes(sec.data[o:o + size], 'little', signed=signed)", "        e = int.from_bytes(sec.data[o:o + size], 'little', signed=False)"),
+ ('semantics.py', '            st.table[r] = entry[:4] + (ptr.iv.lo.c,)', '            st.table[r] = entry[:4] + (ptr.iv.lo.c + 1,)'),
+ ('semantics.py', '    if sec is not None and not sec.writable and sec.data is not None and a.iv.lo is not None and a.iv.hi is not None:', '    if sec is not None and sec.data is not None and a.iv.lo is not None and a.iv.hi is not None:'),
+ ('semantics.py', '        if sec is None or sec.writable or sec.data is None or a.iv.st != 0:', '        if sec is None or sec.data is None or a.iv.st != 0:'),
+ ('semantics.py', "    if m == 'bt':  # reads its operands, sets CF to one bit and leaves the other flags undefined\n        for o in ops:\n            read(st, cx, o)\n        st.flags = None", "    if m == 'bt':  # reads its operands, sets CF to one bit and leaves the other flags undefined\n        for o in ops:\n            read(st, cx, o)\n        pass"),
+ ('semantics.py', "            if item[0] == 'both' and rel == 'eq':\n                continue", '            if False:\n                continue'),
+ ('semantics.py', '    for r in i.bools:\n        if bool_fact(i, r) is None or bool_fact(s, r) != bool_fact(i, r):', '    for r in ():\n        if bool_fact(i, r) is None or bool_fact(s, r) != bool_fact(i, r):'),
+ ('semantics.py', '            elif 0 <= amin(d[0], s.env) and amax(d[0], s.env) < d[1]:\n                slo, shi = amin(d[0], s.env), amax(d[0], s.env)', '            elif 0 <= amin(d[0], s.env) and amax(d[0], s.env) <= d[1]:\n                slo, shi = amin(d[0], s.env), amax(d[0], s.env)'),
+ ('domain.py', '            if M > m and M % m == 0 and flat(inner, m) == flat(iy, m):', '            if M > m and M % m == 0:'),
+ ('domain.py', '        if st == 1 and a.lo is not None and a.hi is not None and leq(a.hi, a.lo, env):', '        if st == 1 and a.lo is not None and a.hi is not None and leq(a.hi, a.lo + 1, env):'),
+ ('x86.py', "    if (seg or notrack and mnem not in ('jmp_ind', 'call_ind')) and mnem != 'nop':", "    if seg and mnem != 'nop':"),
+ ('x86.py', "            if rm[0] == 'm':\n                raise Unsupported('bt with a memory operand')", "            if False:\n                raise Unsupported('bt with a memory operand')"),
+ ('verifier.py', "                or b[1] in (name, 'rsp') or b[2] not in (1, 2, 4, 8):", '                or b[2] not in (1, 2, 4, 8):'),
 ]
 from concurrent.futures import ThreadPoolExecutor
 

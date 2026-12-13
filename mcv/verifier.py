@@ -13,9 +13,9 @@ machine state at a certified offset satisfies its invariant, and every
 instruction executed in between passed the policy checks in semantics.step.
 A wrong or malicious certificate can only cause rejection.
 """
-from .domain import val_from_json, parse_aff, FULL, TOP, Symbols, MAX_FACTS, LOOP_SYMS, loop_syms
+from .domain import val_from_json, parse_aff, FULL, TOP, ZERO, Symbols, MAX_FACTS, LOOP_SYMS, loop_syms
 from .semantics import State, Ctx, Violation, initial_state, entails, step, STACK
-from .x86 import REGS, decode, Unsupported, fmt
+from .x86 import REGS, CC, decode, Unsupported, fmt
 
 SYMS = Symbols(REGS, LOOP_SYMS)
 
@@ -61,6 +61,13 @@ def state_from_json(j, cx):
             raise ValueError('bad env entry')
         else:
             env[sym] = (max(lo, FULL[0]), min(hi, FULL[1]))
+    bools = {}  # register -> [condition, register tested against 0, width]: its low byte is that test's outcome
+    for name, b in j.get('bools', {}).items():
+        if name not in REGS or not isinstance(b, list) or len(b) != 3 or b[0] not in CC or b[1] not in REGS \
+                or b[1] in (name, 'rsp') or b[2] not in (1, 2, 4, 8):
+            raise ValueError('bad condition byte')
+        t = REGS.index(b[1])
+        bools[REGS.index(name)] = (CC.index(b[0]), (b[2], t, regs[t], None, ZERO, 'cmp', None))
     defs = j.get('def', {})  # loop symbol -> the register that defines it
     if not isinstance(defs, dict) or any(v not in LOOP_SYMS or r not in REGS for v, r in defs.items()):
         raise ValueError('bad definition')
@@ -69,7 +76,7 @@ def state_from_json(j, cx):
     used |= set(env) | {x for f in env.get('<=', ()) for x, _ in f.t}
     if not {y for x in used if x != '<=' and not x.endswith('%') for y in loop_syms(x)} <= set(defs):
         raise ValueError('loop symbol without a definition')
-    return State(regs, stack, env), {v: REGS.index(r) for v, r in defs.items()}
+    return State(regs, stack, env, bools=bools), {v: REGS.index(r) for v, r in defs.items()}
 
 
 def verify_function(fn, contract, callees, cert):

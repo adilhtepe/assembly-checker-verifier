@@ -27,14 +27,13 @@ CONFIGS = {
 # Safe functions the analyzer cannot yet certify (the verifier rejects them: a
 # false alarm, never a soundness problem), as (configuration, function).
 KNOWN_GAPS = {
-    ('gcc-O3', 'ufill'),  # narrow.c: the word loop runs ((n - peel) >> 3) * 8 bytes; a quotient is not expressible
-} | {(tag, 'nth') for tag in ('clang-O1', 'clang-O2', 'clang-Os', 'clang-O2-unroll', 'clang-O3')} | {
-    # fp.c: vectorized loops whose scalar remainder is entered from several places (gcc -O3, clang),
-    # or behind clang's run-time checks that the arrays do not overlap
-    ('gcc-O3', 'count_pos'), ('gcc-O3', 'iadd'), ('gcc-O3', 'bcopy16'), ('clang-O2', 'bcopy16'),
-    ('clang-O2-unroll', 'count_pos'), ('clang-O2-unroll', 'iadd'), ('clang-O2-unroll', 'bcopy16'),
-    ('clang-O3', 'count_pos'), ('clang-O3', 'iadd'), ('clang-O3', 'bcopy16')}
-# (heap.c: clang keeps "p is not null" in a byte, set before a join point; invariants hold no such bytes)
+    # narrow.c: the tail index is the alignment peel (set to a constant on each of eight paths, one per
+    # misalignment, and on a separate path for small n) plus 8 * ((n - peel) >> 3)
+    ('gcc-O3', 'ufill'),
+    # fp.c: clang -O3 handles the remainder first, then an unrolled loop, behind run-time checks that the
+    # arrays do not overlap: the relations needed run through several joins and loops
+    ('clang-O2-unroll', 'iadd'), ('clang-O2-unroll', 'bcopy16'), ('clang-O3', 'iadd'), ('clang-O3', 'bcopy16'),
+}
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')
 

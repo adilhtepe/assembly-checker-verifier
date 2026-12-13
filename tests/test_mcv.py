@@ -8,6 +8,7 @@
   PtrTest        pointers kept in memory: typed objects, null checks, arrays of pointers
   CallTest       calls through function pointers of declared function types
   VecTest        SSE: memory operands of 4, 8 and 16 bytes, flags from floating-point comparisons
+  TableTest      jumps through tables in read-only data (switch statements)
   HistoryTest    bugs that other sandboxing toolchains and verifiers have had are rejected
   TamperTest     corrupted or forged certificates never crash and never help unsafe code
   SoundnessTest  verified functions run in a concrete emulator in lockstep with the
@@ -210,6 +211,9 @@ class DecoderTest(unittest.TestCase):
         self.check_elf(build('ptrs', ['ptrs.s'], ['gcc']), must_decode=True)
         self.check_elf(build('calls', ['calls.s'], ['gcc']), must_decode=True)
         self.check_elf(build('vec', ['vec.s'], ['gcc']), must_decode=True)
+        self.check_elf(build('jt', ['jt.s'], ['gcc']), must_decode=True)
+        for tag, cmd in configs().items():
+            self.check_elf(build('switch-' + tag, ['switch.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('fp-' + tag, ['fp.c'], cmd, FP_BASE), must_decode=True)
         for tag, cmd in configs().items():
@@ -281,6 +285,9 @@ class DecoderTest(unittest.TestCase):
                       'sete %s' % h]
         for cc in CC:
             lines += ['j%s f' % cc, 'j%s 1f' % cc, '.skip 300, 0x90', '1:']
+        for a in r64:  # bit tests, and indirect branches that need no endbr64 at their target
+            lines += ['bt %s, %s' % (a, rnd.choice(r64)), 'bt %s, %s' % (sub[4](a), sub[4](rnd.choice(r64))),
+                      'bt %s, %d' % (a, rnd.randrange(64)), 'notrack jmp %s' % a, 'notrack call %s' % a]
         lines += ['jmp f', 'jmp 2f', '2:', 'call f', 'cdqe', 'cwde', 'cqo', 'cdq', 'leave', 'ret', 'ud2', 'int3',
                   'endbr64', 'push 5', 'push 0x12345', 'nop', 'nop dword ptr [rax+rax]',
                   'lea rax, [rip+f]', 'mov eax, dword ptr [rip+f]', 'test al, 1', 'test eax, 0x100',
@@ -298,7 +305,7 @@ class DecoderTest(unittest.TestCase):
         for code in (b'\x0f\x05', b'\xf0\x48\x01\x07', b'\x64\x48\x8b\x04\x25\0\0\0\0', b'\x67\x8b\x07',
                      b'\x0f\x6f\x07', b'\x66\x0f\x38\x00\xc1', b'\x66\xf2\x0f\x58\xc1', b'\x0f\x13\xc1',
                      b'\x66\x0f\xd7\x07', b'\xf2\x48\x01\x07', b'\x0f\x77', b'\x48\x0f\x10\xc1',
-                     b'\x66\x0f\xc2\xc1\x08',
+                     b'\x66\x0f\xc2\xc1\x08', b'\x48\x0f\xa3\x07', b'\x48\x0f\xba\xe8\x05', b'\x3e\x48\x8b\x07',
                      b'\xc5\xf8\x10\x07', b'\xf4', b'\xcd\x80', b'\x48', b'\x48\x8b',
                      b'\x66' * 15 + b'\x90', b'\xc2\x08\x00', b'\xf3\xa4', b'\x0f\x01\xd0', b'\x48\x87\x07'):
             with self.assertRaises(Unsupported, msg=code.hex()):
@@ -556,6 +563,25 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(fit(num('rsi-1'), 4, {U: (0, 9)}), num(low_bits(P('rsi-1'), W)))
         S = 'mod4294967296(rsi+2147483648)'  # read as signed: (rsi+1) sign-extended is S - 2**31 + 1 below 2**31 - 1
         self.assertEqual(sext(num('rsi+1'), 4, {S: (0, W - 2)}), num(S + '-2147483647'))
+
+    def test_remainders_entailed_and_ordered(self):
+        """n mod 4 is n where 0 <= n < 4, and e mod 4 <= e mod 16; neither for anything else."""
+        from mcv.domain import Symbols, parse_aff, leq, iv, iv_entails, Aff, LOOP_SYMS
+        from mcv.semantics import State, entails
+        from mcv.domain import TOP
+        P = lambda x: parse_aff(x, Symbols(REGS, LOOP_SYMS))
+        s = lambda env: State([TOP] * 16, {}, env)
+        self.assertIsNone(entails(s({'rsi': (1, 3)}), s({'mod4(rsi)': (1, 3)})))
+        self.assertIsNotNone(entails(s({'rsi': (1, 4)}), s({'mod4(rsi)': (1, 3)})))  # (4 mod 4 is 0)
+        self.assertIsNone(entails(s({'rsi': (5, 5)}), s({'mod4(rsi)': (1, 1)})))
+        self.assertTrue(leq(P('mod4(rsi)'), P('mod16(rsi)'), {}))
+        self.assertTrue(leq(P('mod4(rsi)'), P('mod16(rsi+8)'), {}))     # (the same modulo 4)
+        self.assertFalse(leq(P('mod4(rsi)'), P('mod16(rdx)'), {}))
+        self.assertFalse(leq(P('mod4(rsi+1)'), P('mod16(rsi)'), {}))
+        # an interval known to hold one value satisfies a stride as that value would, no more
+        n = {'rsi': (3, 3)}
+        self.assertTrue(iv_entails(iv(P('rsi-3'), Aff(0)), iv(Aff(0), Aff(8), 4, Aff(0)), n))
+        self.assertFalse(iv_entails(iv(P('rsi-3'), Aff(1)), iv(Aff(0), Aff(8), 4, Aff(0)), n))
 
     def test_residue_through_a_known_remainder(self):
         """rsi + 1 mod 8 is unknown, unless the path knows rsi mod 8: then it is that plus 1."""
@@ -927,6 +953,18 @@ class GoodTest(unittest.TestCase):
                     total += 1
         self.assertGreater(total, 60)
 
+    def test_jump_tables_are_verified(self):
+        """switch.c: switch statements the compilers turn into jump tables (or bit tests)."""
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('switch-' + tag, ['switch.c'], cmd), 'switch.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                total += 1
+        self.assertGreater(total, 16)
+
     def test_empty_certificate_suffices_only_without_jumps(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
         verify_function(funcs['first'], contracts['first'], callees, {'points': {}})
@@ -1119,6 +1157,22 @@ class PtrTest(PairTest):
                            ('bad_node_skew', 'not a known pointer'), ('bad_call_obj', 'may not be a pointer to pair')):
             self.assertIn(text, results[name], name)
 
+    @unittest.skipUnless('clang-O2' in configs(), 'needs clang')
+    def test_condition_bytes_are_checked(self):
+        """clang's nth keeps "p is not null" in a byte across a jump target: the certificate says so,
+        and saying the opposite, or of another register, is refused."""
+        contracts, funcs, callees = load(build('heap-clang-O2', ['heap.c'], configs()['clang-O2']), 'heap.json')
+        cert = certify_all(contracts, funcs, callees)['functions']['nth']
+        verify_function(funcs['nth'], contracts['nth'], callees, cert)
+        stated = [(k, r, b) for k, p in cert['points'].items() for r, b in p.get('bools', {}).items()]
+        self.assertTrue(stated)
+        for k, r, b in stated:
+            for wrong in ([{'ne': 'e', 'e': 'ne'}.get(b[0], 'e')] + b[1:], [b[0], 'rsi', b[2]], [b[0], b[1], 4]):
+                forged = copy.deepcopy(cert)
+                forged['points'][k]['bools'][r] = wrong
+                with self.assertRaises(Reject, msg=str(wrong)):
+                    verify_function(funcs['nth'], contracts['nth'], callees, forged)
+
     def test_types(self):
         from mcv.contract import Contract, load_types
         for bad in ({'node': {'size': 4}}, {'node': {'size': 16, 'ptrs': {'12': {'to': 'node'}}}},
@@ -1204,6 +1258,31 @@ class VecTest(PairTest):
         for name, text in (('bad_load16', 'movups'), ('bad_store16', 'movups'), ('bad_fp_branch', 'outside region'),
                            ('bad_ret16', 'outside the frame')):
             self.assertIn(text, results[name], name)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class TableTest(PairTest):
+    """jt.s: pairs for jumps through tables of relative offsets and of addresses (and bit tests)."""
+    NEVER_FAULT = {'bad_writable_table': 'the table is as written; the point is that it might not have been'}
+
+    def setUp(self):
+        self.elf = build('jt', ['jt.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'jt.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 8)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name, text in (('bad_rel_off_by_one', 'outside the function'), ('bad_abs_elsewhere', 'outside the function'),
+                           ('bad_writable_table', 'not a pointer to a function')):
+            self.assertIn(text, results[name], name)
+        self.assertTrue(any('def' not in p and len(cert['functions']['ok_rel']['points']) >= 5
+                            for p in cert['functions']['ok_rel']['points'].values()))  # (a point for each case)
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
@@ -1719,6 +1798,16 @@ class SoundnessTest(unittest.TestCase):
             self.assertEqual(out(4), [((x + y + (1 << 31)) % (1 << 32)) - (1 << 31) for x, y in zip(words('rsi', 4), words('rdx', 4))])
         elif name == 'bcopy16':
             self.assertEqual(bytes(mem.regions[0][1]), bytes(b ^ 0x5A for b in bufs['rsi'][1]))
+        # switch.c
+        if name == 'dispatch':
+            a, k = words('rsi', 8), before[7]
+            want = [a[0], a[1] + 1, a[2] * 3, a[3] - 7, a[4] ^ 5, a[5] + a[0]][k] if k < 6 else a[6] - a[1]
+            self.assertEqual(rax, want & M64)
+        elif name == 'classify':
+            ch = ints['rdi']
+            kind = 1 if ch in set(b'aeiou') else 2 if ch in set(b' \t\n') else 3 if ch in set(b'012345') \
+                else 4 if ch in set(b'.,;') else 0
+            self.assertEqual(rax & 0xFFFFFFFF, kind)
         # fnptr.c
         if name == 'pick':
             self.assertEqual(rax, (2 * before[6] if before[7] else -before[6]) & M64)
@@ -1788,6 +1877,11 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('fp', tag, cmd, base=FP_BASE)
+
+    def test_jump_table_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('switch', tag, cmd)
 
     def test_emulator_catches_real_violations(self):
         """Sanity check of the oracle: rejected functions do go wrong when run."""

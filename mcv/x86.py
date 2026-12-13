@@ -52,7 +52,7 @@ def decode(code, off, addr, end=None):
         p += n
         return int.from_bytes(code[p - n:p], 'little', signed=True)
 
-    p66 = rep = repne = seg = False
+    p66 = rep = repne = seg = notrack = False
     rex = 0
     b = u8()
     while b in (0x66, 0xF3, 0xF2, 0x2E, 0x3E, 0x26, 0x36):
@@ -62,6 +62,8 @@ def decode(code, off, addr, end=None):
             rep = True
         elif b == 0xF2:
             repne = True
+        elif b == 0x3E:
+            notrack = True  # (on an indirect branch: no endbr64 needed at the target; elsewhere a segment)
         else:
             seg = True
         b = u8()
@@ -109,7 +111,9 @@ def decode(code, off, addr, end=None):
         pfx = '66' if p66 else 'F3' if rep else 'F2' if repne else ''
         g = 8 if rex & 8 else 4  # a general register operand: REX.W, never 66
         X = lambda o: ('x', o[1]) if o[0] == 'r' else o
-        if rex & 8 and not (pfx, op) in SSE or rex & 8 and SSE[(pfx, op)][1] not in ('xr', 'mr', 'rx', 'rxr'):
+        if not (pfx, op) in SSE and not (pfx == '66' and op in (0x71, 0x72, 0x73)):
+            raise Unsupported('opcode %s0f %02x' % (pfx and pfx.lower() + ' ', op))
+        if rex & 8 and (pfx == '66' and op in (0x71, 0x72, 0x73) or SSE[(pfx, op)][1] not in ('xr', 'mr', 'rx', 'rxr')):
             raise Unsupported('REX.W where it selects nothing')  # (the CPU ignores it; refused, to stay closed)
         if pfx == '66' and op in (0x71, 0x72, 0x73):
             k, rm, _ = modrm(16)
@@ -270,6 +274,16 @@ def decode(code, off, addr, end=None):
         elif b == 0xAF:
             _, rm, reg = modrm(W)
             mnem, ops = 'imul', (R(reg, W), rm)
+        elif b == 0xA3 and not p66:  # bt r/m, reg: copies one bit into CF
+            _, rm, reg = modrm(W)
+            if rm[0] == 'm':
+                raise Unsupported('bt with a memory operand')  # (it may address memory beyond the operand)
+            mnem, ops = 'bt', (rm, R(reg, W))
+        elif b == 0xBA and not p66:  # bt r/m, imm8 (the other forms of 0F BA change the operand)
+            k, rm, _ = modrm(W)
+            if k != 4:
+                raise Unsupported('0f ba /%d' % k)
+            mnem, ops = 'bt', (rm, ('i', imm(1) & 0xFF))
         elif b in (0xB6, 0xB7, 0xBE, 0xBF):
             _, rm, reg = modrm(1 if b & 1 == 0 else 2)
             mnem, ops = ('movzx' if b < 0xBE else 'movsx'), (R(reg, W), rm)
@@ -283,7 +297,7 @@ def decode(code, off, addr, end=None):
         raise Unsupported('repne prefix on %s' % mnem)
     if rep and mnem not in ('endbr64', 'ret', 'nop') and not is_sse:
         raise Unsupported('rep prefix on %s' % mnem)
-    if seg and mnem != 'nop':
+    if (seg or notrack and mnem not in ('jmp_ind', 'call_ind')) and mnem != 'nop':
         raise Unsupported('segment prefix on %s' % mnem)
     if p66 and mnem in ('jcc', 'jmp', 'call', 'ret', 'push', 'pop', 'leave', 'movsxd', 'endbr64'):
         raise Unsupported('operand-size prefix on %s' % mnem)

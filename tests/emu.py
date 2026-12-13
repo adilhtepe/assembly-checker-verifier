@@ -7,7 +7,7 @@ the memory the contract grants.
 """
 from math import gcd
 from mcv.domain import derived, srange, Aff, Val, LOOP_SYMS
-from mcv.semantics import Ctx, initial_state, step, STACK
+from mcv.semantics import Ctx, initial_state, step, STACK, bool_fact
 from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, decode
 from mcv.sse import MNEMONICS as SSE_MNEMONICS, COMPARES as SSE_COMPARES
 import emu_sse
@@ -138,6 +138,8 @@ def execute(ins, c, mem):
     elif m == 'call':
         push(nxt)
         return ins.target
+    elif m == 'bt':
+        c.cf = bool(get(ops[0]) >> (get(ops[1], 1) % (8 * w)) & 1)
     elif m == 'call_ind':
         t = get(ops[0])
         push(nxt)
@@ -285,6 +287,15 @@ def _covers(st, cpu, mem, bases, syms, where):
     for off, (size, v) in st.stack.items():
         if not contains(v, mem.read((bases[STACK] + off) & M64, size), bases, syms):
             raise SoundnessBug('%s: stack slot %d does not match' % (where, off))
+    for r in st.bools:  # a condition byte an invariant states: what test t, t would give now
+        f = bool_fact(st, r)
+        if f is not None:
+            cc, w, t = f
+            x = cpu.r[t] & _mask(w)
+            probe = Cpu([0] * 16)
+            probe.zf, probe.sf, probe.cf, probe.of = x == 0, bool(_sign(x, w)), False, False
+            if (cpu.r[r] & 0xFF) != int(probe.cond(cc)):
+                raise SoundnessBug('%s: the condition byte in %s is not what it says' % (where, REGS[r]))
 
 
 def _bind(inv, defs, cpu, bases, syms, where):

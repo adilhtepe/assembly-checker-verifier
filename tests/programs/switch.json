@@ -1,0 +1,4 @@
+{"functions": {
+ "dispatch": {"args": {"rdi": {"int": [0, 1000000]}, "rsi": {"ptr": 56}}},
+ "classify": {"args": {"rdi": {"int32": [-2147483648, 2147483647]}, "rsi": {"ptr": 20, "write": true}}}
+}}

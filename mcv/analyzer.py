@@ -8,12 +8,16 @@ joins at jump targets and widening on back edges. Widening picks loop bounds
 from a pool of candidate expressions harvested from comparisons.
 """
 from math import gcd
-from .domain import (Aff, Val, TOP, FULL, iv, exact, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible,
+from .domain import (Aff, Val, TOP, ZERO, FULL, MAX_FACTS, iv, exact, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible,
                      derived, srange, leq, residue, constrain_le0, add_fact, val_subst, LOOP_SYMS, loop_syms, meet_reg)
-from .semantics import State, Ctx, Violation, initial_state, step, _instantiate
-from .x86 import REGS, RSP, decode, Unsupported
+from .semantics import State, Ctx, Violation, initial_state, step, _instantiate, bool_fact
+from .x86 import REGS, RSP, CC, decode, Unsupported
 
 DELTAS = (-16, -8, -4, -2, -1, 0, 1, 2, 4, 8, 16)
+# Joins that guess harder (a side's bound with what its path pins down substituted; a power-of-two
+# stride between two exact values). They help vector loops and hurt some others, so they are a
+# second attempt, made only when the first certificate is not accepted.
+_BOLD = [False]
 TYPE_BOUNDS = [Aff(c) for c in (0, 255, 65535, (1 << 31) - 1, (1 << 32) - 1, -(1 << 31), FULL[0], FULL[1])]
 
 
@@ -24,9 +28,11 @@ def _join_env(a, b):
         if d is not None:
             here, there = (a, b) if s in a else (b, a)
             r = residue(d[0], d[1], there)
+            lo, hi = here[s]
             if r is not None:
-                lo, hi = here[s]
                 out[s] = (min(lo, r), max(hi, r))
+            elif 0 <= amin(d[0], there) and amax(d[0], there) < d[1]:  # (e mod m is e itself there)
+                out[s] = (min(lo, amin(d[0], there)), max(hi, amax(d[0], there)))
     for s in set(a) & set(b):
         if s == '<=':
             facts = tuple(f for f in a[s] if f in b[s])
@@ -51,6 +57,11 @@ def _split(a, b):
 def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
     """A bound covering old (under env eo) and new (under env en)."""
     le = hi_le if upper else lo_ge
+    if _BOLD[0] and old is not None and new is not None:  # each side as its own path pins it down, if it covers the
+        for a, b, ea, eb in ((old, new, eo, en), (new, old, en, eo)):  # other too: n - n mod 2 is n - 1
+            k = a.subst(_known(ea))                                      # where n is odd, and says more joined
+            if k != a and k.t and le(b, k, eb):
+                return k
     if le(new, old, en):
         return old
     if mode == 'widen' and upper and g and old is not None and new is not None:
@@ -71,7 +82,8 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
     if mode in ('join', 'split'):
         if le(old, new, eo):
             return new
-        if mode == 'join' and old is not None and new is not None and (old.t or new.t):
+        if mode == 'join' and old is not None and new is not None and \
+                (old.subst(_known(eo)).t or new.subst(_known(en)).t):  # (two numbers: their hull is exact)
             # Two relational bounds, neither of which covers the other path: what the code compares
             # against may cover both (n, for i = 1 when n = 1 and i = n - n mod 2 otherwise).
             ok = [c for cands in pool[:2] for c in cands if c.t and le(old, c, eo) and le(new, c, en)]
@@ -137,6 +149,8 @@ def _join_val(a, b, eo, en, ej, mode, pool, unify=False):
         d = x.an - y.an
         if not d.t:
             st = gcd(st, abs(d.c))
+        elif st == 0 and _BOLD[0]:  # two exact values: in steps of whatever power of two their difference is a multiple of
+            st = next((g for g in (64, 32, 16, 8, 4, 2) if divisible(d, g, eo) and divisible(d, g, en)), 1)
         elif not (st and divisible(d, st, en)):
             st = 1
     g = max(st, 1) if x.st != 1 and y.st != 1 else 0
@@ -157,6 +171,17 @@ def _join_val(a, b, eo, en, ej, mode, pool, unify=False):
     return Val(a.reg, iv(lo, hi, st, an if st > 1 else None))
 
 
+def _bools(st, regs=None):
+    """The condition bytes of st that an invariant may state, rebuilt on regs (st's own by default)."""
+    regs = regs or st.regs
+    out = {}
+    for r in st.bools:
+        f = bool_fact(st, r)
+        if f is not None:
+            out[r] = (f[0], (f[1], f[2], regs[f[2]], None, ZERO, 'cmp', None))
+    return out
+
+
 def join(old, new, mode, pool, unify=False):
     ej = _join_env(old.env, new.env)
     if mode == 'join' and (_split(old.env, new.env) or _pinned(old.env, new.env)):
@@ -167,11 +192,13 @@ def join(old, new, mode, pool, unify=False):
         o = new.stack.get(off)
         if o is not None and o[0] == size:
             stack[off] = (size, _join_val(v, o[1], old.env, new.env, ej, mode, pool, unify))
-    return State(regs, stack, ej)
+    bools = {r: b for r, b in _bools(old, regs).items() if bool_fact(new, r) == bool_fact(old, r)}  # (where both agree)
+    return State(regs, stack, ej, bools=bools)
 
 
 def _same(a, b):
-    return a.regs == b.regs and a.stack == b.stack and a.env == b.env
+    return a.regs == b.regs and a.stack == b.stack and a.env == b.env and \
+        {r: bool_fact(a, r) for r in a.bools} == {r: bool_fact(b, r) for r in b.bools}
 
 
 def _loopy(x):
@@ -208,6 +235,26 @@ def _project(st, syms):
 
     E.g. a pointer at p + 8*v0 - 8*v1 with 0 <= v1 <= v0 becomes one in [p, p + 8*v0], in steps of 8.
     """
+    # A remainder of a loop symbol that the path knows the value of is that value (n - (n - v0) mod 2,
+    # where (n - v0) mod 2 = 1, is n - 1); one it does not know cannot outlive the symbol.
+    sub = {y: e for y, e in _known(st.env).items() if derived(y) and loop_syms(y) & set(syms)}
+    if sub:
+        st = State([val_subst(v, sub) for v in st.regs], {o: (size, val_subst(v, sub)) for o, (size, v) in st.stack.items()},
+                   st.env)
+    dangling = lambda y: derived(y) and loop_syms(y) & set(syms)
+    inside = lambda e: e is not None and any(dangling(y) for y, _ in e.t)
+
+    def bound(e, upper):  # such a remainder replaced by the end of its range that keeps e a bound
+        if not inside(e):
+            return e
+        out = Aff(e.c)
+        for y, k in e.t:
+            r = srange(y, st.env)
+            out = out + (Aff(k * (r[1] if (k > 0) == upper else r[0])) if dangling(y) else Aff(0, ((y, k),)))
+        return out
+    cut = lambda v: v if not (inside(v.iv.lo) or inside(v.iv.hi) or inside(v.iv.an)) else \
+        Val(v.reg, iv(bound(v.iv.lo, False), bound(v.iv.hi, True)))
+    st = State([cut(v) for v in st.regs], {o: (size, cut(v)) for o, (size, v) in st.stack.items()}, st.env)
     for x in syms:
         used = lambda e: e is not None and x in dict(e.t)
         if not any(used(e) for v in list(st.regs) + [v for _, v in st.stack.values()] for e in (v.iv.lo, v.iv.hi)):
@@ -288,13 +335,16 @@ def _scrub(st, defs=None):
     return State([fix(v) for v in st.regs], {o: (size, fix(v)) for o, (size, v) in st.stack.items()}, env), defs
 
 
-def state_to_json(st, defs=None, init=None):
-    """init: the entry state; a register as it was there goes unsaid (and an unknown one is null)."""
+def state_to_json(st, defs=None, init=None, bools=None):
+    """init: the entry state; a register as it was there goes unsaid (and an unknown one is null).
+    bools: condition bytes to state ({register: (condition, (width, tested register, ...))})."""
     regs = {}
     for i, v in enumerate(st.regs):
         if init is None or v != init.regs[i]:
             regs[REGS[i]] = None if is_top(v) else val_to_json(v)
     j = {'regs': regs}
+    if bools:
+        j['bools'] = {REGS[r]: [CC[cc], REGS[f[1]], f[0]] for r, (cc, f) in sorted(bools.items())}
     if defs:
         j['def'] = {x: REGS[r] for x, r in sorted(defs.items())}
     if st.stack:
@@ -478,8 +528,24 @@ def _propose(sym, base, body, incoming, around):
     return pin, defs
 
 
-def analyze(fn, contract, callees, max_rounds=2000):
-    """Returns (certificate, notes). The certificate may or may not verify."""
+def analyze(fn, contract, callees, max_rounds=2000, extra=frozenset(), bold=None):
+    """Returns (certificate, notes). The certificate may or may not verify.
+
+    extra: jump targets found by running the semantics (through a table), not by reading the code.
+    bold: whether the harder-guessing joins are on (None: off, then on if that is not accepted)."""
+    if bold is None:
+        cert, notes = analyze(fn, contract, callees, max_rounds, extra, False)
+        if notes.get('accepted'):
+            return cert, notes
+        cert2, notes2 = analyze(fn, contract, callees, max_rounds, extra, True)
+        return (cert2, dict(notes2, bold=True)) if notes2.get('accepted') else (cert, notes)
+    _BOLD[0] = bold
+    cert, notes = _analyze(fn, contract, callees, max_rounds, extra, bold)
+    notes['accepted'] = notes.get('accepted', False) or _accepted(fn, contract, callees, cert)
+    return cert, notes
+
+
+def _analyze(fn, contract, callees, max_rounds, extra, bold):
     try:
         cx = Ctx(contract, callees, strict=False, image=fn.image, bounds=(fn.addr, fn.addr + len(fn.code)))
     except Violation as e:  # the contract does not fit the file: nothing to certify
@@ -508,6 +574,20 @@ def analyze(fn, contract, callees, max_rounds=2000):
             if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
                 break
             pc += i.size
+    for t in extra:  # (and what is reachable from them)
+        targets.add(t)
+        todo, pc = [t], None
+        while todo:
+            pc = todo.pop()
+            while pc not in seen and insn(pc) is not None:
+                seen.add(pc)
+                i = insn(pc)
+                if i.mnem in ('jmp', 'jcc') and lo <= i.target < hi:
+                    targets.add(i.target)
+                    todo.append(i.target)
+                if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
+                    break
+                pc += i.size
     points = targets | {lo}
 
     # loop back edges between certified points, by depth-first search
@@ -517,6 +597,8 @@ def analyze(fn, contract, callees, max_rounds=2000):
             i = insn(pc)
             if i.mnem in ('jmp', 'jcc') and lo <= i.target < hi:
                 out.append(i.target)
+            if i.mnem == 'jmp_ind':  # (a jump through a table: any target found that way, to find the loops)
+                out.extend(sorted(extra))
             if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
                 break
             pc += i.size
@@ -577,7 +659,7 @@ def analyze(fn, contract, callees, max_rounds=2000):
         inv, work, count, pool = {lo: pins[lo][0] if lo in pins else initial_state(contract)}, [lo], {}, set()
 
         def merge(q, st, back, guard):
-            st = State(st.regs, st.stack, st.env)
+            st = State(st.regs, st.stack, st.env, bools=_bools(st))
             if pins:  # outside a loop, its symbol can go if the path knows what it equals
                 out = tuple(x for x in LOOP_SYMS if not any(x == y and q in body for y, body in owner))
                 st = _project(_solve(st, 0, out), out)
@@ -613,10 +695,13 @@ def analyze(fn, contract, callees, max_rounds=2000):
         for a in sorted(targets):
             if a in inv:
                 out[str(a - lo)] = state_to_json(*_scrub(inv[a], pins[a][1] if a in pins else None),
-                                                 init=initial_state(contract))
+                                                 init=initial_state(contract), bools=_bools(inv[a]))
         return {'points': out}
 
     inv, rounds, done = fixpoint({})
+    found = {t for p in inv for t, _, _ in flows(p, inv[p].copy()) if lo <= t < hi and t not in points}
+    if found and len(extra) < 64:  # targets of a jump through a table: start again, knowing them
+        return _analyze(fn, contract, callees, max_rounds, frozenset(extra | found), bold)
     cert, notes = certificate(inv, {}), {'rounds': rounds, 'converged': done}
     if not back or _accepted(fn, contract, callees, cert):
         return cert, notes
@@ -734,10 +819,10 @@ def analyze(fn, contract, callees, max_rounds=2000):
                     break
         return out
 
-    def symbolic(inv, types_first):
-        """Loop symbols proposed head by head, starting from the plain invariants inv."""
+    def symbolic(inv, types_first, start=None):
+        """Loop symbols proposed head by head, starting from the plain invariants inv (and the pins start)."""
         nonlocal rounds
-        pins, done = {}, True
+        pins, done = dict(start or {}), True
         del owner[:]
         for head in sorted(heads, key=lambda h: (-len(natural(h)), h)):  # enclosing loops first
             # A loop's symbol means something only inside the loop, so loops that do not
@@ -763,6 +848,76 @@ def analyze(fn, contract, callees, max_rounds=2000):
                 return cert3, {'rounds': rounds, 'converged': done, 'loops with a symbol': len(pins)}
         return None
 
+    def join_pins(inv, taken):
+        """At join points that are not loop heads: registers known exactly on every way in, that all
+        differ from one register c by the same expression on each (i = n - rest, entered with i = 0,
+        rest = n, or with i = n - n mod 4, rest = n mod 4), stated through a symbol c defines, with the
+        bounds those registers have on every way in as facts."""
+        pins = {}
+        for q in sorted(points):
+            if q in heads or q == lo or q not in inv or q in taken:
+                continue
+            ins = [s for p in inv for t, s, _ in flows(p, inv[p].copy()) if t == q]
+            if len(ins) < 2:
+                continue
+            val = lambda x, r: x.regs[r].iv.lo.subst(_known(x.env))
+            same = [r for r in range(16) if r != RSP and all(x.regs[r].iv.st == 0 and x.regs[r].reg == ins[0].regs[r].reg
+                                                             for x in ins)]
+            used = {z for x in ins for y in list(x.env) + [y for r in same for y, _ in val(x, r).t] for z in loop_syms(y)}
+            free = [x for x in reversed(LOOP_SYMS) if x not in used]
+            if not free:
+                continue
+            sym, v = free[0], Aff.of(0, {free[0]: 1})
+            plain = lambda e: not any(loop_syms(y) for y, _ in e.t)  # (an earlier symbol may cancel, not stay)
+            first = insn(q)
+            dead = first.ops[0][1] if first is not None and first.mnem in ('mov', 'movzx', 'movsx', 'movsxd', 'lea') \
+                and first.ops[0][0] == 'r' and not any(o[0] == 'r' and o[1] == first.ops[0][1] or
+                                                       o[0] == 'm' and first.ops[0][1] in o[1:3] for o in first.ops[1:]) else None
+            for c in same:
+                if c == dead or all(val(x, c) == val(ins[0], c) for x in ins):  # (not one overwritten at once)
+                    continue
+                regs, facts, rel = list(inv[q].regs), [], False
+                regs[c] = Val(ins[0].regs[c].reg, exact(v))
+                b = inv[q].regs[c].iv  # (c's own bounds, as the plain join has them: exact, a test can refine it)
+                facts += ([b.lo - v] if b.lo is not None and b.lo.t and plain(b.lo) else []) + \
+                    ([v - b.hi] if b.hi is not None and b.hi.t and plain(b.hi) else [])
+                for r in same:
+                    for k in ((1, -1) if r != c else ()):
+                        ds = [val(x, r) - val(x, c).scale(k) for x in ins]
+                        if all(d == ds[0] for d in ds) and plain(ds[0]):
+                            e = ds[0] + v.scale(k)
+                            regs[r] = Val(ins[0].regs[r].reg, exact(e))
+                            facts += [Aff(min(amin(val(x, r), x.env) for x in ins)) - e,
+                                      e - Aff(max(amax(val(x, r), x.env) for x in ins))]
+                            rel = True
+                            break
+                if rel or facts:
+                    env = dict(inv[q].env)
+                    env[sym] = (min(amin(val(x, c), x.env) for x in ins), max(amax(val(x, c), x.env) for x in ins))
+                    for f in facts:
+                        env = add_fact(env, f)
+                    pins[q] = (State(regs, dict(inv[q].stack), env), {sym: c})
+                    break
+        return pins
+
     # (the type-bounded invariants may give a counter the range its comparisons need)
     found = symbolic(inv, False) or symbolic(inv2, True)
-    return found or (cert, notes)
+    if found:
+        return found
+    for base in (inv, inv2):  # relations between registers at join points; one may show only after another
+        jp = {}
+        for _ in range(4):
+            more = join_pins(base, jp)
+            if not more:
+                break
+            jp.update(more)
+            base, n3, done3 = fixpoint(jp)
+            rounds += n3
+            cert3 = certificate(base, jp)
+            if _accepted(fn, contract, callees, cert3):
+                return cert3, {'rounds': rounds, 'converged': done3, 'join points with a symbol': len(jp)}
+        if jp:  # loop symbols on top: a loop entered with an exact value may step in line with something
+            found = symbolic(base, False, jp)
+            if found:
+                return found
+    return cert, notes

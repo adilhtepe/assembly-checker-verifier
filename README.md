@@ -145,7 +145,10 @@ the invariant, and checks the result as before. The analyzer proposes these
 relations only where its plain invariants are not accepted: it finds the
 registers that change by a constant every time round a loop, expresses them
 through one loop symbol, guesses inequalities from the loop's own comparisons,
-and keeps the guesses that hold on entry and are preserved.
+and keeps the guesses that hold on entry and are preserved. The same symbols
+serve at a point where paths join: entered with `i = 0, rest = n` or with
+`i = n - n mod 4, rest = n mod 4`, `i = v3` and `rest = n - v3` describe both
+(the vector remainders gcc `-O3` writes).
 
 Loops inside loops work the same way, one symbol per level. An inner
 invariant may mention the enclosing loop's symbol, and one symbol's definition
@@ -214,6 +217,16 @@ in quotients: within a block, a register shifted right by `k` from a known
 non-negative `e` and scaled back by `2**j >= 2**k` is `2**(j-k) * (e - e mod
 2**k)`, exactly.
 
+A jump through a table in read-only data (a `switch`) is split into one
+successor per entry: when the entry's offset is one expression in one symbol
+(the index, after its bounds check), per value of that symbol, which the
+successor is then told; otherwise per offset in the bounds. Each target is read
+from the file, relative to the table's own address or absolute, and must lie
+inside the function. Within a block, a register loaded from such a table
+remembers which entry it holds. A certificate may also state, at a jump target,
+that the low byte of a register is the outcome of a register's test against
+zero, which the code there goes on to use.
+
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
@@ -243,7 +256,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 70 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 76 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -316,10 +329,11 @@ invariant stored there. By induction every reachable state is covered.
   does not, so the program as a whole is refused.
 - **Pointers in memory.** 8 more C functions (`tests/programs/heap.c`: lists
   summed, counted, cleared and spliced, the n-th element, an array of row
-  pointers, a record of two non-null pointers) × the same 9 configurations: 67
-  of 72 verify, and are run on random heaps (lists of random length, null or
-  not, pointer arrays) and compared with the C source; the 5 others are clang's
-  `nth`, which keeps "not null" in a byte across a jump target.
+  pointers, a record of two non-null pointers) × the same 9 configurations: all
+  72 verify, and are run on random heaps (lists of random length, null or not,
+  pointer arrays) and compared with the C source. clang's `nth` keeps "not
+  null" in a byte across a jump target, which its certificate states; stating
+  it wrongly is refused.
   `tests/programs/ptrs.s` adds pairs: a maybe-null pointer used unchecked, an
   integer, a byte, a pointer of the wrong type or a null stored into a pointer
   field and then followed, a pointer read from between two slots, a node lent
@@ -337,13 +351,20 @@ invariant stored there. By induction every reachable state is covered.
 - **Floating point and vectors.** 8 more C functions (`tests/programs/fp.c`,
   built without `-mgeneral-regs-only`: sums, scaling, counting by comparison,
   integer vector addition, truncation, a float maximum, a byte transform, a dot
-  product) × the same 9 configurations: 62 of 72 verify (see Limits), and are
+  product) × the same 9 configurations: 68 of 72 verify (see Limits), and are
   run in the interpreter, with random XMM contents, and compared with the C
   source. `tests/programs/vec.s` adds pairs: 16 bytes read from 8, written at
   offset 8 of 16, a branch on a floating-point comparison taken for a bound,
   an unmasked conversion result or a 4-bit sign mask as an index, 16 bytes
   stored over the return address, and a right shift scaled back by too little,
   or after the register changed.
+- **Jump tables.** 2 more C functions (`tests/programs/switch.c`: a dense
+  switch, a switch on an `int` that clang `-Os` turns into bit tests) × the
+  same 9 configurations: all 18 verify and are run. `tests/programs/jt.s` adds
+  pairs: tables of offsets and of addresses, against an index not checked, one
+  checked against one too many, a target in another function, a table in
+  writable memory, a `bt` taken for the comparison before it, and a zero AND of
+  two condition bytes taken to mean both failed.
 - **Unsafe code is rejected.** 31 more functions (off-by-one loops, signed or 32-bit
   bounds checks, stale flags, return-address overwrite, hidden instructions
   reached by jumping into an immediate, bad calls, unrolled loops with a missing
@@ -357,30 +378,35 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. All 165 on the list do.
+least one test fail. All 179 on the list do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
 
 ## Limits
 
 - **Instruction subset.** Integer code and SSE/SSE2 (the x86-64 baseline: build
-  without `-mavx`), no x87, and no jump tables (an indirect jump needs one known
-  target, not a table's worth). XMM contents are not tracked, so a value that
+  without `-mavx`), no x87. XMM contents are not tracked, so a value that
   passes through a vector register (a vectorized index computation, say) is
   unknown afterwards. An aligned SSE access to an address that is not aligned
   faults before touching memory; that is a crash, like `ud2`, and is not ruled
   out.
-- **Vectorized loops are not all certified.** A vector loop whose scalar
-  remainder is entered from several places (gcc `-O3`) or that runs behind
-  clang's run-time checks that the arrays do not overlap may be rejected,
-  though safe: 10 of `fp.c`'s 72 cases.
+- **Vectorized loops are not all certified.** clang `-O3` runs the remainder
+  of a vector loop first and an unrolled loop after it, behind run-time checks
+  that the arrays do not overlap: the relations needed run through several
+  joins and loops, and 4 of `fp.c`'s 72 cases are rejected though safe. So is
+  gcc `-O3`'s byte fill in `narrow.c`, whose tail starts at an alignment peel
+  set to a different constant on each of eight paths.
+- **A switch inside a loop** gives the loop one way back per case, and the
+  analyzer then finds no bound for the loop's counter. gcc at `-O2` and above
+  also moves rarely run code into a separate `.cold` symbol, which the verifier
+  sees as another function without a contract.
 - **A minimum of two bounds is one of them.** `n = min(n, 32)` (a `cmov`) has
   two upper bounds, `n` and 32; an interval keeps one, preferring the relation.
 - **Pointers in memory have fixed sizes.** A pointer field leads to a record
   of a fixed size; one whose size is another field (`struct vec { long *data;
   u64 len; }`) cannot be described, since a field's contents are not named.
-  A test whose outcome is kept in a byte (`setne cl`) is forgotten at the next
-  jump target, which clang's code for `p ? p->val : -1` after a loop needs.
+  A byte left by `setcc` may be stated across a jump target only when it
+  records a test of a register against zero (a null test, say).
 - **Analyzer incompleteness.** Unrolled loops with a power-of-two step and a
   remainder loop, fills that first align the pointer, loops whose registers
   step by constants or are bounded by one that does, and such loops nested up
@@ -397,7 +423,8 @@ wishful-certificate tests, the twins and the domain unit tests exist.
   loops and 6,800 on the 32-bit ones, where facts are combined more often.
   Inference takes roughly 4×, 12×, 38× and 7× as long: it runs the verifier on
   its own result, tries again with type bounds and with loop symbols if that
-  fails, and for an outer loop walks the inner ones many times. Certificates
+  fails, then with symbols at join points and joins that guess harder, and for
+  an outer loop walks the inner ones many times. Certificates
   are compact JSON, roughly 4×, 6×, 10× and 8× the size of the code they cover:
   a register still as it was at entry goes unsaid, and an exact value is a pair.
 

@@ -384,12 +384,17 @@ def leq(a, b, env):
     facts = env.get('<=', ())
     # a remainder is at most the number it was taken from, if that is not negative,
     # and is that number if it is also below the modulus
-    for x in sorted({x for e in (d,) + facts for x, _ in e.t if derived(x)}):
+    ds = sorted({x for e in (d,) + facts for x, _ in e.t if derived(x)})
+    for x in ds:
         inner, m = derived(x)
         if amin(inner, env) >= 0:
             facts += (Aff(0, ((x, 1),)) - inner,)
             if amax(inner, env) < m:
                 facts += (inner - Aff(0, ((x, 1),)),)
+        for y in ds:  # e mod m <= e mod M when m divides M: they differ by a multiple of m that is not negative
+            iy, M = derived(y)
+            if M > m and M % m == 0 and flat(inner, m) == flat(iy, m):
+                facts += (Aff(0, ((x, 1), (y, -1))) if x < y else Aff(0, ((y, -1), (x, 1))),)
     return _le0(d, env, facts) or _combine(d, facts, env, [200])
 
 
@@ -547,7 +552,10 @@ def iv_entails(a, b, env):
     if not (lo_ge(a.lo, b.lo, env) and hi_le(a.hi, b.hi, env)):
         return False
     if b.st > 1:
-        return a.st % b.st == 0 and divisible(a.an - b.an, b.st, env)
+        st, an = a.st, a.an
+        if st == 1 and a.lo is not None and a.hi is not None and leq(a.hi, a.lo, env):
+            st, an = 0, a.lo  # (hi <= lo on this path: the single value lo)
+        return st % b.st == 0 and divisible(an - b.an, b.st, env)
     return True
 
 

@@ -130,6 +130,10 @@ def gen_function(rnd, name):
                 a, b = (hi, lo8) if rnd.random() < 0.5 else (lo8, hi)
                 out.append('%s %s, %s' % (op, a, b if rnd.random() < 0.7 else rnd.choice([1, 0x7f, -1, 0x10])))
                 flags = True
+        elif kind == 'bitj' and rnd.random() < 0.2:  # bt: CF is one bit, the other flags undefined
+            out.append('bt %s, %s' % (R(rnd, 8), rnd.choice([R(rnd, 8), str(rnd.randrange(64))])))
+            out.append('j%s %s' % (rnd.choice(['b', 'ae']), branch()))
+            flags = False
         elif kind == 'bitj':  # bit tests on (often symbolic) values, then a branch on the outcome
             s = rnd.choice([8, 4, 4, 1])
             if rnd.random() < 0.4:
