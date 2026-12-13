@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcv"
+version = "0.1.0"
+description = "Certificate-based safety verification of x86-64 machine code"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Adil Hüsrev Tepe" }]
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["x86-64", "machine code", "verification", "proof-carrying code", "memory safety"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Security",
+    "Topic :: Software Development :: Compilers",
+]
+
+[project.urls]
+Homepage = "https://github.com/adilhtepe/assembly-checker-verifier"
+
+[project.scripts]
+mcv = "mcv.__main__:main"
+
+[tool.setuptools]
+packages = ["mcv"]

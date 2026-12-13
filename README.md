@@ -23,7 +23,9 @@ comparison of two bounds).
 
 ## Quick start
 
-No dependencies beyond Python 3. The input is a linked ELF with a symbol table.
+No dependencies beyond Python 3 (3.9 or later). The input is a linked ELF with a symbol table.
+`pip install .` adds an `mcv` command; without installing, run `python3 -m mcv` from the
+repository, as below.
 
 ```bash
 git clone https://github.com/adilhtepe/assembly-checker-verifier.git && cd assembly-checker-verifier

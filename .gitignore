@@ -4,3 +4,6 @@ __pycache__/
 *.cert.json
 graphify-out/cache/
 graphify-out/.*
+build/
+dist/
+*.egg-info/
