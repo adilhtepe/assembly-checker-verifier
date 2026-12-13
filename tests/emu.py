@@ -339,7 +339,11 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
     cx = Ctx(contract, contracts, strict=False, image=fn.image, bounds=(fn.addr, fn.addr + len(fn.code)))
     st = initial_state(contract)
     syms = Syms({REGS[i]: _sx(cpu.r[i], 8) for i in range(16)})
-    bases = {r: cpu.r[REGS.index(r)] for r in contract.regions}
+    bases = {r: cpu.r[REGS.index(r)] for r in list(contract.regions) + list(contract.objregions)}
+    for sym, (r, off, width) in contract.fieldsyms.items():  # a field of an object an argument points to
+        syms[sym] = mem.read((cpu.r[REGS.index(r)] + off) & M64, width)
+        if sym in cx.regions:  # (a buffer: the region starts where the field points)
+            bases[sym] = syms[sym]
     bases.update({r: sec.addr for r, sec in cx.data.items()})
     for t, ty in contract.types.items():
         if ty.fn is not None:  # a pointer to a function of the type: the entry of one that implements it

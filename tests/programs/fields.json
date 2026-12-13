@@ -1,0 +1,16 @@
+{"types": {
+  "vec":   {"size": 16, "bufs": {"0": {"len": 8, "scale": 8, "write": true}}},
+  "bytes": {"size": 16, "bufs": {"0": {"len": 8, "width": 4}}},
+  "two":   {"size": 24, "bufs": {"0": {"len": 16, "scale": 8, "write": true}, "8": {"len": 16, "scale": 8}}}
+ },
+ "functions": {
+  "vsum":     {"args": {"rdi": {"obj": "vec"}}},
+  "vlast":    {"args": {"rdi": {"obj": "vec"}}},
+  "vget":     {"args": {"rdi": {"obj": "vec"}, "rsi": {"int": [-1000000, 1000000]}}},
+  "vclear":   {"args": {"rdi": {"obj": "vec"}}},
+  "vsum_ptr": {"args": {"rdi": {"obj": "vec"}}},
+  "vdot":     {"args": {"rdi": {"obj": "vec"}, "rsi": {"obj": "vec"}}},
+  "vtwice":   {"args": {"rdi": {"obj": "vec"}}, "frame": 512},
+  "bcount":   {"args": {"rdi": {"obj": "bytes"}, "rsi": {"int32": [0, 255]}}},
+  "tadd":     {"args": {"rdi": {"obj": "two"}}}
+ }}

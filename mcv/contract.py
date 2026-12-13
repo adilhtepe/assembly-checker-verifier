@@ -31,6 +31,18 @@ may be: it is never read through.
 reachable this way holds what its type says, and that no other granted region
 overlaps an object reached through a typed pointer. The function must keep it so.
 
+A type may say where the size of a buffer it points to is kept: in
+
+  {"vec": {"size": 16, "bufs": {"0": {"len": 8, "scale": 8, "write": true}}}}
+
+the field at offset 0 points to a buffer of 8 * len bytes (writable), len being the unsigned
+field at offset 8 ("width": 4 for a 32-bit one; "max" bounds it). The caller promises this of
+every object of the type, and that no buffer overlaps a typed object, a granted region, a data
+object or the stack. Both fields are read-only: no verified function may store to them, in any object of the
+type, so the promise is kept. For a non-null argument of such a type the buffer may be used;
+an object reached any other way (through a pointer field, say) is not one the function can
+tell apart from others of its type, and its buffer is not.
+
 A C `int` or `unsigned` argument fills only the low 32 bits of its register; the
 ABI leaves the upper half undefined. {"int32": [lo, hi]} and {"uint32": [lo, hi]}
 promise only the low half, read as signed or unsigned. The argument is then the
@@ -60,8 +72,9 @@ class Type:
             if not isinstance(spec['fn'], dict):
                 raise ValueError('type %s: bad fn' % name)
             self.name, self.size, self.write, self.ptrs, self.fn = name, 0, False, {}, spec['fn']
+            self.bufs, self.lens = {}, {}
             return
-        if not TYPE_NAME.fullmatch(name) or not isinstance(spec, dict) or set(spec) - {'size', 'write', 'ptrs'}:
+        if not TYPE_NAME.fullmatch(name) or not isinstance(spec, dict) or set(spec) - {'size', 'write', 'ptrs', 'bufs'}:
             raise ValueError('bad type %r' % (name,))
         self.name, self.size, self.write = name, spec.get('size'), spec.get('write', False)
         if type(self.size) is not int or not 8 <= self.size <= MAX_TYPE or not isinstance(self.write, bool):
@@ -77,6 +90,27 @@ class Type:
         offs = sorted(self.ptrs)
         if any(b - a < 8 for a, b in zip(offs, offs[1:])):
             raise ValueError('type %s: overlapping pointer fields' % name)
+        bufs = spec.get('bufs', {})
+        if not isinstance(bufs, dict):
+            raise ValueError('type %s: bad bufs' % name)
+        self.bufs, self.lens = {}, {}  # offset -> (length offset, scale, writable); length offset -> (width, max)
+        for off, b in bufs.items():
+            if not (isinstance(off, str) and off.isdigit() and 0 <= int(off) <= self.size - 8) \
+                    or not isinstance(b, dict) or set(b) - {'len', 'scale', 'write', 'width', 'max'}:
+                raise ValueError('type %s: bad buffer field %r' % (name, off))
+            at, scale, w, width = b.get('len'), b.get('scale', 1), b.get('write', False), b.get('width', 8)
+            if type(scale) is not int or not 1 <= scale <= MAX_TYPE or not isinstance(w, bool) or width not in (4, 8) \
+                    or type(width) is not int or type(at) is not int or not 0 <= at <= self.size - width:
+                raise ValueError('type %s: bad buffer field %r' % (name, off))
+            mx = b.get('max', min((1 << 8 * width) - 1, ((1 << 63) - 1) // scale))
+            if type(mx) is not int or not 0 <= mx <= (1 << 8 * width) - 1 or mx * scale > (1 << 63) - 1:
+                raise ValueError('type %s: bad buffer length bound' % name)
+            if self.lens.setdefault(at, (width, mx)) != (width, mx):
+                raise ValueError('type %s: one length field read two ways' % name)
+            self.bufs[int(off)] = (at, scale, w)
+        spans = sorted([(o, 8) for o in list(self.ptrs) + list(self.bufs)] + [(o, w) for o, (w, _) in self.lens.items()])
+        if any(a + n > b for (a, n), (b, _) in zip(spans, spans[1:])):
+            raise ValueError('type %s: overlapping fields' % name)
 
 
 def pointee(f, names, where):
@@ -147,6 +181,21 @@ class Contract:
                 sym = dsym(Aff.of(off, {reg: 1}), 1 << 32)
                 self.value[reg], self.entry_env[sym] = Aff.of(-off, {sym: 1}), (lo + off, hi + off)
         self.own_regions = {reg: (size.subst(self.value), w) for reg, (size, w) in self.regions.items()}
+        # A non-null argument of a type with buffer fields is one object, a region named by its
+        # register. The entry value of each of its buffer and length fields is a symbol ("rdif8": the
+        # field at offset 8 of the object rdi points to), and the buffer that the field at offset 0
+        # points to is a region of the same name, "rdif0", of scale * rdif8 bytes (as the region "rdi"
+        # starts at the entry value of rdi, "rdif0" starts at the entry value of that field).
+        self.objregions, self.fieldsyms = {}, {}  # register -> type; symbol -> (register, offset, width)
+        for reg, (t, null) in self.objs.items():
+            ty = self.types[t]
+            if ty.bufs and not null:
+                self.objregions[reg] = t
+                for off in ty.bufs:
+                    self.fieldsyms['%sf%d' % (reg, off)] = (reg, off, 8)
+                for at, (width, mx) in ty.lens.items():
+                    sym = '%sf%d' % (reg, at)
+                    self.fieldsyms[sym], self.entry_env[sym] = (reg, at, width), (0, mx)
         self.frame = spec.get('frame', 256)
         if not (isinstance(self.frame, int) and 0 <= self.frame <= MAX_FRAME):
             raise ValueError('%s: bad frame' % name)

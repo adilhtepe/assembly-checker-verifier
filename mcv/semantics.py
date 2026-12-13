@@ -84,6 +84,22 @@ class Ctx:
         for t in contract.types.values():
             self.regions['*' + t.name] = (Aff(t.size), t.write)  # (a function's has size 0: never accessed)
             self.layouts['*' + t.name] = ('fields', t.ptrs)
+        # Fields that hold a buffer's address or length: read-only in every object of the type.
+        # ro: region -> {offset: (width, what a load of exactly that field gives)}. Of an object
+        # named by an argument register (objtype: region -> type) that is its buffer or its length.
+        self.ro, self.objtype = {}, {}
+        for t in contract.types.values():
+            if t.bufs:
+                self.ro['*' + t.name] = {o: (w, TOP) for o, w in [(o, 8) for o in t.bufs] + [(o, w) for o, (w, _) in t.lens.items()]}
+        for reg, tn in contract.objregions.items():
+            t = contract.types[tn]
+            self.regions[reg], self.layouts[reg], self.objtype[reg] = (Aff(t.size), t.write), ('fields', t.ptrs), tn
+            fields = {at: (w, Val(None, exact(Aff.of(0, {'%sf%d' % (reg, at): 1})))) for at, (w, _) in t.lens.items()}
+            for off, (at, scale, w) in t.bufs.items():
+                buf = '%sf%d' % (reg, off)
+                self.regions[buf] = (Aff.of(0, {'%sf%d' % (reg, at): scale}), w)
+                fields[off] = (8, Val(buf, exact(Aff(0))))
+            self.ro[reg] = fields
         self.fnptrs = {a: c.fntype for a, c in callees.items() if c.fntype is not None}  # entry -> function type
         for r, (t, null) in contract.elems.items():
             self.layouts[r] = ('elem', t, null)
@@ -119,7 +135,7 @@ def initial_state(contract):
     for name in contract.regions:
         regs[REGS.index(name)] = Val(name, exact(Aff(0)))
     for name, (t, null) in contract.objs.items():
-        regs[REGS.index(name)] = Val(('?' if null else '*') + t, exact(Aff(0)))
+        regs[REGS.index(name)] = Val(name if name in contract.objregions else ('?' if null else '*') + t, exact(Aff(0)))
     return State(regs, {}, env)
 
 
@@ -407,11 +423,11 @@ def access(st, cx, a, size, write):
     return 'region'
 
 
-def points_to(v, t, null):
+def points_to(v, t, null, cx):
     """Is v certainly a pointer to an object of type t (or null, if null may be)?"""
     if v.iv.st != 0 or v.iv.lo != Aff(0):
         return False
-    return v.reg == '*' + t or (null and v.reg in (None, '?' + t))
+    return v.reg == '*' + t or cx.objtype.get(v.reg) == t or (null and v.reg in (None, '?' + t))
 
 
 def granted(cx, reg, lo, end, write, env):
@@ -439,9 +455,27 @@ def ptr_slot(cx, a, size, env):
     return 'part'
 
 
+def ro_field(cx, a, size, env):
+    """What the access [a, a+size) does to read-only fields: None if it touches none; what a
+    load gives if it is exactly one; TOP if it touches one otherwise."""
+    fs = cx.ro.get(a.reg)
+    if not fs:
+        return None
+    lo, end = amin(a.iv.lo, env), amax(a.iv.hi, env) + size
+    hit = [o for o, (w, _) in fs.items() if o < end and o + w > lo]
+    if not hit:
+        return None
+    if len(hit) == 1 and a.iv.st == 0 and a.iv.lo == Aff(hit[0]) and size == fs[hit[0]][0]:
+        return fs[hit[0]][1]
+    return TOP
+
+
 def load(st, cx, a, size):
     kind = access(st, cx, a, size, False)
     if kind == 'region':
+        f = ro_field(cx, a, size, st.env)
+        if f is not None:
+            return f
         s = ptr_slot(cx, a, size, st.env)
         if isinstance(s, tuple):  # a pointer field holds what its type says
             return Val(('?' if s[1] else '*') + s[0], exact(Aff(0)))
@@ -464,9 +498,11 @@ def store(st, cx, a, size, v):
     kind = access(st, cx, a, size, True)
     if kind == 'region':
         s = ptr_slot(cx, a, size, st.env)
-        if s == 'part':
+        if ro_field(cx, a, size, st.env) is not None:
+            cx.fail('store to a field that holds a buffer or its length')
+        elif s == 'part':
             cx.fail('store over part of a pointer field')
-        elif s is not None and not points_to(v, *s):
+        elif s is not None and not points_to(v, *s, cx):
             cx.fail('store of a value that is not a pointer to %s%s into a pointer field' % (s[0], ' or null' * s[1]))
     if kind == 'bad':
         # (only reached when not strict: the analyzer goes on. A store aimed at another
@@ -1023,7 +1059,7 @@ def check_args(st, cx, callee, sp):
         if not (v.reg is None and within(v.iv, lo, hi, env)):
             cx.fail('call: argument %s may violate the callee contract' % name)
     for name, (t, null) in callee.objs.items():
-        if not points_to(st.regs[REGS.index(name)], t, null):
+        if not points_to(st.regs[REGS.index(name)], t, null, cx):
             cx.fail('call: argument %s may not be a pointer to %s%s' % (name, t, ' or null' * null))
     for name, (size, writable) in callee.regions.items():
         p, need = st.regs[REGS.index(name)], Aff(size.c)

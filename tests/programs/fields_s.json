@@ -1,0 +1,24 @@
+{"types": {
+  "vec":   {"size": 16, "write": true, "bufs": {"0": {"len": 8, "scale": 8, "write": true}}},
+  "rovec": {"size": 16, "write": true, "bufs": {"0": {"len": 8, "scale": 8}}},
+  "bytes": {"size": 16, "write": true, "bufs": {"0": {"len": 8, "width": 4}}},
+  "holder": {"size": 8, "ptrs": {"0": {"to": "vec"}}}
+ },
+ "functions": {
+  "ok_sum":         {"args": {"rdi": {"obj": "vec"}}},
+  "bad_sum_le":     {"args": {"rdi": {"obj": "vec"}}},
+  "bad_grow":       {"args": {"rdi": {"obj": "vec"}}},
+  "bad_grow_byte":  {"args": {"rdi": {"obj": "vec"}}},
+  "bad_repoint":    {"args": {"rdi": {"obj": "vec"}, "rsi": {"ptr": 8}}},
+  "ok_ptr_end":     {"args": {"rdi": {"obj": "vec"}}},
+  "bad_cross":      {"args": {"rdi": {"obj": "vec"}, "rsi": {"obj": "vec"}}},
+  "ok_clear":       {"args": {"rdi": {"obj": "vec"}}},
+  "bad_clear_ro":   {"args": {"rdi": {"obj": "rovec"}}},
+  "ok_fill16":      {"args": {"rdi": {"ptr": 16, "write": true}}},
+  "ok_pass":        {"args": {"rdi": {"obj": "vec"}}, "frame": 512},
+  "bad_pass_bytes": {"args": {"rdi": {"obj": "vec"}}, "frame": 512},
+  "ok_bytes":       {"args": {"rdi": {"obj": "bytes"}}},
+  "bad_bytes_wide": {"args": {"rdi": {"obj": "bytes"}}},
+  "bad_grow_other": {"args": {"rdi": {"obj": "holder"}}},
+  "bad_maybe_null": {"args": {"rdi": {"obj": "vec", "null": true}}}
+ }}

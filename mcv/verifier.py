@@ -17,7 +17,12 @@ from .domain import val_from_json, parse_aff, FULL, TOP, ZERO, Symbols, MAX_FACT
 from .semantics import State, Ctx, Violation, initial_state, entails, step, STACK
 from .x86 import REGS, CC, decode, Unsupported, fmt
 
-SYMS = Symbols(REGS, LOOP_SYMS)
+
+
+def symbols(contract):
+    """The entry symbols a certificate may name: the registers, and the length fields of the objects
+    the contract names by register."""
+    return Symbols(tuple(REGS) + tuple(contract.fieldsyms), LOOP_SYMS)
 
 
 class Reject(Exception):
@@ -25,7 +30,7 @@ class Reject(Exception):
 
 
 def state_from_json(j, cx):
-    regions = cx.names
+    regions, SYMS = cx.names, symbols(cx.contract)
     if set(j['regs']) - set(REGS):
         raise ValueError('unknown register in certificate')
     # A register left out is as it was at entry (null: unknown). Whatever that claims, it is

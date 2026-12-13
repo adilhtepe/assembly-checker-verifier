@@ -105,6 +105,13 @@ A contract is what the caller promises; it is the specification you trust.
   pointers to what: `{"node": {"size": 16, "write": true, "ptrs": {"8": {"to":
   "node", "null": true}}}}`. A `ptr` region may also be an array of such
   pointers: `{"ptr": "8*rsi", "elem": {"to": "row"}}`.
+- A record may say where the size of a buffer it points to is kept:
+  `{"vec": {"size": 16, "bufs": {"0": {"len": 8, "scale": 8, "write": true}}}}`
+  says the field at offset 0 points to `8 * len` bytes (writable), `len` being
+  the unsigned 8-byte field at offset 8 (`"width": 4` for a 32-bit one, `"max"`
+  to bound it). Both fields are read-only to every verified function. For a
+  non-null `obj` argument of such a type the buffer may be used (see below);
+  two buffers may share one length.
 - A type may be a function type, `{"cmp": {"fn": {...a contract...}}}`, and a
   function may implement one (`"type": "cmp"` as its whole contract). Pointers
   to such functions are then values of type `cmp`: passed as `obj` arguments,
@@ -199,6 +206,18 @@ pointer into typed memory may be lent to a callee only if the callee cannot
 write integers over its pointer fields: as an `obj` of the same type, as an
 array of the same pointers, or as a read-only region.
 
+A non-null `obj` argument whose type has buffer fields is one object, not
+some object: it is a region named by its register, `rdi`, like a `ptr`
+argument, and lent to a callee as an `obj` of its type. The entry value of each
+of its buffer and length fields is a symbol, `rdif0` and `rdif8` (the field at
+offset 0 or 8 of what `rdi` pointed to), with the range the type gives a
+length. A load of exactly the field `rdif0` yields a pointer to a region of the
+same name, `scale * rdif8` bytes long, starting at the field's entry value; a
+load of exactly the length field yields `rdif8`. Since no verified function may
+store to those fields, in any object of the type, both stay what they were at
+entry. A store that touches either is refused, and a load of part of one, or of
+one in an object reached any other way, yields an unknown integer.
+
 A call or jump through a register or memory goes to whatever the value is:
 the address of a function with a contract (taken with `lea`, or read from
 read-only data), or a pointer of a function type, which must not be null. It is
@@ -246,8 +265,12 @@ invariant stored there. By induction every reachable state is covered.
 - Signal handlers respect the 128-byte red zone.
 - Every pointer field reachable from the arguments holds what its type says,
   no object of a type is at address 0, and no other granted region or data
-  object overlaps an object reached through a typed pointer. (The verified
-  functions keep the first true; the others are for the caller.)
+  object overlaps an object reached through a typed pointer. Every object of
+  a type with buffer fields has, at each, a buffer of `scale * len` bytes,
+  with `len` within its bound, and no buffer overlaps a typed object, a
+  granted region, a data object or the stack (buffers may overlap each other).
+  (The verified functions keep the first and the buffers' promise true; the
+  others are for the caller.)
 - The program runs at the addresses it was linked for (or, for code that only
   uses `rip`-relative addresses, at any uniform shift of them), and its
   read-only sections are mapped read-only with the contents of the file.
@@ -256,7 +279,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 76 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 82 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -358,6 +381,20 @@ invariant stored there. By induction every reachable state is covered.
   an unmasked conversion result or a 4-bit sign mask as an index, 16 bytes
   stored over the return address, and a right shift scaled back by too little,
   or after the register changed.
+- **Lengths in fields.** 9 more C functions (`tests/programs/fields.c`: a
+  `struct vec { long *data; u64 len; }` summed by index and by pointer,
+  cleared, indexed with a check, its last element, two of them of equal length
+  multiplied, one passed on to callees; a 32-bit length; two buffers sharing
+  one length) × the same 9 configurations: all 81 verify, and are run on
+  records whose buffers hold random lengths, compared with the C source.
+  `tests/programs/fields.s` adds pairs: one element too far, the length grown
+  (whole, or one byte of it) or the pointer moved to a smaller buffer before
+  the sum, one record's buffer with another's length, a write into a
+  read-only buffer, the record lent to a callee that may write any of its
+  bytes, a 32-bit length read as 64 bits, the length of a record reached
+  through a pointer field grown, and a record that may be null used unchecked.
+  Built with SSE, the same file verifies 75 of 81: the 6 left are vector loops
+  that plain pointer arguments do not verify either (see Limits).
 - **Jump tables.** 2 more C functions (`tests/programs/switch.c`: a dense
   switch, a switch on an `int` that clang `-Os` turns into bit tests) × the
   same 9 configurations: all 18 verify and are run. `tests/programs/jt.s` adds
@@ -378,7 +415,7 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. All 179 on the list do.
+least one test fail. All 192 on the list do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
 
@@ -400,11 +437,18 @@ wishful-certificate tests, the twins and the domain unit tests exist.
   analyzer then finds no bound for the loop's counter. gcc at `-O2` and above
   also moves rarely run code into a separate `.cold` symbol, which the verifier
   sees as another function without a contract.
+- **Vector loops over a pointer range or counting bytes** (`for (p = a; p <
+  a + n; p++)`, `n += b[i] == c` over a 32-bit count) are rejected in some
+  `-O2` and `-O3` builds with SSE, gcc's and clang's, whether the buffer is a
+  `ptr` argument or a field's (6 of `fields.c`'s 81 cases when built with SSE).
 - **A minimum of two bounds is one of them.** `n = min(n, 32)` (a `cmov`) has
   two upper bounds, `n` and 32; an interval keeps one, preferring the relation.
-- **Pointers in memory have fixed sizes.** A pointer field leads to a record
-  of a fixed size; one whose size is another field (`struct vec { long *data;
-  u64 len; }`) cannot be described, since a field's contents are not named.
+  So a loop to the smaller of two lengths is rejected.
+- **A buffer's size is known only for an argument.** A record reached through
+  a pointer field, an array of pointers, or an argument that may be null is
+  some object of its type, and its buffer cannot be used: its length is not
+  named. Neither field can be written, so code that builds or resizes such a
+  record cannot be verified. Buffers hold bytes, not pointers.
   A byte left by `setcc` may be stated across a jump target only when it
   records a test of a register against zero (a null test, say).
 - **Analyzer incompleteness.** Unrolled loops with a power-of-two step and a

@@ -212,6 +212,7 @@ class DecoderTest(unittest.TestCase):
         self.check_elf(build('calls', ['calls.s'], ['gcc']), must_decode=True)
         self.check_elf(build('vec', ['vec.s'], ['gcc']), must_decode=True)
         self.check_elf(build('jt', ['jt.s'], ['gcc']), must_decode=True)
+        self.check_elf(build('fields_s', ['fields.s'], ['gcc']), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('switch-' + tag, ['switch.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
@@ -222,6 +223,8 @@ class DecoderTest(unittest.TestCase):
             self.check_elf(build('heap-' + tag, ['heap.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('narrow-' + tag, ['narrow.c'], cmd), must_decode=True)
+        for tag, cmd in configs().items():
+            self.check_elf(build('fields-' + tag, ['fields.c'], cmd), must_decode=True)
 
     def test_generated_encodings(self):
         """Thousands of register/memory/immediate combinations, assembled by GNU as."""
@@ -928,6 +931,19 @@ class GoodTest(unittest.TestCase):
                     total += 1
         self.assertGreater(total, 60)
 
+    def test_lengths_in_fields_are_verified(self):
+        """fields.c: buffers whose length another field of the record holds, summed, cleared, indexed,
+        walked by pointer, two records compared, and a record passed on to callees."""
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('fields-' + tag, ['fields.c'], cmd), 'fields.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                total += 1
+        self.assertEqual(total, 9 * len(configs()))
+
     def test_function_pointers_are_verified(self):
         """fnptr.c: callbacks passed in, kept in a record, chosen by a test, possibly null."""
         total = 0
@@ -1192,6 +1208,44 @@ class PtrTest(PairTest):
             with self.assertRaises(ValueError, msg=str(bad)):
                 Contract('f', {'args': {'rdi': bad}}, t)
 
+    def test_buffer_fields(self):
+        """A buffer field names where its length is, which no other field may overlap; the length
+        bound must fit the field's width and keep the buffer's size below 2**63."""
+        from mcv.contract import Contract, load_types
+        v = lambda **b: {'v': {'size': 24, 'bufs': {'0': dict({'len': 8}, **b)}}}
+        for bad in (v(len=20), v(len=4), v(len=0), v(width=2), v(width=True), v(scale=0), v(scale=1 << 17),
+                    v(max=1 << 64), v(scale=8, max=1 << 61), v(width=4, max=1 << 32), v(write=1), v(len='8'), v(size=8),
+                    {'v': {'size': 24, 'bufs': {'20': {'len': 8}}}},
+                    {'v': {'size': 24, 'bufs': {'0': {'len': 8}}, 'ptrs': {'8': {'to': 'v'}}}},
+                    {'v': {'size': 24, 'bufs': {'0': {'len': 16}, '8': {'len': 16, 'width': 4}}}},
+                    {'v': {'size': 24, 'bufs': {'0': {'len': 16}, '8': {'len': 16, 'max': 5}}}},
+                    {'v': {'size': 24, 'bufs': {'0': {'len': 12, 'width': 4}, '8': {'len': 16}}}},
+                    {'v': {'size': 24, 'bufs': []}}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                load_types({'types': bad})
+        t = load_types({'types': {'v': {'size': 24, 'bufs': {'0': {'len': 16, 'scale': 8}, '8': {'len': 16, 'scale': 8}}}}})
+        self.assertEqual(t['v'].lens, {16: (8, ((1 << 63) - 1) // 8)})
+        c = Contract('f', {'args': {'rsi': {'obj': 'v'}, 'rdi': {'obj': 'v', 'null': True}}}, t)
+        self.assertEqual(c.objregions, {'rsi': 'v'})  # (a maybe-null one is not named)
+        self.assertEqual(c.fieldsyms, {'rsif0': ('rsi', 0, 8), 'rsif8': ('rsi', 8, 8), 'rsif16': ('rsi', 16, 8)})
+        self.assertEqual(c.entry_env, {'rsif16': (0, ((1 << 63) - 1) // 8)})
+
+    def test_field_symbols_are_the_contracts(self):
+        """A certificate may name the fields of the objects its contract names, and no others."""
+        contracts, funcs, callees = load(build('fields_s', ['fields.s'], ['gcc']), 'fields_s.json')
+        cert = certify_all(contracts, funcs, callees)['functions']['ok_sum']
+        k = next(iter(cert['points']))
+        verify_function(funcs['ok_sum'], contracts['ok_sum'], callees, cert)
+        for sym in ('rsif8', 'rdif4', 'rdif'):
+            forged = copy.deepcopy(cert)
+            forged['points'][k]['env'][sym] = [0, 5]
+            with self.assertRaisesRegex(Reject, 'malformed', msg=sym):
+                verify_function(funcs['ok_sum'], contracts['ok_sum'], callees, forged)
+        forged = copy.deepcopy(cert)  # a length smaller than the contract's: not implied at entry... nor true
+        forged['points'][k]['env']['rdif8'] = [0, 5]
+        with self.assertRaisesRegex(Reject, 'does not imply'):
+            verify_function(funcs['ok_sum'], contracts['ok_sum'], callees, forged)
+
     def test_typed_values(self):
         """A number or a pointer to a T is a maybe-null pointer to a T; two pointers to a T need
         not be into the same object, so they are neither subtracted nor ordered."""
@@ -1291,6 +1345,29 @@ class TableTest(PairTest):
             self.assertIn(text, results[name], name)
         self.assertTrue(any('def' not in p and len(cert['functions']['ok_rel']['points']) >= 5
                             for p in cert['functions']['ok_rel']['points'].values()))  # (a point for each case)
+
+
+class FieldTest(PairTest):
+    """fields.s: pairs for buffers whose length another field of the record holds."""
+
+    def setUp(self):
+        self.elf = build('fields_s', ['fields.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'fields_s.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 16)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name, text in (('bad_grow', 'holds a buffer or its length'), ('bad_grow_byte', 'holds a buffer or its length'),
+                           ('bad_repoint', 'holds a buffer or its length'), ('bad_clear_ro', 'read-only region rdif0'),
+                           ('bad_pass_bytes', 'pointer argument rdi'), ('bad_grow_other', 'holds a buffer or its length'),
+                           ('bad_maybe_null', 'argument rdi may not be a pointer to vec')):
+            self.assertIn(text, results[name], name)
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
@@ -1634,6 +1711,15 @@ def make_run(contracts, funcs, name, rnd, small=24):
         data = bytearray(rnd.getrandbits(8) for _ in range(ty.size))
         mem.add(a, data, ty.write)
         mem.objects.setdefault(t, []).append(a)
+        buf = next(b for x, b, _ in mem.regions if x == a)
+        for at, (width, mx) in sorted(ty.lens.items()):  # a length, and the buffers that hold that many
+            n = rnd.randint(0, min(mx, small))
+            buf[at:at + width] = n.to_bytes(width, 'little')
+            for off, (_, scale, w) in sorted((o, b) for o, b in ty.bufs.items() if b[0] == at):
+                b = heap[0] + rnd.randrange(16)
+                heap[0] = b + scale * n + 0x1000
+                mem.add(b, bytes(rnd.getrandbits(8) for _ in range(scale * n)), w)
+                buf[off:off + 8] = b.to_bytes(8, 'little')
         for off, (u, null) in sorted(ty.ptrs.items()):
             if null and (depth >= 4 or rnd.random() < 0.25):
                 p = 0
@@ -1816,6 +1902,29 @@ class SoundnessTest(unittest.TestCase):
             kind = 1 if ch in set(b'aeiou') else 2 if ch in set(b' \t\n') else 3 if ch in set(b'012345') \
                 else 4 if ch in set(b'.,;') else 0
             self.assertEqual(rax & 0xFFFFFFFF, kind)
+        # fields.c: rdi (and rsi) point to records whose buffers the run built
+        def vec(p, at=8, width=8, scale=8, off=0, signed=True):
+            n, b = mem.read(p + at, width), mem.read(p + off, 8)
+            return [int.from_bytes(mem.read(b + scale * i, scale).to_bytes(scale, 'little'), 'little', signed=signed)
+                    for i in range(n)]
+        if name in ('vsum', 'vsum_ptr'):
+            self.assertEqual(rax, sum(vec(before[7])) & M64)
+        elif name == 'vlast':
+            v = vec(before[7])
+            self.assertEqual(rax, (v[-1] if v else -1) & M64)
+        elif name == 'vget':
+            v, i = vec(before[7]), ints['rsi']
+            self.assertEqual(rax, (v[i] if 0 <= i < len(v) else 0) & M64)
+        elif name == 'vclear':
+            self.assertEqual(vec(before[7]), [0] * len(vec(before[7])))
+        elif name == 'vdot':
+            a, b = vec(before[7]), vec(before[6])
+            self.assertEqual(rax, (sum(x * y for x, y in zip(a, b)) if len(a) == len(b) else 0) & M64)
+        elif name == 'vtwice':
+            v = vec(before[7])
+            self.assertEqual(rax, (sum(v) + (v[-1] if v else -1)) & M64)
+        elif name == 'bcount':
+            self.assertEqual(rax & 0xFFFFFFFF, vec(before[7], width=4, scale=1, signed=False).count(ints['rsi']))
         # fnptr.c
         if name == 'pick':
             self.assertEqual(rax, (2 * before[6] if before[7] else -before[6]) & M64)
@@ -1885,6 +1994,11 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('fp', tag, cmd, base=FP_BASE)
+
+    def test_lengths_in_fields_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('fields', tag, cmd)
 
     def test_jump_table_runs(self):
         for tag, cmd in configs().items():
