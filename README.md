@@ -1,5 +1,7 @@
 # mcv — certificate-based safety verification of x86-64 machine code
 
+[![tests](https://github.com/adilhtepe/assembly-checker-verifier/actions/workflows/tests.yml/badge.svg)](https://github.com/adilhtepe/assembly-checker-verifier/actions/workflows/tests.yml)
+
 `mcv` checks that compiled x86-64 functions are memory-safe and well-behaved,
 working on the machine code itself, so the compiler and assembler do not have
 to be trusted.
