@@ -16,7 +16,7 @@ from .domain import (loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
                      derived, dsym, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
-                     lo_ge, hi_le)
+                     lo_ge, hi_le, typed, meet_reg)
 from .x86 import REGS, RAX, RCX, RDX, RSP, RBP
 
 CALLEE_SAVED = (3, 5, 12, 13, 14, 15)
@@ -64,6 +64,17 @@ class Ctx:
             self.regions[r] = (Aff(sec.size), sec.writable)
             if sec.writable:
                 self.grants[r] = []
+        # Objects reached through typed pointers: '*T' is a region of T's size, which a pointer
+        # of that type points into; '?T' only a value (a maybe-null pointer), never accessed.
+        # layouts: region -> the 8-byte slots in it that hold pointers, ('fields', {offset:
+        # (type, may be null)}) or ('elem', type, may be null) for every slot of an array.
+        self.layouts = {}
+        for t in contract.types.values():
+            self.regions['*' + t.name] = (Aff(t.size), t.write)
+            self.layouts['*' + t.name] = ('fields', t.ptrs)
+        for r, (t, null) in contract.elems.items():
+            self.layouts[r] = ('elem', t, null)
+        self.names = set(self.regions) | {'?' + t for t in contract.types} | {STACK}  # what a value may point into
         for g, w in contract.globals.items():
             o = image.objects.get(g) if image is not None else None
             sec = next((x for x in self.data.values() if o and x.addr <= o[0] and o[0] + o[1] <= x.addr + x.size), None)
@@ -94,6 +105,8 @@ def initial_state(contract):
     env = dict(contract.entry_env)
     for name in contract.regions:
         regs[REGS.index(name)] = Val(name, exact(Aff(0)))
+    for name, (t, null) in contract.objs.items():
+        regs[REGS.index(name)] = Val(('?' if null else '*') + t, exact(Aff(0)))
     return State(regs, {}, env)
 
 
@@ -281,6 +294,9 @@ def set_reg(st, cx, r, v):
     f = st.flags
     if f is not None and (f[1] == r or f[3] == r):
         st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6])
+    for b, (cc, f) in list(st.bools.items()):  # (flags kept by setcc forget a register once it changes)
+        if f[1] == r or f[3] == r:
+            st.bools[b] = (cc, (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6]))
 
 
 def data_ptr(cx, addr):
@@ -312,6 +328,9 @@ def access(st, cx, a, size, write):
     if a.reg is None:
         cx.fail('memory access through a value that is not a known pointer')
         return 'bad'
+    if a.reg[0] == '?':
+        cx.fail('memory access through a pointer that may be null')
+        return 'bad'
     if i.lo is None or i.hi is None:
         cx.fail('memory access with unbounded offset into %s' % a.reg)
         return 'bad'
@@ -336,14 +355,44 @@ def access(st, cx, a, size, write):
     return 'region'
 
 
+def points_to(v, t, null):
+    """Is v certainly a pointer to an object of type t (or null, if null may be)?"""
+    if v.iv.st != 0 or v.iv.lo != Aff(0):
+        return False
+    return v.reg == '*' + t or (null and v.reg in (None, '?' + t))
+
+
 def granted(cx, reg, lo, end, write, env):
     """May [lo, end) of region reg be used (written, if write)? Only a writable data section asks."""
     g = cx.grants.get(reg)
     return g is None or any((w or not write) and leq(Aff(s), lo, env) and leq(end, Aff(e), env) for s, e, w in g)
 
 
+def ptr_slot(cx, a, size, env):
+    """What the access [a, a+size) does to the pointer slots of its region: None if it touches
+    none, (type, may be null) if it is exactly one whole slot, 'part' otherwise."""
+    lay = cx.layouts.get(a.reg)
+    if lay is None:
+        return None
+    i = a.iv
+    if lay[0] == 'elem':  # every 8-byte slot of the array: the access must be one, aligned
+        whole = size == 8 and (divisible(i.lo, 8, env) if i.st == 0 else i.st % 8 == 0 and divisible(i.an, 8, env))
+        return lay[1:] if whole else 'part'
+    lo, end = amin(i.lo, env), amax(i.hi, env) + size
+    hit = [o for o in lay[1] if o < end and o + 8 > lo]
+    if not hit:
+        return None
+    if len(hit) == 1 and size == 8 and i.st == 0 and i.lo == Aff(hit[0]):
+        return lay[1][hit[0]]
+    return 'part'
+
+
 def load(st, cx, a, size):
     kind = access(st, cx, a, size, False)
+    if kind == 'region':
+        s = ptr_slot(cx, a, size, st.env)
+        if isinstance(s, tuple):  # a pointer field holds what its type says
+            return Val(('?' if s[1] else '*') + s[0], exact(Aff(0)))
     if kind == 'stack' and a.iv.st == 0 and not a.iv.lo.t:
         slot = st.stack.get(a.iv.lo.c)
         if slot is not None and slot[0] == size:
@@ -361,6 +410,12 @@ def load(st, cx, a, size):
 
 def store(st, cx, a, size, v):
     kind = access(st, cx, a, size, True)
+    if kind == 'region':
+        s = ptr_slot(cx, a, size, st.env)
+        if s == 'part':
+            cx.fail('store over part of a pointer field')
+        elif s is not None and not points_to(v, *s):
+            cx.fail('store of a value that is not a pointer to %s%s into a pointer field' % (s[0], ' or null' * s[1]))
     if kind == 'bad':
         # (only reached when not strict: the analyzer goes on. A store aimed at another
         # region is taken to stay off the stack; the verifier will insist on the bounds.)
@@ -441,8 +496,10 @@ def hull(a, b, ea, eb):
     """A value covering a (which holds under env ea) and b (under eb)."""
     if a == b:
         return a
-    if a.reg != b.reg:
+    r = meet_reg(a.reg, b.reg)
+    if r is False:
         return TOP
+    a, b = Val(r, a.iv), Val(r, b.iv)
     x, y = a.iv, b.iv
 
     def bound(p, q, upper):
@@ -621,6 +678,8 @@ def refine(st, cx, cc):
         if st is not None:
             st.flags = f
         return st
+    if typed(va.reg) or typed(vb.reg):
+        return null_test(st, rel, w, ra, va, rb, vb)
     signed = not rel.endswith('u')
     rel = rel.rstrip('u')
     swap = rel in ('gt', 'ge')
@@ -710,6 +769,25 @@ def refine(st, cx, cc):
     return st
 
 
+def null_test(st, rel, w, ra, va, rb, vb):
+    """A typed pointer is compared: only whether it is null says anything (objects are never at
+    address 0); its base is not one fixed address, so nothing is learnt from an ordering."""
+    if w != 8 or rel not in ('eq', 'ne'):
+        return st
+    for x, r, y in ((va, ra, vb), (vb, rb, va)):
+        if typed(x.reg) and x.iv.st == 0 and x.iv.lo == Aff(0) and const_of(y) == 0:
+            if rel == 'eq':
+                if x.reg[0] == '*':
+                    return None
+                new = ZERO
+            else:
+                new = Val('*' + x.reg[1:], x.iv)
+            if r is not None:
+                st.regs[r] = new
+            return st
+    return st
+
+
 def _exclude(i, e, env):
     """i with the single value e removed, when e is an end point that is a member."""
     step = max(i.st, 1)
@@ -790,6 +868,9 @@ def check_args(st, cx, callee, sp):
         v = arg_value(st, callee, name)
         if not (v.reg is None and within(v.iv, lo, hi, env)):
             cx.fail('call: argument %s may violate the callee contract' % name)
+    for name, (t, null) in callee.objs.items():
+        if not points_to(st.regs[REGS.index(name)], t, null):
+            cx.fail('call: argument %s may not be a pointer to %s%s' % (name, t, ' or null' * null))
     for name, (size, writable) in callee.regions.items():
         p, need = st.regs[REGS.index(name)], Aff(size.c)
         for sym, k in size.t:  # upper bound of the callee's size in our terms
@@ -807,6 +888,16 @@ def check_args(st, cx, callee, sp):
             ok = amin(p.iv.lo, env) >= 0 and leq(p.iv.hi + need, rsize, env) and (rw or not writable) \
                 and granted(cx, p.reg, p.iv.lo, p.iv.hi + need, writable, env)
         else:
+            ok = False
+        # Pointer slots: the callee trusts those of an array it is given, and must not be able to
+        # put anything else into ours. So the layouts must agree where the callee sees slots, and
+        # where ours has slots it sees none, it may only read.
+        mine, theirs = cx.layouts.get(p.reg), callee.elems.get(name)
+        if ok and theirs is not None:
+            ok = mine is not None and mine[0] == 'elem' and mine[1] == theirs[0] and \
+                (mine[2] == theirs[1] if writable else theirs[1] or not mine[2]) and \
+                divisible(p.iv.lo, 8, env) and (p.iv.st == 0 or p.iv.st % 8 == 0 and divisible(p.iv.an, 8, env))
+        elif ok and mine is not None and writable:
             ok = False
         if not ok:
             cx.fail('call: pointer argument %s may violate the callee contract' % name)
@@ -979,8 +1070,8 @@ def step(ins, st, cx):
     if m == 'set':
         f = st.flags
         write(st, cx, ops[0], Val(None, rng(0, 1)), 1)
-        if f is not None and ops[0][0] == 'r':  # (the flags are kept without their registers: those may change)
-            st.bools[ops[0][1]] = (ins.cc, (f[0], None, f[2], None, f[4], f[5], f[6]))
+        if f is not None and ops[0][0] == 'r':  # (set_reg drops a register from them once it changes)
+            st.bools[ops[0][1]] = (ins.cc, f)
         return nxt
     cx.fail('instruction not allowed by the policy: %s' % m)
     return []

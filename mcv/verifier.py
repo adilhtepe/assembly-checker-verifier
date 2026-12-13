@@ -25,7 +25,7 @@ class Reject(Exception):
 
 
 def state_from_json(j, cx):
-    regions = set(cx.regions) | {STACK}
+    regions = cx.names
     if set(j['regs']) - set(REGS):
         raise ValueError('unknown register in certificate')
     regs = [val_from_json(j['regs'][n], SYMS, regions) if n in j['regs'] else TOP for n in REGS]

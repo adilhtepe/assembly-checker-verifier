@@ -1,0 +1,28 @@
+{"types": {
+  "node": {"size": 16, "write": true, "ptrs": {"8": {"to": "node", "null": true}}},
+  "pair": {"size": 16, "write": true, "ptrs": {"0": {"to": "node"}, "8": {"to": "node"}}},
+  "row":  {"size": 8, "write": true}
+ },
+ "functions": {
+  "ok_checked":     {"args": {"rdi": {"obj": "node", "null": true}}},
+  "bad_unchecked":  {"args": {"rdi": {"obj": "node", "null": true}}},
+  "ok_link":        {"args": {"rdi": {"obj": "node"}, "rsi": {"obj": "node"}}},
+  "bad_link_int":   {"args": {"rdi": {"obj": "node"}, "rsi": {"int": [-9223372036854775808, 9223372036854775807]}}},
+  "bad_link_part":  {"args": {"rdi": {"obj": "node"}}},
+  "bad_link_type":  {"args": {"rdi": {"obj": "node"}, "rsi": {"obj": "row"}}},
+  "ok_rows":        {"args": {"rdi": {"ptr": 32, "elem": {"to": "row"}}, "rsi": {"int": [-9223372036854775808, 9223372036854775807]}}},
+  "bad_rows_skew":  {"args": {"rdi": {"ptr": 32, "elem": {"to": "row"}}, "rsi": {"int": [-9223372036854775808, 9223372036854775807]}}},
+  "ok_pair_first":  {"args": {"rdi": {"obj": "pair"}}},
+  "bad_pair_null":  {"args": {"rdi": {"obj": "pair"}}},
+  "ok_read16":      {"args": {"rdi": {"ptr": 16}}, "frame": 0},
+  "ok_zero16":      {"args": {"rdi": {"ptr": 16, "write": true}}, "frame": 0},
+  "ok_sum_node":    {"args": {"rdi": {"obj": "node"}}, "frame": 0},
+  "bad_wipe_node":  {"args": {"rdi": {"obj": "node"}}, "frame": 0},
+  "ok_first_row":   {"args": {"rdi": {"ptr": 8, "elem": {"to": "row"}}}, "frame": 0},
+  "ok_pass_rows":   {"args": {"rdi": {"ptr": 16, "elem": {"to": "row"}}}, "frame": 0},
+  "bad_pass_bytes": {"args": {"rdi": {"ptr": 8}}, "frame": 0},
+  "bad_order":      {"args": {"rdi": {"obj": "node"}, "rsi": {"obj": "node"}, "rdx": {"int": [0, 4096]}}},
+  "bad_node_skew":  {"args": {"rdi": {"obj": "node"}}},
+  "ok_call_obj":    {"args": {"rdi": {"obj": "pair"}}},
+  "bad_call_obj":   {"args": {"rdi": {"obj": "pair"}, "rsi": {"int": [-9223372036854775808, 9223372036854775807]}}}
+ }}

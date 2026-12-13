@@ -12,33 +12,33 @@
     "semantic_hash": ""
   },
   "mcv/analyzer.py": {
-    "mtime": 1797170607.9600477,
-    "seen": 1797171372.3660212,
-    "ast_hash": "512946ac98e5a2e7242c567280315649",
+    "mtime": 1797171571.3980293,
+    "seen": 1797172529.370018,
+    "ast_hash": "7ebd0ea767a4c1d6069745385e025c5b",
     "semantic_hash": ""
   },
   "mcv/contract.py": {
-    "mtime": 1797170451.3329864,
-    "seen": 1797171372.3660243,
-    "ast_hash": "b9b9233520ce808837d9dae07e21f624",
+    "mtime": 1797171457.3980734,
+    "seen": 1797172529.3700223,
+    "ast_hash": "c886c28950c0ba8f00dd66e1fd4a1be5",
     "semantic_hash": ""
   },
   "mcv/domain.py": {
-    "mtime": 1797170486.1738899,
-    "seen": 1797171372.3660266,
-    "ast_hash": "29f5b76a1ae89511898c629a47fe79c0",
+    "mtime": 1797171571.3970294,
+    "seen": 1797172529.3700256,
+    "ast_hash": "762907a5d89728ee8329c747de130da7",
     "semantic_hash": ""
   },
   "mcv/semantics.py": {
-    "mtime": 1797170615.339239,
-    "seen": 1797171372.3660293,
-    "ast_hash": "626d336f535801953dc45442883a680c",
+    "mtime": 1797171700.4903767,
+    "seen": 1797172529.3700285,
+    "ast_hash": "5aea0232cb6a5f0598baecfe82c60af1",
     "semantic_hash": ""
   },
   "mcv/verifier.py": {
-    "mtime": 1797170607.9590476,
-    "seen": 1797171372.3660321,
-    "ast_hash": "c30c600e2f0e3f4ba6bbb93bd5bd98a0",
+    "mtime": 1797171600.5557854,
+    "seen": 1797172529.3700316,
+    "ast_hash": "064dbbf19ff95d887ed122099583e903",
     "semantic_hash": ""
   },
   "mcv/x86.py": {
@@ -48,15 +48,15 @@
     "semantic_hash": ""
   },
   "tests/common.py": {
-    "mtime": 1797169656.7743835,
-    "seen": 1797170340.5385125,
-    "ast_hash": "86beea0b76325bd7923a993971a736b0",
+    "mtime": 1797171777.9093843,
+    "seen": 1797172529.3700416,
+    "ast_hash": "1870403c01ba73f8495d03d443c48c7e",
     "semantic_hash": ""
   },
   "tests/emu.py": {
-    "mtime": 1797170625.095492,
-    "seen": 1797171372.3660426,
-    "ast_hash": "1e26b592bb2cc7ce7ccd8542ad47c143",
+    "mtime": 1797171630.0935514,
+    "seen": 1797172529.3700445,
+    "ast_hash": "60b75bfe01ddb0ecdfffb55827429c1f",
     "semantic_hash": ""
   },
   "tests/programs/bad.c": {
@@ -84,21 +84,21 @@
     "semantic_hash": ""
   },
   "tests/test_mcv.py": {
-    "mtime": 1797170815.998442,
-    "seen": 1797171372.3660924,
-    "ast_hash": "039261a2e98493ebbaf72dda39c66741",
+    "mtime": 1797172407.0316224,
+    "seen": 1797172529.3701146,
+    "ast_hash": "ed6e1c71ec29e20da76d047568de81db",
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1797170909.2568603,
-    "seen": 1797171372.366095,
-    "ast_hash": "29bbc01d2c09c74d7539fbcf4ad8e113",
+    "mtime": 1797172525.141663,
+    "seen": 1797172529.3701174,
+    "ast_hash": "81103d4a13443bc964df646a1276f01d",
     "semantic_hash": ""
   },
   "tests/mutants.py": {
-    "mtime": 1797170854.562442,
-    "seen": 1797171372.366045,
-    "ast_hash": "fa71d3e8225dac1369be9b16b7dbcfcf",
+    "mtime": 1797171848.3812115,
+    "seen": 1797172529.3700476,
+    "ast_hash": "0b72c25d92a8e710313b78f8ae3a534a",
     "semantic_hash": ""
   },
   "tests/test_fuzz.py": {
@@ -186,9 +186,9 @@
     "semantic_hash": ""
   },
   "tests/programs/data.json": {
-    "mtime": 1797170815.9874418,
-    "seen": 1797171372.3660526,
-    "ast_hash": "2894887d36d672b35cdb57b1c4302c11",
+    "mtime": 1797171512.6715066,
+    "seen": 1797172529.3700576,
+    "ast_hash": "c587f9b55715249404cc648ff51c4138",
     "semantic_hash": ""
   },
   "tests/programs/globals.c": {
@@ -201,6 +201,24 @@
     "mtime": 1797170569.8060584,
     "seen": 1797171372.3660603,
     "ast_hash": "626d507a98c4829425d05d90d8e2af08",
+    "semantic_hash": ""
+  },
+  "tests/programs/heap.c": {
+    "mtime": 1797171643.9579108,
+    "seen": 1797172529.3700795,
+    "ast_hash": "e069f7d2bb41bde4c255295dfa7ba270",
+    "semantic_hash": ""
+  },
+  "tests/programs/heap.json": {
+    "mtime": 1797171643.961911,
+    "seen": 1797172529.3700821,
+    "ast_hash": "f416d4514316ed85f097e87817b1798c",
+    "semantic_hash": ""
+  },
+  "tests/programs/ptrs.json": {
+    "mtime": 1797172407.0196223,
+    "seen": 1797172529.3701017,
+    "ast_hash": "6ca9d67416ec063993644b127427f885",
     "semantic_hash": ""
   }
 }

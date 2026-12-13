@@ -13,6 +13,9 @@ sym == r (mod m); '<=' maps to a tuple of expressions each known to be <= 0.
 Val(reg, iv) describes a 64-bit machine word w:
   reg is None : w == v (mod 2**64) for some integer v in iv
   reg == R    : w == base(R) + v (mod 2**64) for some integer v in iv
+  reg == '*T' : as above, base being the address of some object of type T (for
+                two such values, perhaps not the same one)
+  reg == '?T' : w == v, or as for '*T': a pointer to a T that may be null
 Interval(lo, hi, st, an): lo <= v <= hi, and v == an (mod st) when st > 1.
 A bound of None is infinite. st == 0 means the interval is the single value lo.
 """
@@ -497,6 +500,8 @@ def vadd(a, b):
 def vsub(a, b):
     if b.reg is None:
         return Val(a.reg, iv_add(a.iv, iv_neg(b.iv)))
+    if typed(b.reg):
+        return TOP
     if a.reg == b.reg:
         return Val(None, iv_add(a.iv, iv_neg(b.iv)))
     if a.reg is None and not b.reg.startswith('@'):  # number minus pointer: the region's base is the
@@ -534,7 +539,26 @@ def val_entails(a, b, env):
     """Every word described by a (under env) is described by b."""
     if is_top(b):
         return True
+    if b.reg is not None and b.reg[0] == '?' and a.reg in (None, '*' + b.reg[1:]):
+        return iv_entails(a.iv, b.iv, env)  # a number, or a pointer to a T, is a maybe-null pointer to a T
     return a.reg == b.reg and iv_entails(a.iv, b.iv, env)
+
+
+def typed(reg):
+    """Is reg a pointer to some object of a type ('*T'), or maybe null ('?T')? Such bases are not
+    one fixed address, so two pointers of the type are never compared or subtracted."""
+    return reg is not None and reg[0] in '*?'
+
+
+def meet_reg(r1, r2):
+    """The region describing values of regions r1 and r2 alike, if one does: numbers, pointers to
+    T and maybe-null pointers to T are all maybe-null pointers to T."""
+    if r1 == r2:
+        return r1
+    names = {r[1:] for r in (r1, r2) if typed(r)}
+    if len(names) == 1 and all(r is None or typed(r) for r in (r1, r2)):
+        return '?' + names.pop()
+    return False
 
 
 def tighter_hi(old, new, env):

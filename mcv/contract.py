@@ -14,6 +14,18 @@ symbols) the function may use through their addresses: it may write those marked
 "write" and read the others. Read-only data (constant tables, string literals) may
 be read anywhere within its section without being named.
 
+Memory may hold pointers. Top-level "types" declares records and which of their
+8-byte fields hold pointers, to what, and whether they may be null:
+
+  {"types": {"node": {"size": 16, "write": true, "ptrs": {"8": {"to": "node", "null": true}}}},
+   "functions": {"list_sum": {"args": {"rdi": {"obj": "node", "null": true}}}}}
+
+{"obj": T} says the register points to an object of type T (or is null, with
+"null": true); a region may be an array of such pointers: {"ptr": "8*rsi",
+"elem": {"to": T, "null": false}}. The caller promises that every pointer field
+reachable this way holds what its type says, and that no other granted region
+overlaps an object reached through a typed pointer. The function must keep it so.
+
 A C `int` or `unsigned` argument fills only the low 32 bits of its register; the
 ABI leaves the upper half undefined. {"int32": [lo, hi]} and {"uint32": [lo, hi]}
 promise only the low half, read as signed or unsigned. The argument is then the
@@ -21,6 +33,7 @@ derived symbol mod4294967296(rsi), or mod4294967296(rsi+2147483648) - 2**31 if i
 may be negative, and a region size that mentions rsi means that value.
 """
 import json
+import re
 import struct
 from .domain import parse_aff, dsym, Aff, FULL
 from .x86 import REGS
@@ -30,18 +43,63 @@ MAX_FRAME = 1 << 20
 NARROW = {'int32': (-(1 << 31), (1 << 31) - 1), 'uint32': (0, (1 << 32) - 1)}
 
 
+TYPE_NAME = re.compile(r'[a-z_][a-z0-9_]{0,40}')
+MAX_TYPE = 1 << 16
+
+
+class Type:
+    def __init__(self, name, spec, names):
+        if not TYPE_NAME.fullmatch(name) or not isinstance(spec, dict) or set(spec) - {'size', 'write', 'ptrs'}:
+            raise ValueError('bad type %r' % (name,))
+        self.name, self.size, self.write = name, spec.get('size'), spec.get('write', False)
+        if type(self.size) is not int or not 8 <= self.size <= MAX_TYPE or not isinstance(self.write, bool):
+            raise ValueError('type %s: bad size or write' % name)
+        ptrs = spec.get('ptrs', {})
+        if not isinstance(ptrs, dict):
+            raise ValueError('type %s: bad ptrs' % name)
+        self.ptrs = {}  # offset -> (type name, may be null)
+        for off, f in ptrs.items():
+            if not (isinstance(off, str) and off.isdigit() and 0 <= int(off) <= self.size - 8):
+                raise ValueError('type %s: bad field offset %r' % (name, off))
+            self.ptrs[int(off)] = pointee(f, names, 'type %s' % name)
+        offs = sorted(self.ptrs)
+        if any(b - a < 8 for a, b in zip(offs, offs[1:])):
+            raise ValueError('type %s: overlapping pointer fields' % name)
+
+
+def pointee(f, names, where):
+    """(type name, may be null) from {"to": T, "null": bool}."""
+    if not isinstance(f, dict) or set(f) - {'to', 'null'} or f.get('to') not in names \
+            or not isinstance(f.get('null', False), bool):
+        raise ValueError('%s: bad pointer %r' % (where, f))
+    return f['to'], f.get('null', False)
+
+
+def load_types(spec):
+    t = spec.get('types', {})
+    if not isinstance(t, dict):
+        raise ValueError('bad types')
+    return {n: Type(n, s, t) for n, s in t.items()}
+
+
 class Contract:
-    def __init__(self, name, spec):
+    def __init__(self, name, spec, types=None):
         self.name = name
+        self.types = types or {}
         self.regions, self.ints, self.narrow = {}, {}, {}
+        self.objs, self.elems = {}, {}  # register -> (type, may be null): an object; an array of pointers
         for reg, a in spec.get('args', {}).items():
             if reg not in ARG_REGS or not isinstance(a, dict):
                 raise ValueError('%s: bad argument %r' % (name, reg))
-            kinds = [k for k in ('int', 'int32', 'uint32', 'ptr') if k in a]
+            kinds = [k for k in ('int', 'int32', 'uint32', 'ptr', 'obj') if k in a]
             if len(kinds) != 1:
-                raise ValueError('%s: argument %s needs one of "int", "int32", "uint32" or "ptr"' % (name, reg))
+                raise ValueError('%s: argument %s needs one of "int", "int32", "uint32", "ptr" or "obj"' % (name, reg))
             kind = kinds[0]
-            if kind != 'ptr':
+            if kind == 'obj':
+                if set(a) - {'obj', 'null'}:
+                    raise ValueError('%s: bad argument %s' % (name, reg))
+                self.objs[reg] = pointee({'to': a['obj'], 'null': a.get('null', False)}, self.types, name)
+            elif kind != 'ptr':
                 r = a[kind]
                 bounds = NARROW.get(kind, FULL)
                 if not (isinstance(r, list) and len(r) == 2 and all(type(x) is int for x in r)
@@ -52,6 +110,10 @@ class Contract:
                     self.narrow[reg] = kind
             else:
                 self.regions[reg] = (parse_aff(a['ptr'], ARG_REGS), bool(a.get('write', False)))
+                if 'elem' in a:  # an array of pointers: every 8-byte slot holds one
+                    self.elems[reg] = pointee(a['elem'], self.types, name)
+                    if not self.regions[reg][0].divisible(8):
+                        raise ValueError('%s: an array of pointers must have a size divisible by 8' % name)
         for reg, (size, _) in self.regions.items():
             if any(s in self.regions for s, _ in size.t):
                 raise ValueError('%s: size of %s refers to a pointer' % (name, reg))
@@ -85,7 +147,8 @@ class Contract:
 def load_contracts(path):
     with open(path) as f:
         spec = json.load(f)
-    return {name: Contract(name, s) for name, s in spec['functions'].items()}
+    types = load_types(spec)
+    return {name: Contract(name, s, types) for name, s in spec['functions'].items()}
 
 
 class Function:

@@ -6,7 +6,7 @@ is inside the abstract value the verifier computed, and that no access leaves
 the memory the contract grants.
 """
 from math import gcd
-from mcv.domain import derived, srange, Aff, LOOP_SYMS
+from mcv.domain import derived, srange, Aff, Val, LOOP_SYMS
 from mcv.semantics import Ctx, initial_state, step, STACK
 from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, decode
 
@@ -218,9 +218,16 @@ def _eval(e, syms):
 
 
 def contains(v, word, bases, syms):
-    """Is the concrete 64-bit word a member of the abstract value v?"""
+    """Is the concrete 64-bit word a member of the abstract value v?
+
+    bases: region -> base address, or for a typed region ('*T', '?T') the list of every object
+    of the type that the run allocated (and 0 for '?T'): any of them will do.
+    """
     if v.reg is not None:
-        word = (word - bases[v.reg]) & M64
+        b = bases[v.reg]
+        if isinstance(b, list):
+            return any(contains(Val(None, v.iv), (word - x) & M64, bases, syms) for x in b)
+        word = (word - b) & M64
     lo = _eval(v.iv.lo, syms) if v.iv.lo is not None else None
     hi = _eval(v.iv.hi, syms) if v.iv.hi is not None else None
     if lo is None:
@@ -303,6 +310,9 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
     syms = Syms({REGS[i]: _sx(cpu.r[i], 8) for i in range(16)})
     bases = {r: cpu.r[REGS.index(r)] for r in contract.regions}
     bases.update({r: sec.addr for r, sec in cx.data.items()})
+    for t in contract.types:
+        objs = getattr(mem, 'objects', {}).get(t, [])
+        bases['*' + t], bases['?' + t] = objs, [0] + objs
     bases[STACK] = cpu.r[RSP]
     pc = fn.addr
     while True:

@@ -1,0 +1,15 @@
+{"types": {
+  "node": {"size": 16, "write": true, "ptrs": {"8": {"to": "node", "null": true}}},
+  "pair": {"size": 16, "write": true, "ptrs": {"0": {"to": "node"}, "8": {"to": "node"}}},
+  "row":  {"size": 8}
+ },
+ "functions": {
+  "list_sum":    {"args": {"rdi": {"obj": "node", "null": true}}},
+  "list_len":    {"args": {"rdi": {"obj": "node", "null": true}}},
+  "list_clear":  {"args": {"rdi": {"obj": "node", "null": true}}},
+  "first_bytes": {"args": {"rdi": {"ptr": "8*rsi", "elem": {"to": "row"}}, "rsi": {"int": [0, 1000000]}}},
+  "push":        {"args": {"rdi": {"obj": "node"}, "rsi": {"obj": "node"}}},
+  "second":      {"args": {"rdi": {"obj": "node"}}},
+  "swap_pair":   {"args": {"rdi": {"obj": "pair"}}},
+  "nth":         {"args": {"rdi": {"obj": "node", "null": true}, "rsi": {"int": [0, 1000000]}}}
+ }}

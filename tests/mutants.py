@@ -69,7 +69,7 @@ M = [
  ('semantics.py', "                st = refine(st, cx, item[1] ^ (rel == 'eq'))", "                st = refine(st, cx, item[1] ^ (rel != 'eq'))"),
  ('semantics.py', "            if rel == 'eq' or item[3]:", "            if True:"),
  ('semantics.py', '    st.regs[r] = v\n    st.bools.pop(r, None)', '    st.regs[r] = v'),
- ('semantics.py', "            st.bools[ops[0][1]] = (ins.cc, (f[0], None, f[2], None, f[4], f[5], f[6]))", "            st.bools[ops[0][1]] = (ins.cc, f)"),
+ ('semantics.py', '    st.regs[r] = v\n    st.bools.pop(r, None)\n', '    st.regs[r] = v\n'),
  ('domain.py', 'and v.iv.hi is None and v.iv.st <= 1', 'and v.iv.hi is None'),
  ('semantics.py', '            return Val(None, iv(Aff(0), Aff(m - 1), g, an))', '            return Val(None, iv(Aff(0), Aff(m - 1), m, an))'),
  ('semantics.py', '                if within(exact(e), 0, m - 1, env):\n                    return Val(None, exact(e))', '                if True:\n                    return Val(None, exact(e))'),
@@ -133,6 +133,23 @@ M = [
  ('semantics.py', '    check_ret(st, cx, callee)\n', '    pass\n'),
  ('contract.py', '            if flags & 2 and not flags & 0x404 and kind in (1, 8) and size:', '            if flags & 2 and kind in (1, 8) and size:'),
  ('contract.py', '                image.sections.append(Section(nm, addr, size, bool(flags & 1), data))', '                image.sections.append(Section(nm, addr, size, True, data))'),
+ # pointers kept in memory
+ ('semantics.py', '        whole = size == 8 and (divisible(i.lo, 8, env) if i.st == 0 else i.st % 8 == 0 and divisible(i.an, 8, env))', '        whole = size == 8'),
+ ('semantics.py', '    if len(hit) == 1 and size == 8 and i.st == 0 and i.lo == Aff(hit[0]):', '    if len(hit) == 1 and size == 8:'),
+ ('semantics.py', "    return v.reg == '*' + t or (null and v.reg in (None, '?' + t))", "    return v.reg == '*' + t or v.reg in (None, '?' + t)"),
+ ('semantics.py', "            if rel == 'eq':\n                if x.reg[0] == '*':", "            if rel == 'ne':\n                if x.reg[0] == '*':"),
+ ('semantics.py', "    if a.reg[0] == '?':\n        cx.fail('memory access through a pointer that may be null')", "    if False:\n        cx.fail('memory access through a pointer that may be null')"),
+ ('semantics.py', '        if not points_to(st.regs[REGS.index(name)], t, null):', '        if False:'),
+ ('semantics.py', '        elif ok and mine is not None and writable:\n            ok = False', '        elif ok and mine is not None and writable:\n            pass'),
+ ('semantics.py', '        if ok and theirs is not None:', '        if False:'),
+ ('semantics.py', '    if typed(va.reg) or typed(vb.reg):\n        return null_test(st, rel, w, ra, va, rb, vb)', '    if False:\n        return null_test(st, rel, w, ra, va, rb, vb)'),
+ ('semantics.py', '        elif s is not None and not points_to(v, *s):', '        elif False:'),
+ ('semantics.py', "        if s == 'part':\n            cx.fail('store over part of a pointer field')", "        if False:\n            cx.fail('store over part of a pointer field')"),
+ ('semantics.py', '        if f[1] == r or f[3] == r:\n            st.bools[b] =', '        if False:\n            st.bools[b] ='),
+ ('domain.py', "    if b.reg is not None and b.reg[0] == '?' and a.reg in (None, '*' + b.reg[1:]):", "    if b.reg is not None and b.reg[0] == '?' and (a.reg is None or typed(a.reg)):"),
+ ('domain.py', '    if len(names) == 1 and all(r is None or typed(r) for r in (r1, r2)):', '    if names and all(r is None or typed(r) for r in (r1, r2)):'),
+ ('domain.py', '    if typed(b.reg):\n        return TOP', '    if False:\n        return TOP'),
+ ('contract.py', '        if any(b - a < 8 for a, b in zip(offs, offs[1:])):', '        if any(b - a < 0 for a, b in zip(offs, offs[1:])):'),
 ]
 from concurrent.futures import ThreadPoolExecutor
 

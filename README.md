@@ -98,6 +98,12 @@ A contract is what the caller promises; it is the specification you trust.
   bits of the register, so only they are promised, read as signed or unsigned;
   the upper half may hold anything. A region size that mentions the register
   means that 32-bit value.
+- `obj` (with `"null": true` if it may be null): the register points to an
+  object of a record type declared under a top-level `"types"`, which says the
+  record's size, whether it may be written, and which of its 8-byte fields hold
+  pointers to what: `{"node": {"size": 16, "write": true, "ptrs": {"8": {"to":
+  "node", "null": true}}}}`. A `ptr` region may also be an array of such
+  pointers: `{"ptr": "8*rsi", "elem": {"to": "row"}}`.
 - `globals`: the data objects (ELF symbols) the function may use through
   their addresses, each readable, or writable with `"write": true`. Read-only
   sections (constant tables, string literals) may be read anywhere without
@@ -173,6 +179,18 @@ An access to a writable section must lie within one object the contract names,
 with its permission; read-only sections may be read anywhere, and a load at
 offsets the path knows yields the bytes the file holds there.
 
+Pointers kept in memory are typed. A pointer read from a pointer field (or
+received as an `obj` argument) points into `*T`, a region of `T`'s size that
+stands for *some* object of type `T`; a field that may be null gives `?T`,
+which must be compared with zero before it is used. Two `*T` pointers may be
+into different objects, so they are never subtracted, and an ordering between
+them teaches nothing; whether one is null does. A load of a whole pointer field
+yields its type; a store into one must store a pointer of that type, or zero
+where the field may be null, and a store over part of one is refused. A
+pointer into typed memory may be lent to a callee only if the callee cannot
+write integers over its pointer fields: as an `obj` of the same type, as an
+array of the same pointers, or as a read-only region.
+
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
@@ -190,6 +208,10 @@ invariant stored there. By induction every reachable state is covered.
   against the calling convention, so its verdict holds only if those functions
   verify too. `mcv verify` reports failure unless every function does.
 - Signal handlers respect the 128-byte red zone.
+- Every pointer field reachable from the arguments holds what its type says,
+  no object of a type is at address 0, and no other granted region or data
+  object overlaps an object reached through a typed pointer. (The verified
+  functions keep the first true; the others are for the caller.)
 - The program runs at the addresses it was linked for (or, for code that only
   uses `rip`-relative addresses, at any uniform shift of them), and its
   read-only sections are mapped read-only with the contents of the file.
@@ -198,7 +220,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 47 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 60 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -266,6 +288,18 @@ invariant stored there. By induction every reachable state is covered.
   one are rejected, whatever certificate accompanies them, and those that can
   be run fault. The exception verifies on its own but calls a function that
   does not, so the program as a whole is refused.
+- **Pointers in memory.** 8 more C functions (`tests/programs/heap.c`: lists
+  summed, counted, cleared and spliced, the n-th element, an array of row
+  pointers, a record of two non-null pointers) × the same 9 configurations: 67
+  of 72 verify, and are run on random heaps (lists of random length, null or
+  not, pointer arrays) and compared with the C source; the 5 others are clang's
+  `nth`, which keeps "not null" in a byte across a jump target.
+  `tests/programs/ptrs.s` adds pairs: a maybe-null pointer used unchecked, an
+  integer, a byte, a pointer of the wrong type or a null stored into a pointer
+  field and then followed, a pointer read from between two slots, a node lent
+  to a callee that writes over it, plain bytes passed as an array of pointers,
+  an integer passed as a record, 8 bytes read across two fields and taken for
+  a pointer, and two nodes ordered by address.
 - **Unsafe code is rejected.** 31 more functions (off-by-one loops, signed or 32-bit
   bounds checks, stale flags, return-address overwrite, hidden instructions
   reached by jumping into an immediate, bad calls, unrolled loops with a missing
@@ -279,7 +313,7 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. All 123 on the list do.
+least one test fail. All 139 on the list do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
 
@@ -289,9 +323,11 @@ wishful-certificate tests, the twins and the domain unit tests exist.
   vectors, no jump tables, no indirect calls. Compile with `-mgeneral-regs-only`.
 - **A minimum of two bounds is one of them.** `n = min(n, 32)` (a `cmov`) has
   two upper bounds, `n` and 32; an interval keeps one, preferring the relation.
-- **No pointers in memory.** A pointer loaded from a contract region is an
-  unknown number, so linked structures and `char **` cannot be verified. Spills
-  to the function's own stack are tracked.
+- **Pointers in memory have fixed sizes.** A pointer field leads to a record
+  of a fixed size; one whose size is another field (`struct vec { long *data;
+  u64 len; }`) cannot be described, since a field's contents are not named.
+  A test whose outcome is kept in a byte (`setne cl`) is forgotten at the next
+  jump target, which clang's code for `p ? p->val : -1` after a loop needs.
 - **Analyzer incompleteness.** Unrolled loops with a power-of-two step and a
   remainder loop, fills that first align the pointer, loops whose registers
   step by constants or are bounded by one that does, and such loops nested up

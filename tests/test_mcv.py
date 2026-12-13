@@ -5,6 +5,7 @@
   BadTest        unsafe code is rejected whatever certificate accompanies it
   HalfTest       32-bit (C int and unsigned) arguments, whose upper half is undefined
   DataTest       global data through rip-relative addresses, and tail calls
+  PtrTest        pointers kept in memory: typed objects, null checks, arrays of pointers
   HistoryTest    bugs that other sandboxing toolchains and verifiers have had are rejected
   TamperTest     corrupted or forged certificates never crash and never help unsafe code
   SoundnessTest  verified functions run in a concrete emulator in lockstep with the
@@ -156,6 +157,9 @@ class DecoderTest(unittest.TestCase):
         self.check_elf(build('hist', ['hist.s'], ['gcc']), must_decode=False)
         self.check_elf(build('half', ['half.s'], ['gcc']), must_decode=True)
         self.check_elf(build('data', ['data.s'], ['gcc']), must_decode=True)
+        self.check_elf(build('ptrs', ['ptrs.s'], ['gcc']), must_decode=True)
+        for tag, cmd in configs().items():
+            self.check_elf(build('heap-' + tag, ['heap.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('narrow-' + tag, ['narrow.c'], cmd), must_decode=True)
 
@@ -806,6 +810,20 @@ class GoodTest(unittest.TestCase):
                 total += 1
         self.assertGreater(total, 6)
 
+    def test_pointers_in_memory_are_verified(self):
+        """heap.c: linked lists walked, cleared and spliced, an array of row pointers, a record of
+        two non-null pointers."""
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('heap-' + tag, ['heap.c'], cmd), 'heap.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                if (tag, name) not in KNOWN_GAPS:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                    total += 1
+        self.assertGreater(total, 60)
+
     def test_empty_certificate_suffices_only_without_jumps(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
         verify_function(funcs['first'], contracts['first'], callees, {'points': {}})
@@ -971,6 +989,59 @@ class DataTest(PairTest):
         self.assertEqual(load(st, cx, Val('@.rodata', exact(Aff(perm + 2))), 1), vconst(7))
         self.assertEqual(load(st, cx, Val('@.rodata', iv(Aff(perm), Aff(perm + 7))), 1), Val(None, rng(0, 7)))
         self.assertEqual(load(st, cx, Val('@.rodata', exact(Aff(perm))), 2), vconst(3))
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class PtrTest(PairTest):
+    """ptrs.s: pairs for pointers kept in memory, under the types of ptrs.json."""
+    NEVER_FAULT = {'bad_wipe_node': 'zeroing next makes it null: only a function relying on the field would suffer'}
+
+    def setUp(self):
+        self.elf = build('ptrs', ['ptrs.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'ptrs.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 21)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name, text in (('bad_unchecked', 'may be null'), ('bad_link_int', 'not a pointer to node'),
+                           ('bad_link_part', 'part of a pointer field'), ('bad_link_type', 'not a pointer to node'),
+                           ('bad_rows_skew', 'not a known pointer'), ('bad_pair_null', 'not a pointer to node'),
+                           ('bad_wipe_node', 'pointer argument'), ('bad_pass_bytes', 'pointer argument'),
+                           ('bad_node_skew', 'not a known pointer'), ('bad_call_obj', 'may not be a pointer to pair')):
+            self.assertIn(text, results[name], name)
+
+    def test_types(self):
+        from mcv.contract import Contract, load_types
+        for bad in ({'node': {'size': 4}}, {'node': {'size': 16, 'ptrs': {'12': {'to': 'node'}}}},
+                    {'node': {'size': 16, 'ptrs': {'0': {'to': 'node'}, '4': {'to': 'node'}}}},
+                    {'node': {'size': 16, 'ptrs': {'8': {'to': 'leaf'}}}}, {'Node': {'size': 8}},
+                    {'node': {'size': 16, 'ptrs': {'8': {'to': 'node', 'null': 1}}}}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                load_types({'types': bad})
+        t = load_types({'types': {'row': {'size': 8}}})
+        for bad in ({'obj': 'leaf'}, {'obj': 'row', 'size': 8}, {'ptr': 12, 'elem': {'to': 'row'}}, {'ptr': 8, 'obj': 'row'}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                Contract('f', {'args': {'rdi': bad}}, t)
+
+    def test_typed_values(self):
+        """A number or a pointer to a T is a maybe-null pointer to a T; two pointers to a T need
+        not be into the same object, so they are neither subtracted nor ordered."""
+        from mcv.domain import Val, exact, Aff, ZERO, TOP, val_entails, meet_reg, vsub, vconst
+        p, q = Val('*node', exact(Aff(0))), Val('?node', exact(Aff(0)))
+        self.assertTrue(val_entails(p, q, {}) and val_entails(ZERO, q, {}))
+        self.assertFalse(val_entails(q, p, {}) or val_entails(Val('*row', exact(Aff(0))), q, {}))
+        self.assertEqual(meet_reg('*node', None), '?node')
+        self.assertIs(meet_reg('*node', '*row'), False)
+        self.assertIs(meet_reg('*node', 'rdi'), False)
+        self.assertEqual(vsub(p, p), TOP)
+        self.assertEqual(vsub(vconst(5), p), TOP)
+        self.assertEqual(vsub(p, vconst(8)), Val('*node', exact(Aff(-8))))
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
@@ -1298,13 +1369,43 @@ def make_run(contracts, funcs, name, rnd, small=24):
         # (a 32-bit argument: the upper half is whatever the caller left there)
         cpu.r[REGS.index(r)] = rnd.getrandbits(32) << 32 | (v & 0xFFFFFFFF) if r in c.narrow else v & M64
     bufs, base = {}, 0x10000000 + rnd.randrange(16)  # any alignment
+    heap, mem.objects = [0x30000000], {}
+
+    def new_obj(t, depth):
+        """A fresh object of type t whose pointer fields hold what the type says: nullable chains
+        end in null after a few links, a non-null field may close a cycle."""
+        ty = c.types[t]
+        a = heap[0] + rnd.randrange(8) * 8
+        heap[0] = a + ty.size + 0x1000                                  # unmapped gap after each
+        data = bytearray(rnd.getrandbits(8) for _ in range(ty.size))
+        mem.add(a, data, ty.write)
+        mem.objects.setdefault(t, []).append(a)
+        for off, (u, null) in sorted(ty.ptrs.items()):
+            if null and (depth >= 4 or rnd.random() < 0.25):
+                p = 0
+            elif depth >= 4 and mem.objects.get(u):
+                p = rnd.choice(mem.objects[u])
+            else:
+                p = new_obj(u, depth + 1)
+            buf = next(b for x, b, _ in mem.regions if x == a)
+            buf[off:off + 8] = p.to_bytes(8, 'little')
+        return a
+
     for r, (size, writable) in c.regions.items():
         n = size.c + sum(k * ints[s] for s, k in size.t)
-        data = bytes(rnd.getrandbits(8) for _ in range(n))
+        data = bytearray(rnd.getrandbits(8) for _ in range(n))
+        if r in c.elems:  # an array of pointers
+            t, null = c.elems[r]
+            for o in range(0, n - 7, 8):
+                p = 0 if null and rnd.random() < 0.25 else new_obj(t, 1)
+                data[o:o + 8] = p.to_bytes(8, 'little')
+        data = bytes(data)
         mem.add(base, data, writable)
         cpu.r[REGS.index(r)] = base
         bufs[r] = (base, data)
         base += 0x100000 + rnd.randrange(16)  # unmapped gap after every buffer
+    for r, (t, null) in c.objs.items():
+        cpu.r[REGS.index(r)] = 0 if null and rnd.random() < 0.2 else new_obj(t, 0)
     # Data: read-only sections whole; of the writable ones, the objects that the function and those
     # it calls are granted, with their contents (.bss is zero).
     image = funcs[name].image
@@ -1418,6 +1519,24 @@ class SoundnessTest(unittest.TestCase):
         elif name == 'pairs':
             a = words('rdi', 8)
             self.assertEqual(rax, sum(a[i] == a[j] for i in range(len(a)) for j in range(i + 1, len(a))))
+        # heap.c: walk the lists as built
+        def chain(p):
+            out = []
+            while p:
+                out.append(p)
+                p = mem.read(p + 8, 8)
+            return out
+        val = lambda p: mem.read(p, 8)
+        if name in ('list_sum', 'list_len'):
+            ps = chain(before[7])
+            self.assertEqual(rax, (sum(map(val, ps)) & M64) if name == 'list_sum' else len(ps))
+        elif name == 'list_clear':
+            self.assertTrue(all(val(p) == 0 for p in chain(before[7])))
+        elif name == 'push':
+            self.assertEqual(mem.read(before[7] + 8, 8), before[6])
+        elif name == 'nth':
+            ps = chain(before[7])
+            self.assertEqual(rax, val(ps[before[6]]) if before[6] < len(ps) else M64)
         # globals.c
         table = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
         if name == 'lookup':
@@ -1469,6 +1588,11 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('globals', tag, cmd)
+
+    def test_pointers_in_memory_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('heap', tag, cmd)
 
     def test_emulator_catches_real_violations(self):
         """Sanity check of the oracle: rejected functions do go wrong when run."""

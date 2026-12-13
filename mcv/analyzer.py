@@ -9,7 +9,7 @@ from a pool of candidate expressions harvested from comparisons.
 """
 from math import gcd
 from .domain import (Aff, Val, TOP, FULL, iv, exact, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible,
-                     derived, srange, leq, residue, constrain_le0, add_fact, val_subst, LOOP_SYMS, loop_syms)
+                     derived, srange, leq, residue, constrain_le0, add_fact, val_subst, LOOP_SYMS, loop_syms, meet_reg)
 from .semantics import State, Ctx, Violation, initial_state, step, _instantiate
 from .x86 import REGS, RSP, decode, Unsupported
 
@@ -92,8 +92,10 @@ def _known(env):
 def _join_val(a, b, eo, en, ej, mode, pool, unify=False):
     if a == b:
         return a
-    if a.reg != b.reg:
+    r = meet_reg(a.reg, b.reg)
+    if r is False:
         return TOP
+    a, b = Val(r, a.iv), Val(r, b.iv)
     x, y = a.iv, b.iv
     if unify and x.st == 0 and y.st == 0:
         # Two expressions, one of which also gives the other path's value once the

@@ -28,7 +28,8 @@ CONFIGS = {
 # false alarm, never a soundness problem), as (configuration, function).
 KNOWN_GAPS = {
     ('gcc-O3', 'ufill'),  # narrow.c: the word loop runs ((n - peel) >> 3) * 8 bytes; a quotient is not expressible
-}
+} | {(tag, 'nth') for tag in ('clang-O1', 'clang-O2', 'clang-Os', 'clang-O2-unroll', 'clang-O3')}
+# (heap.c: clang keeps "p is not null" in a byte, set before a join point; invariants hold no such bytes)
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')
 
