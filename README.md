@@ -59,13 +59,17 @@ For each function in the contract file, on every execution that starts in a
 state satisfying the contract:
 
 1. **Memory safety.** Every load and store lands inside a region the contract
-   grants (respecting read-only), or inside the function's own stack frame.
+   grants (respecting read-only), inside a global data object it names, inside
+   a read-only data section, or inside the function's own stack frame.
 2. **Stack discipline.** `rsp` is always a known offset from its entry value
    and stays inside the declared frame; nothing below the red zone is used; the
    return address is never read or written.
 3. **Control-flow integrity.** Only direct jumps inside the function, direct
    calls to functions whose contract is satisfied at the call site, and `ret`
-   with `rsp` and the callee-saved registers (`rbx rbp r12–r15`) restored.
+   with `rsp` and the callee-saved registers (`rbx rbp r12–r15`) restored. A
+   direct jump to another function's entry is a tail call: it is checked as a
+   call followed by `ret`, and may not pass on a pointer into the frame it
+   leaves.
 4. **Only allowed instructions execute.** Anything outside the decoded integer
    subset (SSE/AVX, `syscall`, segment overrides, indirect branches, `lock`,
    string ops, …) is rejected.
@@ -82,6 +86,7 @@ A contract is what the caller promises; it is the specification you trust.
   "sum":  {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [0, 1000000000]}}},
   "fill": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
   "isum": {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int32": [-2147483648, 2147483647]}}},
+  "bump": {"globals": {"counter": {"write": true}}},
   "pair": {"args": {"rdi": {"ptr": 16}}, "frame": 64, "ret": [0, 255]}
 }}
 ```
@@ -93,6 +98,11 @@ A contract is what the caller promises; it is the specification you trust.
   bits of the register, so only they are promised, read as signed or unsigned;
   the upper half may hold anything. A region size that mentions the register
   means that 32-bit value.
+- `globals`: the data objects (ELF symbols) the function may use through
+  their addresses, each readable, or writable with `"write": true`. Read-only
+  sections (constant tables, string literals) may be read anywhere without
+  being named, and what is read there is known: a table of small numbers bounds
+  the index it is used as.
 - `frame`: stack bytes below the entry `rsp` the function may use, callees
   included (default 256). Because a call needs the callee's frame to fit inside
   the caller's, recursion cannot be certified.
@@ -155,6 +165,14 @@ esi; jle`, both `mov eax, esi` and `movsxd rax, esi` yield the argument
 itself, and `lea eax, [rsi-1]` yields one less. A 32-bit comparison compares
 the low halves, read as signed or unsigned, whichever is known more tightly.
 
+Global data is reached through fixed addresses, usually `rip`-relative. Each
+data section of the ELF file is a region whose base is its linked address
+(`@.rodata`, `@.data`, `@.bss`), so `lea rax, [rip+buf]` is a pointer into
+`@.bss` at `buf`'s offset, and one just past an array stays in the same region.
+An access to a writable section must lie within one object the contract names,
+with its permission; read-only sections may be read anywhere, and a load at
+offsets the path knows yields the bytes the file holds there.
+
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
@@ -172,6 +190,9 @@ invariant stored there. By induction every reachable state is covered.
   against the calling convention, so its verdict holds only if those functions
   verify too. `mcv verify` reports failure unless every function does.
 - Signal handlers respect the 128-byte red zone.
+- The program runs at the addresses it was linked for (or, for code that only
+  uses `rip`-relative addresses, at any uniform shift of them), and its
+  read-only sections are mapped read-only with the contents of the file.
 - The trusted modules are correct. They are tested (below) but not formally
   proved or independently reviewed.
 
@@ -217,6 +238,16 @@ invariant stored there. By induction every reachable state is covered.
   `tests/programs/half.s` adds hand-written safe and unsafe pairs: an index
   compared in 32 bits but used with its upper half, an unsigned compared as
   signed, `n - 1` for `n = 0`, a sum checked in 32 bits but used in 64.
+- **Global data.** 7 more C functions (`tests/programs/globals.c`: a constant
+  table, a counter, a global array cleared and summed, a string literal copied,
+  a pointer to a global passed on, by a tail call at `-O2`) × the same 9
+  configurations: all 63 verify and are run, with only the granted objects
+  mapped. `tests/programs/data.s` adds pairs: an index bounded by a constant
+  permutation table against one holding an 8, a counter granted for writing
+  against one granted for reading, an object the contract does not name, one
+  element past a granted array, a write to `.rodata`, a read of code, and tail
+  calls with the stack not popped, a pointer into the frame being left, a
+  buffer too short for the callee, or a weaker promise about the result.
 - **Certified invariants are true.** While a verified function runs in the
   interpreter, every invariant of its certificate that execution passes is
   checked against the actual machine state, loop symbols included. The same is
@@ -255,8 +286,9 @@ wishful-certificate tests, the twins and the domain unit tests exist.
 ## Limits
 
 - **Instruction subset.** 64-bit integer code only: no floating point or
-  vectors, no `rip`-relative data (globals, string literals, jump tables), no
-  indirect calls. Compile with `-mgeneral-regs-only`.
+  vectors, no jump tables, no indirect calls. Compile with `-mgeneral-regs-only`.
+- **A minimum of two bounds is one of them.** `n = min(n, 32)` (a `cmov`) has
+  two upper bounds, `n` and 32; an interval keeps one, preferring the relation.
 - **No pointers in memory.** A pointer loaded from a contract region is an
   unknown number, so linked structures and `char **` cannot be verified. Spills
   to the function's own stack are tracked.

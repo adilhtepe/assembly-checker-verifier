@@ -46,13 +46,37 @@ class State:
 
 
 class Ctx:
-    def __init__(self, contract, callees, strict=True):
+    def __init__(self, contract, callees, strict=True, image=None, bounds=None):
         self.contract = contract
+        self.bounds = bounds             # [start, end) of the function's code, if known
         self.frame = contract.frame
-        self.regions = contract.own_regions  # name -> (size Aff in entry symbols, writable)
+        self.regions = dict(contract.own_regions)  # name -> (size Aff in entry symbols, writable)
         self.callees = callees           # address -> Contract
         self.strict = strict
         self.violations = []
+        # Data sections are regions too, at addresses fixed by the linker: '@.rodata' and so
+        # on. A read-only one may be read anywhere; in a writable one, only the objects the
+        # contract names may be used, each as it says.
+        self.data, self.grants = {}, {}  # region -> Section; region -> [(start, end, writable)]
+        for sec in (image.sections if image is not None else ()):
+            r = '@' + sec.name
+            self.data[r] = sec
+            self.regions[r] = (Aff(sec.size), sec.writable)
+            if sec.writable:
+                self.grants[r] = []
+        for g, w in contract.globals.items():
+            o = image.objects.get(g) if image is not None else None
+            sec = next((x for x in self.data.values() if o and x.addr <= o[0] and o[0] + o[1] <= x.addr + x.size), None)
+            if sec is None:
+                raise Violation('the contract names %s, which is not a data object of the file' % g)
+            if sec.writable:
+                self.grants['@' + sec.name].append((o[0] - sec.addr, o[0] + o[1] - sec.addr, w))
+            elif w:
+                raise Violation('the contract lets %s be written, but it is read-only' % g)
+
+    def outside(self, target):
+        """Does a jump to target leave the function? (Then it is a tail call.)"""
+        return self.bounds is not None and not self.bounds[0] <= target < self.bounds[1]
 
     def fail(self, msg):
         if self.strict:
@@ -259,12 +283,23 @@ def set_reg(st, cx, r, v):
         st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6])
 
 
-def ea(st, m):
+def data_ptr(cx, addr):
+    """The address as a pointer into a data section (one past its end included), or None."""
+    for x in (0, 1):  # (an address inside a section first, then one just past one's end)
+        for r, sec in cx.data.items():
+            if sec.addr <= addr < sec.addr + sec.size + x:
+                return Val(r, exact(Aff(addr - sec.addr)))
+    return None
+
+
+def ea(st, m, cx):
     _, base, idx, scale, disp, _ = m
-    if base == 'rip':
-        return TOP
-    v = vconst(disp)
-    if base is not None:
+    v = data_ptr(cx, disp) if base in (None, 'rip') else None  # a fixed address: perhaps of data
+    if v is None:
+        if base == 'rip':
+            return TOP
+        v = vconst(disp)
+    if base not in (None, 'rip'):
         v = vadd(v, st.regs[base])
     if idx is not None:
         v = vadd(v, vscale(st.regs[idx], scale))
@@ -295,14 +330,32 @@ def access(st, cx, a, size, write):
     if not leq(Aff(0), i.lo, env) or not leq(i.hi + size, rsize, env):
         cx.fail('access may be outside region %s' % a.reg)
         return 'bad'
+    if not granted(cx, a.reg, i.lo, i.hi + size, write, env):
+        cx.fail('access to %s outside the data objects the contract grants' % a.reg)
+        return 'bad'
     return 'region'
 
 
+def granted(cx, reg, lo, end, write, env):
+    """May [lo, end) of region reg be used (written, if write)? Only a writable data section asks."""
+    g = cx.grants.get(reg)
+    return g is None or any((w or not write) and leq(Aff(s), lo, env) and leq(end, Aff(e), env) for s, e, w in g)
+
+
 def load(st, cx, a, size):
-    if access(st, cx, a, size, False) == 'stack' and a.iv.st == 0 and not a.iv.lo.t:
+    kind = access(st, cx, a, size, False)
+    if kind == 'stack' and a.iv.st == 0 and not a.iv.lo.t:
         slot = st.stack.get(a.iv.lo.c)
         if slot is not None and slot[0] == size:
             return slot[1]
+    sec = cx.data.get(a.reg) if kind == 'region' else None
+    if sec is not None and not sec.writable and sec.data is not None:
+        # Read-only data does not change: what is there is what is read. (access has
+        # checked that every offset the pointer may have lies inside the section.)
+        lo, hi = amin(a.iv.lo, st.env), amax(a.iv.hi, st.env)
+        if hi - lo <= 4096:
+            vals = [int.from_bytes(sec.data[o:o + size], 'little') for o in range(lo, hi + 1)]
+            return vconst(vals[0]) if lo == hi else Val(None, rng(min(vals), max(vals)))
     return TOP
 
 
@@ -329,7 +382,7 @@ def read(st, cx, op):
     if op[0] == 'h':  # bits 8-15 of the register
         c = const_of(st.regs[op[1]])
         return vconst((c >> 8) & 0xFF) if c is not None else Val(None, rng(0, 255))
-    return load(st, cx, ea(st, op), op[5])
+    return load(st, cx, ea(st, op, cx), op[5])
 
 
 def write(st, cx, op, v, size):
@@ -344,7 +397,7 @@ def write(st, cx, op, v, size):
             r = TOP
         set_reg(st, cx, op[1], r)
     elif op[0] != 'r':
-        store(st, cx, ea(st, op), size, v)
+        store(st, cx, ea(st, op, cx), size, v)
     elif size >= 4:
         set_reg(st, cx, op[1], fit(v, size, st.env))
     else:  # upper bits are preserved: precise only if they are known zero
@@ -671,14 +724,19 @@ def _exclude(i, e, env):
 
 # ---------------------------------------------------------------- calls and returns
 
-def check_ret(st, cx):
+def check_ret(st, cx, tail=None):
+    """Checks for ret, or (tail: the callee's contract) for a tail call, whose return is the callee's."""
+    what = 'ret' if tail is None else 'tail call'
     if sp_off(st, cx) != 0:
-        cx.fail('ret with stack pointer not restored')
+        cx.fail('%s with stack pointer not restored' % what)
     for r in CALLEE_SAVED:
         if st.regs[r] != Val(None, exact(Aff.of(0, {REGS[r]: 1}))):
-            cx.fail('ret with callee-saved %s not restored' % REGS[r])
+            cx.fail('%s with callee-saved %s not restored' % (what, REGS[r]))
     ret = cx.contract.ret
-    if ret is not None and not (st.regs[RAX].reg is None and within(st.regs[RAX].iv, ret[0], ret[1], st.env)):
+    if tail is not None:
+        if ret is not None and not (tail.ret is not None and ret[0] <= tail.ret[0] and tail.ret[1] <= ret[1]):
+            cx.fail('tail call: the callee does not promise the declared return range')
+    elif ret is not None and not (st.regs[RAX].reg is None and within(st.regs[RAX].iv, ret[0], ret[1], st.env)):
         cx.fail('return value may be outside the declared range')
 
 
@@ -688,43 +746,29 @@ def arg_value(st, callee, name):
     return v if kind is None else fit(v, 4, st.env) if kind == 'uint32' else sext(v, 4, st.env)
 
 
+def tail_call(ins, st, cx):
+    """A jump to another function's entry: it returns to our caller, so it is checked as a call
+    followed by ret. The callee's frame takes the place of ours, so no pointer into ours may go along."""
+    callee = cx.callees.get(ins.target)
+    if callee is None:
+        cx.fail('jump out of the function to a target without a contract')
+        return
+    check_ret(st, cx, callee)
+    if callee.frame > cx.frame:
+        cx.fail('tail call would exceed the stack budget')
+    if sp_off(st, cx) == 0:
+        check_args(st, cx, callee, None)
+
+
 def do_call(ins, st, cx):
     callee = cx.callees.get(ins.target)
     sp = sp_off(st, cx)
     if callee is None:
         cx.fail('call to a target without a contract')
     elif sp is not None:
-        env = st.env
         if 8 - sp + callee.frame > cx.frame:
             cx.fail('call would exceed the stack budget')
-        for name, (lo, hi) in callee.ints.items():
-            v = arg_value(st, callee, name)
-            if not (v.reg is None and within(v.iv, lo, hi, env)):
-                cx.fail('call: argument %s may violate the callee contract' % name)
-        for name, (size, writable) in callee.regions.items():
-            p, need = st.regs[REGS.index(name)], Aff(size.c)
-            for sym, k in size.t:  # upper bound of the callee's size in our terms
-                u = arg_value(st, callee, sym)
-                b = u.iv.hi if k > 0 else u.iv.lo
-                if b is None or not signed_ok(u, 8, env):
-                    need = None
-                    break
-                need = need + b.scale(k)
-            ok = need is not None and p.iv.lo is not None and p.iv.hi is not None
-            if ok and p.reg == STACK:
-                ok = amin(p.iv.lo, env) >= sp and amax(p.iv.hi + need, env) <= 0
-            elif ok and p.reg in cx.regions:
-                rsize, rw = cx.regions[p.reg]
-                ok = amin(p.iv.lo, env) >= 0 and leq(p.iv.hi + need, rsize, env) and (rw or not writable)
-            else:
-                ok = False
-            if not ok:
-                cx.fail('call: pointer argument %s may violate the callee contract' % name)
-                st.stack.clear()
-            elif p.reg == STACK:
-                lo, hi = amin(p.iv.lo, env), amax(p.iv.hi + need, env)
-                for off in [o for o, (s, _) in st.stack.items() if o < hi and o + s > lo]:
-                    del st.stack[off]
+        check_args(st, cx, callee, sp)
     if sp is not None:
         for off in [o for o in st.stack if o < sp]:
             del st.stack[off]
@@ -738,6 +782,41 @@ def do_call(ins, st, cx):
     st.bools = {}
 
 
+def check_args(st, cx, callee, sp):
+    """Does st satisfy the callee's contract? sp: the stack offset, or None if no pointer
+    into the frame may be passed (a tail call)."""
+    env = st.env
+    for name, (lo, hi) in callee.ints.items():
+        v = arg_value(st, callee, name)
+        if not (v.reg is None and within(v.iv, lo, hi, env)):
+            cx.fail('call: argument %s may violate the callee contract' % name)
+    for name, (size, writable) in callee.regions.items():
+        p, need = st.regs[REGS.index(name)], Aff(size.c)
+        for sym, k in size.t:  # upper bound of the callee's size in our terms
+            u = arg_value(st, callee, sym)
+            b = u.iv.hi if k > 0 else u.iv.lo
+            if b is None or not signed_ok(u, 8, env):
+                need = None
+                break
+            need = need + b.scale(k)
+        ok = need is not None and p.iv.lo is not None and p.iv.hi is not None
+        if ok and p.reg == STACK:
+            ok = sp is not None and amin(p.iv.lo, env) >= sp and amax(p.iv.hi + need, env) <= 0
+        elif ok and p.reg in cx.regions:
+            rsize, rw = cx.regions[p.reg]
+            ok = amin(p.iv.lo, env) >= 0 and leq(p.iv.hi + need, rsize, env) and (rw or not writable) \
+                and granted(cx, p.reg, p.iv.lo, p.iv.hi + need, writable, env)
+        else:
+            ok = False
+        if not ok:
+            cx.fail('call: pointer argument %s may violate the callee contract' % name)
+            st.stack.clear()
+        elif p.reg == STACK:
+            lo, hi = amin(p.iv.lo, env), amax(p.iv.hi + need, env)
+            for off in [o for o, (s, _) in st.stack.items() if o < hi and o + s > lo]:
+                del st.stack[off]
+
+
 # ---------------------------------------------------------------- transfer function
 
 def step(ins, st, cx):
@@ -747,9 +826,16 @@ def step(ins, st, cx):
     if m in ('nop', 'endbr64'):
         return nxt
     if m == 'jmp':
+        if cx.outside(ins.target):
+            tail_call(ins, st, cx)
+            return []
         return [(ins.target, st)]
     if m == 'jcc':
         out = ((ins.target, refine(st.copy(), cx, ins.cc)), (None, refine(st, cx, ins.cc ^ 1)))
+        if cx.outside(ins.target):  # a conditional tail call
+            if out[0][1] is not None:
+                tail_call(ins, out[0][1], cx)
+            out = out[1:]
         return [(t, s) for t, s in out if s is not None]
     if m == 'ret':
         check_ret(st, cx)
@@ -763,7 +849,7 @@ def step(ins, st, cx):
         write(st, cx, ops[0], read(st, cx, ops[1]), w)
         return nxt
     if m == 'lea':
-        write(st, cx, ops[0], ea(st, ops[1]), w)
+        write(st, cx, ops[0], ea(st, ops[1], cx), w)
         return nxt
     if m in ('movzx', 'movsx', 'movsxd'):
         s = ops[1][5] if ops[1][0] == 'm' else ops[1][2]

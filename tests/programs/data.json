@@ -1,0 +1,22 @@
+{"functions": {
+ "ok_perm":          {"args": {"rdi": {"int": [-9223372036854775808, 9223372036854775807]}, "rsi": {"ptr": 64}}},
+ "bad_skew":         {"args": {"rdi": {"int": [-9223372036854775808, 9223372036854775807]}, "rsi": {"ptr": 64}}},
+ "ok_count":         {"globals": {"count": {"write": true}}},
+ "bad_count":        {"globals": {"count": {}}},
+ "bad_ungranted":    {"globals": {"count": {"write": true}, "hist": {"write": true}}},
+ "ok_hist":          {"args": {"rdi": {"int": [-9223372036854775808, 9223372036854775807]}}, "globals": {"hist": {"write": true}}},
+ "bad_hist":         {"args": {"rdi": {"int": [-9223372036854775808, 9223372036854775807]}}, "globals": {"hist": {"write": true}}},
+ "bad_rodata_write": {},
+ "bad_code_read":    {},
+ "ok_fill":          {"args": {"rdi": {"ptr": 64, "write": true}}, "frame": 0},
+ "ok_tail":          {"args": {"rdi": {"ptr": 64, "write": true}}, "frame": 0},
+ "bad_tail_frame":   {"args": {"rdi": {"ptr": 64, "write": true}}},
+ "bad_tail_stack":   {"frame": 128},
+ "ok_tail_cond":     {"args": {"rdi": {"ptr": 64, "write": true}, "rsi": {"int": [0, 1]}}, "frame": 0},
+ "bad_tail_short":   {"args": {"rdi": {"ptr": 56, "write": true}}, "frame": 0},
+ "ok_count_read":    {"globals": {"count": {"write": true}}},
+ "ok_small":         {"frame": 0, "ret": [0, 0]},
+ "ok_tail_ret":      {"frame": 0, "ret": [0, 7]},
+ "bad_tail_ret":     {"args": {"rdi": {"ptr": 64, "write": true}}, "frame": 0, "ret": [0, 7]},
+ "bad_tail_cond":    {"args": {"rdi": {"ptr": 56, "write": true}, "rsi": {"int": [0, 1]}}, "frame": 0}
+}}

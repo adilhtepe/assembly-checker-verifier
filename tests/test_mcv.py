@@ -4,6 +4,7 @@
   GoodTest       safe compiler output is certified and verified (completeness)
   BadTest        unsafe code is rejected whatever certificate accompanies it
   HalfTest       32-bit (C int and unsigned) arguments, whose upper half is undefined
+  DataTest       global data through rip-relative addresses, and tail calls
   HistoryTest    bugs that other sandboxing toolchains and verifiers have had are rejected
   TamperTest     corrupted or forged certificates never crash and never help unsafe code
   SoundnessTest  verified functions run in a concrete emulator in lockstep with the
@@ -39,7 +40,7 @@ def parsed(cert, contracts, funcs, callees):
     """A certificate as the verifier reads it: function address -> {address: (invariant, definitions)}."""
     from mcv.verifier import state_from_json
     from mcv.semantics import Ctx
-    return {funcs[n].addr: {funcs[n].addr + int(k): state_from_json(js, Ctx(contracts[n], callees))
+    return {funcs[n].addr: {funcs[n].addr + int(k): state_from_json(js, Ctx(contracts[n], callees, image=funcs[n].image))
                             for k, js in c['points'].items()}
             for n, c in cert['functions'].items()}
 
@@ -154,6 +155,7 @@ class DecoderTest(unittest.TestCase):
         self.check_elf(bad_elf(), must_decode=False)
         self.check_elf(build('hist', ['hist.s'], ['gcc']), must_decode=False)
         self.check_elf(build('half', ['half.s'], ['gcc']), must_decode=True)
+        self.check_elf(build('data', ['data.s'], ['gcc']), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('narrow-' + tag, ['narrow.c'], cmd), must_decode=True)
 
@@ -782,6 +784,19 @@ class GoodTest(unittest.TestCase):
                     total += 1
         self.assertGreater(total, 8)
 
+    def test_global_data_is_verified(self):
+        """globals.c: a constant table, a counter, a global array, a string literal, a pointer to a
+        global passed on (by a tail call, at -O2), each through rip-relative addresses."""
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('globals-' + tag, ['globals.c'], cmd), 'globals.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                total += 1
+        self.assertGreater(total, 6)
+
     def test_empty_certificate_suffices_only_without_jumps(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
         verify_function(funcs['first'], contracts['first'], callees, {'points': {}})
@@ -805,6 +820,8 @@ class GoodTest(unittest.TestCase):
 @unittest.skipUnless(have('gcc'), 'needs gcc')
 class PairTest(unittest.TestCase):
     """extra.s: hand-written safe functions next to near-identical unsafe ones."""
+
+    NEVER_FAULT = {}  # unsafe functions the emulator cannot catch, with the reason
 
     def setUp(self):
         self.elf = build('extra', ['extra.s'], ['gcc'])
@@ -836,7 +853,7 @@ class PairTest(unittest.TestCase):
                     faults += 1
             if name.startswith('ok_'):
                 self.assertEqual(faults, 0, name)
-            else:
+            elif name not in self.NEVER_FAULT:
                 self.assertGreater(faults, 0, '%s never went wrong in 60 runs' % name)
 
 
@@ -896,6 +913,52 @@ class HalfTest(PairTest):
         tight[funcs['at'].addr] = Contract('at', {'args': {'rdi': {'ptr': 16}, 'rsi': {'int32': [0, 1]}}, 'frame': 0})
         with self.assertRaises(Reject):
             verify_function(funcs['both'], contracts['both'], tight, analyze(funcs['both'], contracts['both'], tight)[0])
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class DataTest(PairTest):
+    """data.s: pairs for global data (read-only tables, granted objects) and for tail calls."""
+    NEVER_FAULT = {'bad_tail_stack': 'the frame it passes on is dead after the jump, but still mapped',
+                   'bad_tail_ret': 'it breaks a promise about its result, not about memory'}
+
+    def setUp(self):
+        self.elf = build('data', ['data.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'data.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 20)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name, text in (('bad_count', 'outside the data objects'), ('bad_ungranted', 'outside the data objects'),
+                           ('bad_rodata_write', 'read-only'), ('bad_code_read', 'not a known pointer'),
+                           ('bad_tail_frame', 'stack pointer not restored'), ('bad_tail_stack', 'pointer argument'),
+                           ('bad_tail_ret', 'return range'), ('bad_tail_cond', 'pointer argument')):
+            self.assertIn(text, results[name], name)
+
+    def test_contracts_must_fit_the_file(self):
+        from mcv.contract import Contract
+        for g in ({'nosuch': {}}, {'perm': {'write': True}}, {'ok_perm': {}}):
+            c = Contract('ok_count', {'globals': g})
+            with self.assertRaises(Reject, msg=str(g)):
+                verify_function(self.funcs['ok_count'], c, self.callees, {'points': {}})
+        with self.assertRaises(ValueError):
+            Contract('f', {'globals': {'count': {'write': 1}}})
+
+    def test_read_only_data_is_read(self):
+        """A load from read-only data at known offsets gives what is there."""
+        from mcv.semantics import Ctx, initial_state, load, Val
+        from mcv.domain import iv, exact, Aff, rng, vconst
+        from mcv.contract import Contract
+        cx = Ctx(Contract('f', {}), {}, image=self.funcs['ok_perm'].image)
+        st, perm = initial_state(cx.contract), self.funcs['ok_perm'].image.objects['perm'][0] - cx.data['@.rodata'].addr
+        self.assertEqual(load(st, cx, Val('@.rodata', exact(Aff(perm + 2))), 1), vconst(7))
+        self.assertEqual(load(st, cx, Val('@.rodata', iv(Aff(perm), Aff(perm + 7))), 1), Val(None, rng(0, 7)))
+        self.assertEqual(load(st, cx, Val('@.rodata', exact(Aff(perm))), 2), vconst(3))
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
@@ -1193,6 +1256,27 @@ class TamperTest(unittest.TestCase):
 
 # ------------------------------------------------------------------ dynamic cross-check
 
+def reaches(funcs, name):
+    """The functions that name calls or jumps to, directly or through others, and itself."""
+    by_addr = {f.addr: n for n, f in funcs.items()}
+    out, todo = set(), [name]
+    while todo:
+        n = todo.pop()
+        if n in out:
+            continue
+        out.add(n)
+        fn, off = funcs[n], 0
+        while off < len(fn.code):
+            try:
+                i = decode(fn.code, off, fn.addr + off)
+            except Unsupported:
+                break
+            if i.mnem in ('call', 'jmp', 'jcc') and i.target in by_addr:
+                todo.append(by_addr[i.target])
+            off += i.size
+    return out
+
+
 def make_run(contracts, funcs, name, rnd, small=24):
     """Random concrete entry state satisfying the contract. Returns (cpu, mem, buffers, ints)."""
     c = contracts[name]
@@ -1209,6 +1293,21 @@ def make_run(contracts, funcs, name, rnd, small=24):
         cpu.r[REGS.index(r)] = base
         bufs[r] = (base, data)
         base += 0x100000 + rnd.randrange(16)  # unmapped gap after every buffer
+    # Data: read-only sections whole; of the writable ones, the objects that the function and those
+    # it calls are granted, with their contents (.bss is zero).
+    image = funcs[name].image
+    used = [contracts[n] for n in reaches(funcs, name) if n in contracts]
+    named = {g for cc in used for g in cc.globals}
+    granted = {g: any(cc.globals.get(g, False) for cc in used) for g in named}  # name -> writable
+    for sec in image.sections:
+        if not sec.writable:
+            mem.add(sec.addr, sec.data or bytes(sec.size), False)
+            continue
+        for g, w in sorted(granted.items()):
+            a, size = image.objects.get(g, (None, 0))
+            if a is not None and sec.addr <= a < sec.addr + sec.size:
+                o = a - sec.addr
+                mem.add(a, sec.data[o:o + size] if sec.data else bytes(size), w)
     top = 0x7fff0000
     mem.add(top - c.frame, bytes(c.frame) + SENTINEL.to_bytes(8, 'little'), True)  # exactly the frame + return address
     cpu.r[RSP] = top
@@ -1307,6 +1406,14 @@ class SoundnessTest(unittest.TestCase):
         elif name == 'pairs':
             a = words('rdi', 8)
             self.assertEqual(rax, sum(a[i] == a[j] for i in range(len(a)) for j in range(i + 1, len(a))))
+        # globals.c
+        table = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
+        if name == 'lookup':
+            self.assertEqual(rax, table[before[7]] if before[7] < 16 else M64)
+        elif name == 'greet':
+            self.assertEqual(bytes(mem.regions[0][1]), b'hello\0')
+        elif name == 'sum_buf':
+            self.assertEqual(rax, 0)  # buf is in .bss
         # narrow.c: int results fill only eax
         n = ints.get('rsi')
         if name == 'isum':
@@ -1345,6 +1452,11 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('narrow', tag, cmd)
+
+    def test_global_data_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('globals', tag, cmd)
 
     def test_emulator_catches_real_violations(self):
         """Sanity check of the oracle: rejected functions do go wrong when run."""

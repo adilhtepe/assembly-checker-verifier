@@ -9,6 +9,11 @@ TRUSTED. A contract states what the caller guarantees at entry:
       "ret":   [0, 255]     # optional promise about rax
   }}}
 
+"globals": {"counter": {"write": true}, "table": {}} names the data objects (ELF
+symbols) the function may use through their addresses: it may write those marked
+"write" and read the others. Read-only data (constant tables, string literals) may
+be read anywhere within its section without being named.
+
 A C `int` or `unsigned` argument fills only the low 32 bits of its register; the
 ABI leaves the upper half undefined. {"int32": [lo, hi]} and {"uint32": [lo, hi]}
 promise only the low half, read as signed or unsigned. The argument is then the
@@ -66,6 +71,11 @@ class Contract:
         self.frame = spec.get('frame', 256)
         if not (isinstance(self.frame, int) and 0 <= self.frame <= MAX_FRAME):
             raise ValueError('%s: bad frame' % name)
+        g = spec.get('globals', {})
+        if not isinstance(g, dict) or not all(isinstance(k, str) and isinstance(v, dict) and set(v) <= {'write'}
+                                              and isinstance(v.get('write', False), bool) for k, v in g.items()):
+            raise ValueError('%s: bad globals' % name)
+        self.globals = {k: v.get('write', False) for k, v in g.items()}
         ret = spec.get('ret')
         self.ret = tuple(ret) if ret is not None else None
         if ret is not None and not (len(ret) == 2 and FULL[0] <= ret[0] <= ret[1] <= FULL[1]):
@@ -79,12 +89,30 @@ def load_contracts(path):
 
 
 class Function:
-    def __init__(self, name, addr, code):
+    def __init__(self, name, addr, code, image=None):
         self.name, self.addr, self.code = name, addr, code
+        self.image = image or Image()  # the data of the file it was loaded from
+
+
+class Section:
+    """A data section as linked: what lies at [addr, addr + size). data is None for .bss."""
+
+    def __init__(self, name, addr, size, writable, data):
+        self.name, self.addr, self.size, self.writable, self.data = name, addr, size, writable, data
+
+
+class Image:
+    def __init__(self, sections=(), objects=None):
+        self.sections = list(sections)  # allocated, non-executable, non-TLS sections
+        self.objects = objects or {}    # data symbol -> (address, size); names defined twice are left out
 
 
 def load_elf(path):
-    """Functions (STT_FUNC symbols with a size) of a linked ELF64 x86-64 file, by name."""
+    """Functions (STT_FUNC symbols with a size) of a linked ELF64 x86-64 file, by name.
+
+    Each carries the file's Image: its data sections, with contents, and data symbols.
+    (A relocatable file has no addresses yet: its image is empty.)
+    """
     with open(path, 'rb') as f:
         d = f.read()
     if d[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', d, 18)[0] != 62:
@@ -93,13 +121,33 @@ def load_elf(path):
     shoff, = struct.unpack_from('<Q', d, 0x28)
     shentsize, shnum = struct.unpack_from('<HH', d, 0x3A)
     secs = [struct.unpack_from('<IIQQQQIIQQ', d, shoff + i * shentsize) for i in range(shnum)]
-    funcs = {}
+    shstr = secs[struct.unpack_from('<H', d, 0x3E)[0]][4]
+    image = Image()
+    if etype != 1:
+        for sec in secs:
+            kind, flags, addr, off, size = sec[1], sec[2], sec[3], sec[4], sec[5]
+            # SHF_ALLOC, not SHF_EXECINSTR or SHF_TLS; PROGBITS or NOBITS
+            if flags & 2 and not flags & 0x404 and kind in (1, 8) and size:
+                nm = d[shstr + sec[0]:d.index(b'\0', shstr + sec[0])].decode()
+                data = d[off:off + size] if kind == 1 else None
+                if data is not None and len(data) != size:
+                    raise ValueError('section outside the file')
+                image.sections.append(Section(nm, addr, size, bool(flags & 1), data))
+        spans = sorted((x.addr, x.addr + x.size) for x in image.sections)
+        if any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+            raise ValueError('overlapping data sections')
+    funcs, seen = {}, set()
     for sec in secs:
         if sec[1] != 2:  # SHT_SYMTAB
             continue
         stroff = secs[sec[6]][4]
         for o in range(sec[4], sec[4] + sec[5], 24):
             name, info, _, shndx, value, size = struct.unpack_from('<IBBHQQ', d, o)
+            if info & 15 == 1 and size and 0 < shndx < shnum and etype != 1:  # STT_OBJECT
+                nm = d[stroff + name:d.index(b'\0', stroff + name)].decode()
+                image.objects.pop(nm, None) if nm in seen else image.objects.__setitem__(nm, (value, size))
+                seen.add(nm)
+                continue
             if info & 15 != 2 or size == 0 or not 0 < shndx < shnum:
                 continue
             s = secs[shndx]
@@ -109,5 +157,5 @@ def load_elf(path):
             if not s[4] <= start <= start + size <= s[4] + s[5]:
                 raise ValueError('symbol outside its section')
             nm = d[stroff + name:d.index(b'\0', stroff + name)].decode()
-            funcs[nm] = Function(nm, value, d[start:start + size])
+            funcs[nm] = Function(nm, value, d[start:start + size], image)
     return funcs

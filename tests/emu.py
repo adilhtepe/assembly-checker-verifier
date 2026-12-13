@@ -298,9 +298,11 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
     # Lenient mode: following one concrete path with constants instead of the certified
     # loop invariants can be less precise than the verifier, so a policy check that
     # cannot be proved here is not an error. Memory safety is checked concretely by Mem.
-    cx, st = Ctx(contract, contracts, strict=False), initial_state(contract)
+    cx = Ctx(contract, contracts, strict=False, image=fn.image, bounds=(fn.addr, fn.addr + len(fn.code)))
+    st = initial_state(contract)
     syms = Syms({REGS[i]: _sx(cpu.r[i], 8) for i in range(16)})
     bases = {r: cpu.r[REGS.index(r)] for r in contract.regions}
+    bases.update({r: sec.addr for r, sec in cx.data.items()})
     bases[STACK] = cpu.r[RSP]
     pc = fn.addr
     while True:
@@ -312,6 +314,9 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
         want = ins.target if ins.mnem == 'jmp' or (ins.mnem == 'jcc' and cpu.cond(ins.cc)) else None
         npc = execute(ins, cpu, mem)
         if ins.mnem == 'ret':
+            return
+        if want is not None and cx.outside(want):  # a tail call: the callee returns to our caller
+            run_checked(funcs, contracts, want, cpu, mem, steps, points)
             return
         if ins.mnem == 'call':
             run_checked(funcs, contracts, npc, cpu, mem, steps, points)

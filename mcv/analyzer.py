@@ -10,7 +10,7 @@ from a pool of candidate expressions harvested from comparisons.
 from math import gcd
 from .domain import (Aff, Val, TOP, FULL, iv, exact, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible,
                      derived, srange, leq, residue, constrain_le0, add_fact, val_subst, LOOP_SYMS, loop_syms)
-from .semantics import State, Ctx, initial_state, step, _instantiate
+from .semantics import State, Ctx, Violation, initial_state, step, _instantiate
 from .x86 import REGS, RSP, decode, Unsupported
 
 DELTAS = (-16, -8, -4, -2, -1, 0, 1, 2, 4, 8, 16)
@@ -459,7 +459,10 @@ def _propose(sym, base, body, incoming, around):
 
 def analyze(fn, contract, callees, max_rounds=2000):
     """Returns (certificate, notes). The certificate may or may not verify."""
-    cx = Ctx(contract, callees, strict=False)
+    try:
+        cx = Ctx(contract, callees, strict=False, image=fn.image, bounds=(fn.addr, fn.addr + len(fn.code)))
+    except Violation as e:  # the contract does not fit the file: nothing to certify
+        return {'points': {}}, {'error': str(e)}
     lo, hi = fn.addr, fn.addr + len(fn.code)
     cache = {}
 
@@ -478,7 +481,7 @@ def analyze(fn, contract, callees, max_rounds=2000):
         while pc not in seen and insn(pc) is not None:
             seen.add(pc)
             i = insn(pc)
-            if i.mnem in ('jmp', 'jcc'):
+            if i.mnem in ('jmp', 'jcc') and lo <= i.target < hi:  # (a jump out is a tail call)
                 targets.add(i.target)
                 todo.append(i.target)
             if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
@@ -491,7 +494,7 @@ def analyze(fn, contract, callees, max_rounds=2000):
         out, pc = [], p
         while insn(pc) is not None:
             i = insn(pc)
-            if i.mnem in ('jmp', 'jcc'):
+            if i.mnem in ('jmp', 'jcc') and lo <= i.target < hi:
                 out.append(i.target)
             if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
                 break

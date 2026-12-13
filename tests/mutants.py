@@ -40,7 +40,7 @@ M = [
  ('domain.py', '    return (0, d[1] - 1) if d else FULL', '    return (0, d[1] - 2) if d else FULL'),
  ('domain.py', '    if not (lo_ge(a.lo, b.lo, env) and hi_le(a.hi, b.hi, env)):\n        return False', '    if not hi_le(a.hi, b.hi, env):\n        return False'),
  ('semantics.py', '        if not val_entails(s.regs[r], i.regs[r], s.env):', '        if r != 4 and not val_entails(s.regs[r], i.regs[r], s.env):'),
- ('semantics.py', '            return slot[1]\n    return TOP', '            return slot[1]\n    return ZERO'),
+ ('semantics.py', '            return vconst(vals[0]) if lo == hi else Val(None, rng(min(vals), max(vals)))\n    return TOP', '            return vconst(vals[0]) if lo == hi else Val(None, rng(min(vals), max(vals)))\n    return ZERO'),
  ('semantics.py', '            name = dsym(e, m)  # e mod m: the low bits of the machine word', '            name = dsym(e + 1, m)  # e mod m: the low bits of the machine word'),
  ('domain.py', '            c += k * r[0]', '            c += r[0]'),
  ('domain.py', '            c += k * d[0].c\n            work.extend((s2, k * k2) for s2, k2 in d[0].t)\n    for s, k in terms.items():', '            c += k * d[0].c\n            work.extend((s2, k2) for s2, k2 in d[0].t)\n    for s, k in terms.items():'),
@@ -118,6 +118,22 @@ M = [
  ('semantics.py', '            if c is not None and x.reg is None and x.iv.lo is not None and 0 < c % (1 << (8 * w)) < 1 << 32:\n                c %= 1 << (8 * w)\n                k = 1 << c.bit_length()', '            if c is not None and x.reg is None and x.iv.lo is not None and 0 < c % (1 << (8 * w)) < 1 << 32:\n                c %= 1 << (8 * w)\n                k = 1 << (c.bit_length() - 1)'),
  ('contract.py', "                off = 0 if lo >= 0 else 1 << 31", "                off = 0"),
  ('semantics.py', "    for name in contract.ints:  # (a 32-bit argument", "    for name in ():  # (a 32-bit argument"),
+ # global data and tail calls
+ ('semantics.py', '            if sec.addr <= addr < sec.addr + sec.size + x:', '            if sec.addr <= addr < sec.addr + sec.size + x + 8:'),
+ ('semantics.py', '    return g is None or any((w or not write) and leq(Aff(s), lo, env) and leq(end, Aff(e), env) for s, e, w in g)', '    return g is None or any((w or not write) and leq(Aff(s), lo, env) and leq(end, Aff(e + 8), env) for s, e, w in g)'),
+ ('semantics.py', '    return g is None or any((w or not write) and leq(Aff(s), lo, env) and leq(end, Aff(e), env) for s, e, w in g)', '    return g is None or any(leq(Aff(s), lo, env) and leq(end, Aff(e), env) for s, e, w in g)'),
+ ('semantics.py', "            vals = [int.from_bytes(sec.data[o:o + size], 'little') for o in range(lo, hi + 1)]", "            vals = [int.from_bytes(sec.data[o + 1:o + 1 + size], 'little') for o in range(lo, hi + 1)]"),
+ ('semantics.py', '    if sec is not None and not sec.writable and sec.data is not None:', '    if sec is not None and sec.data is not None:'),
+ ('semantics.py', "                self.grants['@' + sec.name].append((o[0] - sec.addr, o[0] + o[1] - sec.addr, w))", "                self.grants['@' + sec.name].append((0, sec.size, w))"),
+ ('semantics.py', "            elif w:\n                raise Violation('the contract lets %s be written, but it is read-only' % g)", '            elif w:\n                pass'),
+ ('semantics.py', "    if callee.frame > cx.frame:\n        cx.fail('tail call would exceed the stack budget')", "    if False:\n        cx.fail('tail call would exceed the stack budget')"),
+ ('semantics.py', '        check_args(st, cx, callee, None)', '        check_args(st, cx, callee, 0)'),
+ ('semantics.py', '        if ret is not None and not (tail.ret is not None and ret[0] <= tail.ret[0] and tail.ret[1] <= ret[1]):', '        if False:'),
+ ('semantics.py', '            if out[0][1] is not None:\n                tail_call(ins, out[0][1], cx)', '            if False:\n                tail_call(ins, out[0][1], cx)'),
+ ('semantics.py', '    check_ret(st, cx, callee)\n', '    pass\n'),
+ ('domain.py', "    if a.reg is None and not b.reg.startswith('@'):", '    if a.reg is None:'),
+ ('contract.py', '            if flags & 2 and not flags & 0x404 and kind in (1, 8) and size:', '            if flags & 2 and kind in (1, 8) and size:'),
+ ('contract.py', '                image.sections.append(Section(nm, addr, size, bool(flags & 1), data))', '                image.sections.append(Section(nm, addr, size, True, data))'),
 ]
 from concurrent.futures import ThreadPoolExecutor
 

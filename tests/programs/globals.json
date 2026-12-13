@@ -1,0 +1,9 @@
+{"functions": {
+ "lookup":    {"args": {"rdi": {"int": [0, 1000000000]}}},
+ "bump":      {"globals": {"counter": {"write": true}}},
+ "clear_buf": {"globals": {"buf": {"write": true}}},
+ "sum_buf":   {"args": {"rdi": {"int": [0, 32]}}, "globals": {"buf": {}}},
+ "greet":     {"args": {"rdi": {"ptr": 6, "write": true}}},
+ "fill8":     {"args": {"rdi": {"ptr": 64, "write": true}}, "frame": 0},
+ "init":      {"globals": {"buf": {"write": true}}, "frame": 64}
+}}

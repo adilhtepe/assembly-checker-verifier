@@ -83,7 +83,7 @@ def verify_function(fn, contract, callees, cert):
 
 
 def _verify(fn, contract, callees, cert):
-    cx = Ctx(contract, callees, strict=True)
+    cx = Ctx(contract, callees, strict=True, image=fn.image, bounds=(fn.addr, fn.addr + len(fn.code)))
     lo, hi = fn.addr, fn.addr + len(fn.code)
     points = {}
     for key, js in cert['points'].items():
