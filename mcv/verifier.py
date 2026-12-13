@@ -13,7 +13,7 @@ machine state at a certified offset satisfies its invariant, and every
 instruction executed in between passed the policy checks in semantics.step.
 A wrong or malicious certificate can only cause rejection.
 """
-from .domain import val_from_json, parse_aff, FULL, TOP, Symbols, MAX_FACTS, LOOP_SYMS
+from .domain import val_from_json, parse_aff, FULL, TOP, Symbols, MAX_FACTS, LOOP_SYMS, loop_syms
 from .semantics import State, Ctx, Violation, initial_state, entails, step, STACK
 from .x86 import REGS, decode, Unsupported, fmt
 
@@ -63,7 +63,7 @@ def state_from_json(j, cx):
     used = {x for v in regs + [v for _, v in stack.values()] for e in (v.iv.lo, v.iv.hi, v.iv.an) if e is not None
             for x, _ in e.t}
     used |= set(env) | {x for f in env.get('<=', ()) for x, _ in f.t}
-    if not used & set(LOOP_SYMS) <= set(defs):
+    if not {y for x in used if x != '<=' and not x.endswith('%') for y in loop_syms(x)} <= set(defs):
         raise ValueError('loop symbol without a definition')
     return State(regs, stack, env), {v: REGS.index(r) for v, r in defs.items()}
 

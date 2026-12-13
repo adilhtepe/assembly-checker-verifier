@@ -25,7 +25,7 @@ CONFIGS = {
 }
 
 # Safe functions the analyzer cannot yet certify (the verifier rejects them: a
-# false alarm, never a soundness problem). Currently none.
+# false alarm, never a soundness problem), as (configuration, function). Currently none.
 KNOWN_GAPS = set()
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')

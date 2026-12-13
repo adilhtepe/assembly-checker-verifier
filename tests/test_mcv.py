@@ -471,6 +471,58 @@ class DomainTest(unittest.TestCase):
         self.assertGreater(accepted, 600)
         self.assertGreater(with_two, 20)                         # the two-fact path really is exercised
 
+    def test_congruences_survive_truncation(self):
+        """What is known of a value modulo a power of two: kept when it is cut to 8 or 32 bits,
+        used when it is masked, and never taken for more than it is."""
+        from mcv.domain import Aff, Symbols, parse_aff, Val, TOP, exact, iv, is_top, val_entails, divisible, leq, LOOP_SYMS
+        from mcv.semantics import fit, and_symbolic
+        P = lambda x: parse_aff(x, Symbols(REGS, LOOP_SYMS))
+        num = lambda x: Val(None, exact(P(x)))
+        env = {'rsi': (1, 1000), 'rdx': (0, 1000), '<=': (P('rdx-rsi+1'),)}       # rdx < rsi
+        W = 1 << 32
+        # ~i in 32 bits is not -i-1, but it is that modulo 2**32 ...
+        low = fit(num('-rdx-1'), 4, env)
+        self.assertEqual(low, Val(None, iv(Aff(0), Aff(W - 1), W, P('-rdx-1'))))
+        # ... so adding n and cutting again gives n-i-1 itself, which is in range
+        self.assertEqual(fit(Val(None, iv(P('rsi'), P('rsi') + (W - 1), W, P('rsi-rdx-1'))), 4, env), num('rsi-rdx-1'))
+        self.assertNotEqual(fit(Val(None, iv(P('rsi'), P('rsi') + (W - 1), W, P('rsi-rdx-2'))), 4, env).iv.st, 0)  # may be -1
+        self.assertNotEqual(fit(num('rsi-5'), 4, env).iv.st, 0)                    # negative for small rsi
+        self.assertEqual(fit(num('rsi-5'), 4, {'rsi': (5, 1000)}), num('rsi-5'))
+        self.assertEqual(fit(num('rsi+%d' % W), 4, env), num('rsi'))               # the same low 32 bits
+        # a byte of a value known modulo 4 is still known modulo 4, not modulo 256
+        four = Val(None, iv(None, None, 4, P('rsi+3*v0+3')))
+        self.assertEqual(fit(four, 1, env), Val(None, iv(Aff(0), Aff(255), 4, P('rsi+3*v0+3'))))
+        self.assertEqual(fit(Val(None, iv(None, None, 3, P('rsi'))), 1, env), Val(None, iv(Aff(0), Aff(255))))
+        self.assertEqual(fit(Val('rdi', exact(P('rsi'))), 1, env), Val(None, iv(Aff(0), Aff(255))))   # a pointer: unknown
+        # masking: the low bits are those of the anchor, if the stride covers the mask
+        self.assertEqual(and_symbolic(four, num('3'), 4, env), num('mod4(rsi+3*v0+3)'))
+        self.assertEqual(and_symbolic(four, num('1'), 4, env), num('mod2(rsi+v0+1)'))
+        self.assertIsNone(and_symbolic(four, num('7'), 4, env))                    # asks for a bit that is not known
+        self.assertIsNone(and_symbolic(Val(None, iv(None, None, 2, P('rsi'))), num('3'), 4, env))
+        self.assertIsNone(and_symbolic(four, num('-4'), 4, env))
+        # a value without bounds but with a congruence is a claim like any other
+        self.assertFalse(is_top(four))
+        self.assertTrue(is_top(TOP))
+        self.assertFalse(val_entails(num('rsi'), four, env))
+        self.assertFalse(val_entails(TOP, four, env))
+        self.assertFalse(val_entails(num('3'), Val(None, iv(None, None, 4, Aff(0))), {}))
+        self.assertTrue(val_entails(num('8'), Val(None, iv(None, None, 4, Aff(0))), {}))
+        self.assertTrue(val_entails(num('mod4(rsi+3*v0+3)+4*rdx'), four, env))
+        self.assertTrue(val_entails(num('mod4(rsi+3*v0)+3'), Val(None, iv(None, None, 4, P('rsi+3*v0+3'))), env))
+        self.assertFalse(val_entails(num('mod4(rsi+3*v0)+2'), Val(None, iv(None, None, 4, P('rsi+3*v0+3'))), env))
+        # divisibility may rest on facts that pin an expression to zero
+        same = {'rsi': (0, 9), 'rdx': (0, 9), '<=': (P('rsi-rdx'), P('rdx-rsi'))}
+        self.assertTrue(divisible(P('rsi-rdx'), 4, same))
+        self.assertFalse(divisible(P('rsi-rdx+1'), 4, same))
+        self.assertFalse(divisible(P('rsi-rdx'), 4, {'rsi': (0, 9), 'rdx': (0, 9), '<=': (P('rsi-rdx'),)}))
+        self.assertFalse(divisible(P('rsi-rdx'), 4, {'rsi': (0, 9), 'rdx': (0, 9)}))
+        # a remainder met half way through a chain of facts still rounds: with i < r <= n - 1 - v, r = (n-1-v) mod 4
+        chain = {'rsi': (1, 1000), 'v0': (0, 1000), 'rdx': (0, 1000),
+                 '<=': (P('rdx+1-mod4(rsi+3*v0+3)'), P('v0+2-rsi'))}
+        self.assertTrue(leq(P('v0+rdx+2'), P('rsi'), chain))
+        self.assertFalse(leq(P('v0+rdx+3'), P('rsi'), chain))
+        self.assertFalse(leq(P('v0+rdx+2'), P('rsi'), dict(chain, **{'<=': chain['<='][:1]})))
+
     def test_loop_symbol_entailment(self):
         """An invariant may speak about a loop symbol; what it then demands of an incoming state."""
         from mcv.domain import Aff, Symbols, parse_aff, Val, TOP, exact, iv, LOOP_SYMS
@@ -478,8 +530,10 @@ class DomainTest(unittest.TestCase):
         syms = Symbols(REGS, LOOP_SYMS)
         self.assertIn('v0', syms)
         self.assertNotIn('v4', syms)
-        self.assertNotIn('mod8(v0)', syms)                       # never inside a remainder
-        self.assertNotIn('mod8(rsi+v0)', syms)
+        self.assertIn('mod8(v0)', syms)                          # also inside a remainder
+        self.assertIn('mod8(rsi+v0)', syms)
+        self.assertNotIn('mod8(v4)', syms)
+        self.assertNotIn('mod8(v0)', Symbols(REGS))
         self.assertNotIn('v0', Symbols(REGS))
         P = lambda x: parse_aff(x, syms)
         num = lambda x: Val(None, exact(P(x)))
@@ -537,6 +591,42 @@ class DomainTest(unittest.TestCase):
         self.assertIsNone(entails(st(env, rdi=ptr('7'), rcx=num('7')), invp, {'v0': rdi}))
         self.assertIsNotNone(entails(st(env, rdi=num('7'), rcx=num('7')), invp, {'v0': rdi}))
         self.assertIsNotNone(entails(st(env, rdi=Val('rsi', exact(P('7'))), rcx=num('7')), invp, {'v0': rdi}))
+        # one definition may rest on another symbol, whose own definition is then used first
+        tri = st({'v0': (0, 50), 'v1': (0, 50), '<=': (P('v1-v0'),)}, rax=num('v0'), rdx=num('v0-v1+1'), rcx=num('v1'))
+        two = {'v1': REGS.index('rdx'), 'v0': rax}
+        self.assertIsNone(entails(st(env, rax=num('5'), rdx=num('6'), rcx=num('0')), tri, two))
+        self.assertIsNone(entails(st(env, rax=num('5'), rdx=num('1'), rcx=num('5')), tri, two))
+        self.assertIsNone(entails(st({'rsi': (3, 40)}, rax=num('rsi'), rdx=num('rsi-1'), rcx=num('2')), tri, two))
+        self.assertEqual(entails(st(env, rax=num('rsi'), rdx=num('rsi-1'), rcx=num('2')), tri, two), 'range of v0')
+        self.assertEqual(entails(st(env, rax=num('5'), rdx=num('1'), rcx=num('4')), tri, two), 'rcx')
+        self.assertEqual(entails(st(env, rax=num('5'), rdx=num('0'), rcx=num('6')), tri, two), 'an inequality fact')
+        self.assertEqual(entails(st(env, rax=num('5'), rdx=num('7'), rcx=num('-1')), tri, two), 'range of v1')
+        self.assertEqual(entails(st(env, rax=num('5'), rdx=num('1'), rcx=num('5')), tri, {'v1': REGS.index('rdx')}),
+                         'the definition of a loop symbol')      # v0 is left without one
+        ring = st({}, rax=num('v0+v1'), rdx=num('v0-v1'))        # each would need the other first
+        self.assertEqual(entails(st(env, rax=num('4'), rdx=num('2')), ring, two), 'the definition of a loop symbol')
+        # the names in the incoming state are its own: v0 there is not v0 here
+        self.assertIsNone(entails(st({'v0': (0, 9), 'v1': (0, 9), '<=': (P('v1-v0'),)},
+                                     rax=num('v0+1'), rdx=num('v0-v1+1'), rcx=num('v1+1')), tri, two))
+        self.assertEqual(entails(st({'v0': (0, 9), 'v1': (0, 9)},
+                                    rax=num('v0+1'), rdx=num('v0-v1+1'), rcx=num('v1+1')), tri, two), 'an inequality fact')
+        # a remainder of a loop symbol follows the symbol: mod4(v0) becomes the remainder of what v0 is
+        self.assertEqual(P('mod4(v0+1)+v0').subst({'v0': P('v0+1')}), P('mod4(v0+2)+v0+1'))
+        self.assertEqual(P('3*mod4(v0+1)+v0').subst({'v0': P('6')}), P('15'))
+        self.assertEqual(P('mod4(v0+1)').subst({'v0': P('rsi-1')}), P('mod4(rsi)'))
+        self.assertEqual(P('mod4(v0+1)').subst({'v0': P('4*rsi+2')}), P('3'))
+        self.assertEqual(P('mod4(rsi+1)+v0').subst({'v0': P('2')}), P('mod4(rsi+1)+2'))
+        rem = st({'v0': (0, 50), 'mod4(v0)': (1, 3)}, rax=num('v0'), rcx=num('v0-mod4(v0)'))
+        self.assertIsNone(entails(st(env, rax=num('6'), rcx=num('4')), rem, d))
+        self.assertEqual(entails(st(env, rax=num('6'), rcx=num('6')), rem, d), 'rcx')
+        self.assertEqual(entails(st(env, rax=num('8'), rcx=num('8')), rem, d), 'range of mod4(v0)')
+        self.assertIsNone(entails(st({'rsi': (1, 40), 'mod4(rsi)': (2, 3)}, rax=num('rsi'), rcx=num('rsi-mod4(rsi)')), rem, d))
+        self.assertEqual(entails(st({'rsi': (1, 40)}, rax=num('rsi'), rcx=num('rsi-mod4(rsi)')), rem, d),
+                         'range of mod4(rsi)')
+        self.assertEqual(entails(st({'rsi': (1, 40), 'mod4(rsi)': (2, 3)}, rax=num('rsi'), rcx=num('rsi')), rem, d), 'rcx')
+        self.assertEqual(entails(st({'rsi': (1, 40), 'mod4(rsi)': (2, 3)}, rax=num('rsi+1'), rcx=num('rsi+1-mod4(rsi+1)')),
+                         rem, d), 'range of mod4(rsi+1)')        # what is known is about rsi, not rsi + 1
+        self.assertIsNotNone(entails(st(env, rax=num('6'), rcx=num('4')), rem, {}))     # no definition
         # two symbols cannot share a defining register; an unbounded symbol still has the default range
         inv2 = st({}, rax=num('v0+v1'))
         self.assertIsNotNone(entails(st(env, rax=num('3')), inv2, {'v0': rax, 'v1': rax}))
@@ -654,6 +744,21 @@ class GoodTest(unittest.TestCase):
                 with_symbols += any('def' in p for p in cert['functions'][name]['points'].values())
         self.assertGreater(total, 5)
         self.assertGreater(with_symbols, total // 2)
+
+    def test_nested_loops_are_verified(self):
+        """nest.c: loops inside loops. Enclosing and inner loop each get a symbol where needed."""
+        total = nested = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('nest-' + tag, ['nest.c'], cmd), 'nest.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                if (tag, name) not in KNOWN_GAPS:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                    total += 1
+                    nested += any(len(p.get('def', ())) > 1 for p in cert['functions'][name]['points'].values())
+        self.assertGreater(total, 7)
+        self.assertGreater(nested, total // 3)                   # points that speak about two loops at once
 
     def test_empty_certificate_suffices_only_without_jumps(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
@@ -840,7 +945,7 @@ class TamperTest(unittest.TestCase):
         contracts, funcs, callees = load(build('extra', ['extra.s'], ['gcc']), 'extra.json')
         cert = certify_all(contracts, funcs, callees)['functions']
         tried = 0
-        for ok in ('ok_countdown', 'ok_spread', 'ok_pack', 'ok_meet'):
+        for ok in ('ok_countdown', 'ok_spread', 'ok_pack', 'ok_meet', 'ok_tri', 'ok_tridown', 'ok_block', 'ok_borrow'):
             good = cert[ok]
             verify_function(funcs[ok], contracts[ok], callees, good)
             heads = [k for k, p in good['points'].items() if 'def' in p]
@@ -849,22 +954,28 @@ class TamperTest(unittest.TestCase):
             def variants():
                 for k in heads:
                     p = good['points'][k]
-                    (sym, reg), = p['def'].items()
-                    for change in ({}, [], 'rax', {sym: 'cs'}, {'v9': reg}, {sym: reg, 'v1': reg}, {sym: 7}, {'rax': reg}):
-                        yield k, dict(p, **{'def': change})
                     yield k, {x: y for x, y in p.items() if x != 'def'}
-                    yield k, dict(p, env=dict(p.get('env', {}), **{sym + '%': [2, 0]}))
-                    yield k, dict(p, env=dict(p.get('env', {}), **{sym: [1, 5]}))            # not true on entry
-                    yield k, dict(p, env=dict(p.get('env', {}), **{'<=': [sym]}))            # not kept by the loop
-                    yield k, dict(p, env=dict(p.get('env', {}), **{'<=': ['mod8(%s)-1' % sym]}))
-                    for r, val in p['regs'].items():
-                        for i in (1, 2):
-                            if isinstance(val[i], str) and sym in val[i] and r != reg:
-                                for wrong in (val[i] + '+1', val[i] + '-1', val[i] + '+' + sym, val[i] + '-rsi'):
-                                    new = list(val)
-                                    new[1] = new[2] = wrong
-                                    yield k, dict(p, regs=dict(p['regs'], **{r: new}))
-                                break
+                    for change in ({}, [], 'rax'):
+                        yield k, dict(p, **{'def': change})
+                    spare = next(v for v in ('v0', 'v1', 'v2', 'v3') if v not in p['def'])
+                    for sym, reg in p['def'].items():
+                        for change in ({sym: 'cs'}, {'v9': reg}, {spare: reg}, {sym: 7}, {'rax': reg}):
+                            yield k, dict(p, **{'def': dict(p['def'], **change)})
+                        yield k, dict(p, **{'def': {x: y for x, y in p['def'].items() if x != sym}})
+                        if len(p['def']) > 1:                        # every symbol defined by the same register
+                            yield k, dict(p, **{'def': {x: reg for x in p['def']}})
+                        yield k, dict(p, env=dict(p.get('env', {}), **{sym + '%': [2, 0]}))
+                        yield k, dict(p, env=dict(p.get('env', {}), **{sym: [1, 5]}))            # not true on entry
+                        yield k, dict(p, env=dict(p.get('env', {}), **{'<=': [sym]}))            # not kept by the loop
+                        yield k, dict(p, env=dict(p.get('env', {}), **{'<=': ['mod8(%s)-1' % sym]}))
+                        for r, val in p['regs'].items():
+                            for i in (1, 2):
+                                if isinstance(val[i], str) and sym in val[i] and r != reg:
+                                    for wrong in (val[i] + '+1', val[i] + '-1', val[i] + '+' + sym, val[i] + '-rsi'):
+                                        new = list(val)
+                                        new[1] = new[2] = wrong
+                                        yield k, dict(p, regs=dict(p['regs'], **{r: new}))
+                                    break
             for k, p in variants():
                 forged = copy.deepcopy(good)
                 forged['points'][k] = p
@@ -883,13 +994,14 @@ class TamperTest(unittest.TestCase):
                 tried += 1
                 with self.assertRaises(Reject, msg='%s: %s' % (bad, t)):
                     verify_function(funcs[bad], contracts[bad], callees, json.loads(t))
-        self.assertGreater(tried, 150)
+        self.assertGreater(tried, 400)
 
     def test_accepted_certificates_are_true(self):
         """Damage certificates of safe code at random; whatever the verifier still accepts
         must describe every concrete run (each invariant is checked as execution passes it)."""
         accepted = 0
         for prog, elf, spec in (('rel', build('rel-gcc-O1', ['rel.c'], configs()['gcc-O1']), 'rel.json'),
+                                ('nest', build('nest-gcc-O2', ['nest.c'], configs()['gcc-O2']), 'nest.json'),
                                 ('extra', build('extra', ['extra.s'], ['gcc']), 'extra.json'),
                                 ('good', build('good-gcc-O2', ['good.c'], configs()['gcc-O2']), 'good.json')):
             contracts, funcs, callees = load(elf, spec)
@@ -1012,6 +1124,35 @@ class SoundnessTest(unittest.TestCase):
             kept = bytes(b for b in bufs['rsi'][1] if b)
             self.assertEqual(rax, len(kept))
             self.assertEqual(bytes(mem.regions[0][1])[:len(kept)], kept)
+        wrap = lambda x: (x + (1 << 63)) % (1 << 64) - (1 << 63)
+        if name == 'sums_down':
+            self.assertEqual(out(8), [wrap(sum(words('rsi', 8)))] * ints['rdx'])
+        elif name == 'spread_sums':
+            t = sum(words('rdx', 8))
+            self.assertEqual(out(8)[::2], [wrap(x + t) for x in words('rsi', 8)])
+            self.assertEqual(out(8)[1::2], words('rdi', 8)[1::2])
+        elif name == 'block4':
+            self.assertEqual(out(8), [wrap(x + j) for x in words('rsi', 8) for j in range(4)])
+        elif name == 'fill_rows':
+            self.assertEqual(out(8), [ints['rdx'] - 1] * ints['rsi'] if ints['rdx'] else words('rdi', 8))
+        elif name == 'tri':
+            a = words('rdi', 8)
+            for i in range(len(a)):
+                for j in range(i + 1):
+                    a[j] = wrap(a[j] + a[i])
+            self.assertEqual(out(8), a)
+        elif name == 'isort':
+            self.assertEqual(out(8), sorted(words('rdi', 8)))
+        elif name == 'rev_rows':
+            a, t = words('rdi', 8), wrap(sum(words('rsi', 8)))
+            i, j = 0, len(a) - 1
+            while i < j:
+                a[i], a[j] = wrap(a[j] + t), a[i]
+                i, j = i + 1, j - 1
+            self.assertEqual(out(8), a)
+        elif name == 'pairs':
+            a = words('rdi', 8)
+            self.assertEqual(rax, sum(a[i] == a[j] for i in range(len(a)) for j in range(i + 1, len(a))))
 
     def test_abstraction_covers_concrete_runs(self):
         for tag, cmd in configs().items():
@@ -1022,6 +1163,11 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('rel', tag, cmd)
+
+    def test_nested_loop_invariants_hold_in_concrete_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('nest', tag, cmd, runs=25)
 
     def test_emulator_catches_real_violations(self):
         """Sanity check of the oracle: rejected functions do go wrong when run."""

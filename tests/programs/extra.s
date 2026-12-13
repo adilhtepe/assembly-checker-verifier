@@ -325,3 +325,241 @@ FN bad_meet                     # the upper index starts two elements too high
     jl 1b
     ret
 END bad_meet
+
+FN ok_tri                       # for i < n: for j <= i: a[j] += a[i], with running pointers
+    test rsi, rsi
+    je 9f
+    lea rdx, [rdi+8]            # &a[i+1]
+    lea rsi, [rdx+rsi*8]        # &a[n+1]: the outer pointer stops beyond the array's end
+1:  mov rax, rdi
+2:  mov rcx, [rdx-8]
+    add [rax], rcx
+    add rax, 8
+    cmp rax, rdx
+    jne 2b
+    add rdx, 8
+    cmp rdx, rsi
+    jne 1b
+9:  ret
+END ok_tri
+
+FN bad_tri                      # the inner loop runs to the outer loop's end
+    test rsi, rsi
+    je 9f
+    lea rdx, [rdi+8]            # &a[i+1]
+    lea rsi, [rdx+rsi*8]        # &a[n+1]: the outer pointer stops beyond the array's end
+1:  mov rax, rdi
+2:  mov rcx, [rdx-8]
+    add [rax], rcx
+    add rax, 8
+    cmp rax, rsi
+    jne 2b
+    add rdx, 8
+    cmp rdx, rsi
+    jne 1b
+9:  ret
+END bad_tri
+
+FN ok_tridown                   # for i < n: i + 1 writes downwards from a[i]
+    test rsi, rsi
+    je 9f
+    xor ecx, ecx
+1:  lea rax, [rdi+rcx*8]
+    lea rdx, [rcx+1]
+2:  mov qword ptr [rax], 0
+    sub rax, 8
+    dec rdx
+    jne 2b
+    inc rcx
+    cmp rcx, rsi
+    jne 1b
+9:  ret
+END ok_tridown
+
+FN bad_tridown                  # one write too many each time
+    test rsi, rsi
+    je 9f
+    xor ecx, ecx
+1:  lea rax, [rdi+rcx*8]
+    lea rdx, [rcx+2]
+2:  mov qword ptr [rax], 0
+    sub rax, 8
+    dec rdx
+    jne 2b
+    inc rcx
+    cmp rcx, rsi
+    jne 1b
+9:  ret
+END bad_tridown
+
+FN ok_block                     # each source word four times: the inner loop moves the outer pointer
+    test rdx, rdx
+    je 9f
+    xor eax, eax
+1:  xor ecx, ecx
+    xor r8d, r8d
+2:  mov r9, [rsi+rax*8]
+    mov [rdi+r8*8], r9
+    inc r8
+    sub rcx, 8
+    cmp r8, 4
+    jne 2b
+    inc rax
+    sub rdi, rcx
+    cmp rax, rdx
+    jne 1b
+9:  ret
+END ok_block
+
+FN bad_block                    # five times
+    test rdx, rdx
+    je 9f
+    xor eax, eax
+1:  xor ecx, ecx
+    xor r8d, r8d
+2:  mov r9, [rsi+rax*8]
+    mov [rdi+r8*8], r9
+    inc r8
+    sub rcx, 8
+    cmp r8, 5
+    jne 2b
+    inc rax
+    sub rdi, rcx
+    cmp rax, rdx
+    jne 1b
+9:  ret
+END bad_block
+
+FN ok_borrow                    # while (n--) *p++ = 0, the count tested by the borrow of sub
+    add rsi, 0
+    jmp 2f
+1:  mov qword ptr [rdi], 0
+    add rdi, 8
+2:  sub rsi, 1
+    jae 1b
+    ret
+END ok_borrow
+
+FN bad_borrow                   # one turn more
+    add rsi, 1
+    jmp 2f
+1:  mov qword ptr [rdi], 0
+    add rdi, 8
+2:  sub rsi, 1
+    jae 1b
+    ret
+END bad_borrow
+
+FN ok_guard                     # if (!n || !m) return; a[n-1] = b[m-1]: two tests combined in a byte
+    test rsi, rsi
+    sete al
+    test rcx, rcx
+    sete r8b
+    or r8b, al
+    jne 9f
+    mov rax, [rdx+rcx*8-8]
+    mov [rdi+rsi*8-8], rax
+9:  ret
+END ok_guard
+
+FN bad_guard                    # returns only if both are zero
+    test rsi, rsi
+    sete al
+    test rcx, rcx
+    sete r8b
+    and r8b, al
+    jne 9f
+    mov rax, [rdx+rcx*8-8]
+    mov [rdi+rsi*8-8], rax
+9:  ret
+END bad_guard
+
+FN ok_flag                      # if (n) a[n-1] = 0, the test kept in a byte
+    test rsi, rsi
+    setne al
+    test al, al
+    je 9f
+    mov qword ptr [rdi+rsi*8-8], 0
+9:  ret
+END ok_flag
+
+FN bad_flag                     # the byte says the opposite
+    test rsi, rsi
+    sete al
+    test al, al
+    je 9f
+    mov qword ptr [rdi+rsi*8-8], 0
+9:  ret
+END bad_flag
+
+FN bad_either                   # goes on if either length is non-zero, then uses both
+    test rsi, rsi
+    setne al
+    test rcx, rcx
+    setne r8b
+    or r8b, al
+    je 9f
+    mov rax, [rdx+rcx*8-8]
+    mov [rdi+rsi*8-8], rax
+9:  ret
+END bad_either
+
+FN bad_stale                    # the byte tested is no longer the one setcc wrote
+    test rsi, rsi
+    setne al
+    mov al, 1
+    test al, al
+    je 9f
+    mov qword ptr [rdi+rsi*8-8], 0
+9:  ret
+END bad_stale
+
+FN bad_restore                  # the register that was tested has changed since
+    test rsi, rsi
+    setne al
+    mov esi, 100
+    test al, al
+    je 9f
+    mov qword ptr [rdi+rsi*8-8], 0
+9:  ret
+END bad_restore
+
+FN ok_notadd                    # a[n-1-i] for i < n, the index computed in 32 bits as ~i + n
+    cmp rdx, rsi
+    jae 9f
+    mov eax, edx
+    not eax
+    add eax, esi
+    mov qword ptr [rdi+rax*8], 0
+9:  ret
+END ok_notadd
+
+FN bad_notadd                   # -i + n: one too far
+    cmp rdx, rsi
+    jae 9f
+    mov eax, edx
+    neg eax
+    add eax, esi
+    mov qword ptr [rdi+rax*8], 0
+9:  ret
+END bad_notadd
+
+FN ok_bytemask                  # n mod 4 taken from the low byte of n; if not zero, a[n - n mod 4] exists
+    movzx eax, sil
+    and eax, 3
+    je 9f
+    mov rcx, rsi
+    sub rcx, rax
+    mov qword ptr [rdi+rcx*8], 0
+9:  ret
+END ok_bytemask
+
+FN bad_bytemask                 # the byte comes from another register
+    movzx eax, dl
+    and eax, 3
+    je 9f
+    mov rcx, rsi
+    sub rcx, rax
+    mov qword ptr [rdi+rcx*8], 0
+9:  ret
+END bad_bytemask

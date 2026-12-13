@@ -9,7 +9,7 @@ It follows the proof-carrying-code split:
 | Part | Role | Trusted? |
 |---|---|---|
 | `mcv/analyzer.py` | Infers loop invariants and writes a **certificate**. Slow, heuristic. | No |
-| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 1,600 lines) |
+| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 1,700 lines) |
 
 A wrong, stale or malicious certificate can only make the verifier say
 "REJECT". That is what makes checking both reliable (small trusted core, no
@@ -111,6 +111,25 @@ registers that change by a constant every time round a loop, expresses them
 through one loop symbol, guesses inequalities from the loop's own comparisons,
 and keeps the guesses that hold on entry and are preserved.
 
+Loops inside loops work the same way, one symbol per level. An inner
+invariant may mention the enclosing loop's symbol, and one symbol's definition
+may rest on another's ("`rdx = v0 - v1 + 1`": the inner count starts at the
+outer index); the verifier solves them in order. A remainder may be taken of a
+loop symbol (`mod4(v0+1)`, the leftover turns of an unrolled inner loop whose
+length is the outer index); substituting the symbol renames the remainder. To
+find relations for an outer loop the analyzer walks its body once, replacing
+each inner loop by a summary: what a turn of it changes is forgotten, unless it
+moves in step with a count that the inner loop's exit fixes. Enclosing loops
+are handled first, and loops that do not enclose one another share a symbol,
+so four symbols allow four levels of nesting, not four loops.
+
+A value may also be known only up to a multiple of a power of two ("`r8` is
+`rsi + 3*v0 + 3` modulo 4"). That is what survives when a counter is kept in a
+byte or in 32 bits and wraps round: cutting a value to its low bytes keeps what
+is known modulo a divisor of the cut, and masking the low bits then gives a
+definite remainder. The analyzer proposes such a congruence for a register
+whose change per turn is constant only modulo 16, 8, 4 or 2.
+
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
@@ -130,7 +149,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 33 tests in about three minutes:
+`python3 -m unittest discover -s tests` runs 36 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -152,6 +171,11 @@ invariant stored there. By induction every reachable state is covered.
   in the middle, a write index that never passes the read index, …) × the same
   9 configurations: all 54 verify, most of them only with loop symbols, and
   are run and compared with the C source in the same way.
+- **Nested loops.** 8 more C functions (`tests/programs/nest.c`: a pointer
+  and count around an unrelated inner loop, an inner loop that moves the outer
+  pointer a fixed distance, an inner bound that is the outer index, insertion
+  sort, all pairs, …) × the same 9 configurations: all 72 verify and are run
+  and compared with the C source in the same way.
 - **Certified invariants are true.** While a verified function runs in the
   interpreter, every invariant of its certificate that execution passes is
   checked against the actual machine state, loop symbols included. The same is
@@ -160,7 +184,8 @@ invariant stored there. By induction every reachable state is covered.
 - **Safe and unsafe twins.** `tests/programs/extra.s` holds hand-written safe
   functions next to near-identical unsafe ones (wrong bit tested, rounding to 4
   instead of 8, one element too far, a pointer stepping twice as fast as its
-  counter, …): each safe one verifies and runs clean
+  counter, an inner loop running to the outer loop's end, two tests combined
+  in a byte with `and` instead of `or`, an index computed in 32 bits, …): each safe one verifies and runs clean
   in the interpreter, each unsafe one is rejected and faults when run.
 - **Unsafe code is rejected.** 31 more functions (off-by-one loops, signed or 32-bit
   bounds checks, stale flags, return-address overwrite, hidden instructions
@@ -173,10 +198,12 @@ invariant stored there. By induction every reachable state is covered.
   number in them shifted, and malformed definitions are refused. Certificate text is parsed by a
   small recursive parser that is fuzzed with 20,000 random strings.
 
-The suite itself is checked by injecting 77 deliberate bugs into the trusted
-modules, one at a time (`python3 tests/mutants.py`, well over ten minutes): all
-77 make at least one test fail. Earlier versions of the suite missed some, which is why the fuzzer,
-the wishful-certificate tests, the twins and the domain unit tests exist.
+The suite itself is checked by injecting deliberate bugs into the trusted
+modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
+least one test fail. The list holds 94. The last complete run was on the 77
+that existed before nested loops were added, and all of those were caught.
+Earlier versions of the suite missed some, which is why the fuzzer, the
+wishful-certificate tests, the twins and the domain unit tests exist.
 
 ## Limits
 
@@ -189,10 +216,11 @@ the wishful-certificate tests, the twins and the domain unit tests exist.
 - **32-bit arguments.** Contracts describe whole 64-bit registers; `int`
   parameters (upper half undefined by the ABI) cannot be given a range yet.
 - **Analyzer incompleteness.** Unrolled loops with a power-of-two step and a
-  remainder loop, fills that first align the pointer, and loops whose registers
-  step by constants or are bounded by one that does, are handled. Relations
-  are only looked for at loops without inner loops, at most four per function,
-  and only linear ones; loops outside the shapes in the test set may still be
+  remainder loop, fills that first align the pointer, loops whose registers
+  step by constants or are bounded by one that does, and such loops nested up
+  to four deep are handled. Relations are linear, or congruences modulo a
+  power of two; an inner loop can be summarised only if it is properly nested
+  with a single way in. Loops outside the shapes in the test set may still be
   rejected although safe.
 - **Proof search is bounded.** The trusted comparison uses each inequality
   fact at most once per proof, always to cancel a symbol, gives up after 200

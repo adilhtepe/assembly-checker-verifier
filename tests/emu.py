@@ -260,7 +260,14 @@ def _bind(inv, defs, cpu, bases, syms, where):
     """Give the loop symbols of an invariant the values they have in the concrete state."""
     for v in LOOP_SYMS:
         syms.pop(v, None)
-    for v, r in defs.items():
+    todo = dict(defs)
+    while todo:
+        # a definition may rest on other loop symbols: bind those first
+        v, r = next(((v, r) for v, r in sorted(todo.items())
+                     if not any(x in todo and x != v for x, _ in inv.regs[r].iv.lo.t)), (None, None))
+        if v is None:
+            raise SoundnessBug('%s: circular loop symbol definitions' % where)
+        del todo[v]
         val = inv.regs[r]
         k = dict(val.iv.lo.t)[v]
         rest = _eval(val.iv.lo - Aff(0, ((v, k),)), syms)

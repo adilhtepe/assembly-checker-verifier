@@ -9,7 +9,7 @@ from a pool of candidate expressions harvested from comparisons.
 """
 from math import gcd
 from .domain import (Aff, Val, TOP, FULL, iv, exact, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible,
-                     derived, srange, leq, constrain_le0, add_fact, val_subst, LOOP_SYMS)
+                     derived, srange, leq, residue, constrain_le0, add_fact, val_subst, LOOP_SYMS, loop_syms)
 from .semantics import State, Ctx, initial_state, step, _instantiate
 from .x86 import REGS, RSP, decode, Unsupported
 
@@ -49,7 +49,8 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
         # A loop counted in steps of g against a bound made of several symbols
         # (e.g. n - n mod 8): the exit test removes the last value, but only once
         # the invariant is in place. Guess one step below what was seen.
-        ok = [c for c in pool[0] if len(c.t) > 1 and le(old, c, eo) and le(new, c + g, en)]
+        # (not the variable's own value plus a constant: that is no bound)
+        ok = [c for c in pool[0] if len(c.t) > 1 and (c - old).t and (c - new).t and le(old, c, eo) and le(new, c + g, en)]
         if ok:
             return min(ok, key=lambda c: amax(c, ej))
     if mode == 'split' and old is not None and new is not None:
@@ -159,14 +160,14 @@ def _same(a, b):
 
 def _loopy(x):
     """Does symbol x involve a loop symbol (or one of the analyzer's own probe symbols)?"""
-    return x in LOOP_SYMS or '?' in x or (x.startswith('mod') and any(v in x for v in LOOP_SYMS))
+    return x in LOOP_SYMS or 'qq' in x or (x.startswith('mod') and any(v in x for v in LOOP_SYMS))
 
 
-def _solve(st, depth=0):
+def _solve(st, depth=0, syms=LOOP_SYMS):
     """Use what the path has found a loop symbol equal to (typically at a loop exit) to remove it."""
     for f in st.env.get('<=', ()) if depth < 4 else ():
         for x, q in f.t:
-            if x in LOOP_SYMS and leq(Aff(0), f, st.env):  # f <= 0 and f >= 0: f is zero
+            if x in syms and leq(Aff(0), f, st.env):  # f <= 0 and f >= 0: f is zero
                 def drop(e):  # subtract the multiple of f that cancels x
                     k = dict(e.t).get(x, 0) if e is not None else 0
                     return e - f.scale(k // q) if k and k % q == 0 else e
@@ -182,22 +183,80 @@ def _solve(st, depth=0):
                     new = State(new.regs, new.stack, env)
                     if new.regs == st.regs:
                         continue
-                return _solve(new, depth + 1)
+                return _solve(new, depth + 1, syms)
     return st
+
+
+def _project(st, syms):
+    """Past the end of a loop its symbol means nothing: replace it by the bounds the path has for it.
+
+    E.g. a pointer at p + 8*v0 - 8*v1 with 0 <= v1 <= v0 becomes one in [p, p + 8*v0], in steps of 8.
+    """
+    for x in syms:
+        used = lambda e: e is not None and x in dict(e.t)
+        if not any(used(e) for v in list(st.regs) + [v for _, v in st.stack.values()] for e in (v.iv.lo, v.iv.hi)):
+            continue
+        one = Aff.of(0, {x: 1})
+        r = srange(x, st.env)
+        los, his = [Aff(r[0])] if r[0] > FULL[0] else [], [Aff(r[1])] if r[1] < FULL[1] else []
+        for f in st.env.get('<=', ()):
+            q = dict(f.t).get(x)
+            if q in (1, -1) and not any(y in syms for y, _ in (f - one.scale(q)).t):
+                (his if q == 1 else los).insert(0, -(f - one) if q == 1 else f + one)
+
+        def end(e, upper):  # the bound e with x replaced by whichever of its bounds makes e extreme
+            if not used(e):
+                return e
+            pick = his if (dict(e.t)[x] > 0) == upper else los
+            return e.subst({x: pick[0]}) if pick else None
+
+        def fix(v):
+            i = v.iv
+            if not (used(i.lo) or used(i.hi) or used(i.an)):
+                return v
+            if i.st == 0:  # rest + k*x: between the two ends, in steps of k
+                k = dict(i.lo.t)[x]
+                return Val(v.reg, iv(end(i.lo, False), end(i.hi, True), abs(k), i.lo - one.scale(k)))
+            return Val(v.reg, iv(end(i.lo, False), end(i.hi, True)) if used(i.an) else
+                       iv(end(i.lo, False), end(i.hi, True), i.st, i.an))
+        env = {y: val for y, val in st.env.items() if y not in (x, '<=')}
+        for f in st.env.get('<=', ()):
+            if not used(f):
+                env = add_fact(env, f)
+        st = State([fix(v) for v in st.regs], {o: (size, fix(v)) for o, (size, v) in st.stack.items()}, env)
+    return st
+
+
+def _defs(st, given=None):
+    """Defining registers for the loop symbols of st: {symbol: register}, extending the given ones.
+
+    A register can define a symbol if its value is exact and every other loop symbol in
+    it is already defined.
+    """
+    defs = dict(given or {})
+    while True:
+        best = {}
+        for r, v in enumerate(st.regs):
+            if v.iv.st == 0 and r != RSP and r not in defs.values():
+                loopy = [(x, k) for x, k in v.iv.lo.t if _loopy(x)]
+                vs = [(x, k) for x, k in loopy if not (loop_syms(x) and loop_syms(x) <= set(defs))]
+                # (fewest other symbols first: a definition that rests on nothing cannot be circular)
+                rank = (len(loopy), abs(vs[0][1])) if vs else None
+                if len(vs) == 1 and vs[0][0] in LOOP_SYMS and rank < best.get(vs[0][0], (rank, None, (99,)))[2]:
+                    best[vs[0][0]] = (r, vs[0][1], rank)
+        if not best:
+            return defs
+        x = min(best, key=lambda x: best[x][2])
+        defs[x] = best[x][0]
 
 
 def _scrub(st, defs=None):
     """(state, defs) fit for a certificate: every loop symbol left in it has a defining register."""
     if defs is None:
-        defs = {}
-        for r, v in enumerate(st.regs):
-            if v.iv.st == 0 and r != RSP:
-                vs = [(x, k) for x, k in v.iv.lo.t if _loopy(x)]
-                if len(vs) == 1 and vs[0][0] in LOOP_SYMS and abs(vs[0][1]) < abs(defs.get(vs[0][0], (0, 1 << 70))[1]):
-                    defs[vs[0][0]] = (r, vs[0][1])
-        defs = {x: r for x, (r, _) in defs.items()}
-    bad = lambda e: e is not None and any(_loopy(x) and x not in defs for x, _ in e.t)
-    env = {x: val for x, val in st.env.items() if x == '<=' or not _loopy(x) or x in defs}
+        defs = _defs(st)
+    fine = lambda x: not _loopy(x) or ('qq' not in x and loop_syms(x) <= set(defs))
+    bad = lambda e: e is not None and any(not fine(x) for x, _ in e.t)
+    env = {x: val for x, val in st.env.items() if x == '<=' or fine(x)}
     if '<=' in env:
         env['<='] = tuple(f for f in env['<='] if not bad(f))
         if not env['<=']:
@@ -247,9 +306,9 @@ def _propose(sym, base, body, incoming, around):
             and all(e.regs[r].iv.st == 0 and e.regs[r].reg == entries[0].regs[r].reg for e in entries)]
     probe = base.copy()
     for r in cand:
-        probe.regs[r] = Val(entries[0].regs[r].reg, exact(Aff.of(0, {'?' + REGS[r]: 1})))
+        probe.regs[r] = Val(entries[0].regs[r].reg, exact(Aff.of(0, {'qq' + sym + REGS[r]: 1})))
         # (a modest range, so that an unsigned comparison does not blur the value)
-        probe.env = dict(probe.env, **{'?' + REGS[r]: (0, 1 << 40)})
+        probe.env = dict(probe.env, **{'qq' + sym + REGS[r]: (0, 1 << 40)})
     probe.flags = None
     rets = around(probe, body)
     if not rets:
@@ -293,7 +352,7 @@ def _propose(sym, base, body, incoming, around):
             continue
         kr = steps[r] * k // steps[c]
         rest = {(e.regs[r].iv.lo - t.scale(kr)) if r != c else an for e, t in zip(entries, turns)}
-        if len(rest) != 1 or any(_loopy(x) for x, _ in next(iter(rest)).t):
+        if len(rest) != 1 or any(x.startswith('mod') and _loopy(x) for x, _ in next(iter(rest)).t):
             if r == c:
                 return None
             continue
@@ -301,7 +360,27 @@ def _propose(sym, base, body, incoming, around):
         if not is_top(base.regs[r]) and base.regs[r].reg == entries[0].regs[r].reg:
             bounds(base.regs[r], e)  # what the plain analysis knew about this register
         st.regs[r] = Val(entries[0].regs[r].reg, exact(e))
-    st.env, defs = env, {sym: c}
+    # Registers that do not step evenly may still do so modulo a power of two (a counter
+    # kept in a byte and masked, say): then they are known modulo that, relative to the symbol.
+    q = steps[c] // k  # what one turn adds to the loop symbol
+    for r in cand:
+        if r in steps or entries[0].regs[r].reg is not None:
+            continue
+        for m in (16, 8, 4, 2):
+            if q % m not in (1, m - 1):
+                continue
+            ds = set()
+            for s in rets:
+                i = s.regs[r].iv
+                ds.add(residue((i.lo if i.st == 0 else i.an) - probe.regs[r].iv.lo, m, s.env)
+                       if s.regs[r].reg is None and (i.st == 0 or i.st % m == 0) else None)
+            d = ds.pop() if len(ds) == 1 else None
+            rest = [e.regs[r].iv.lo - t.scale(d * q) for e, t in zip(entries, turns)] if d else []
+            if rest and all(residue(x - rest[0], m, e.env) == 0 for x, e in zip(rest, entries)):
+                st.regs[r] = Val(None, iv(None, None, m, rest[0] + v.scale(d * q)))
+                break
+    st.env = env
+    defs = _defs(st, {sym: c})  # symbols of enclosing loops need a definition here too
 
     # Inequalities between the loop symbol and the rest: guess them from the comparisons
     # that guard the way back to the head, keep those that hold on entry and are preserved.
@@ -325,7 +404,8 @@ def _propose(sym, base, body, incoming, around):
             for back in shifts:
                 e = (a.iv.lo - b.iv.lo).subst({sym: v - back})
                 cands |= {f + d for f in (e, -e) for d in {0, 1} | {abs(q) for q in steps.values()}}
-    cands = {f for f in cands if sym in dict(f.t) and all(holds(f, e, st) for e in entries)}
+    cands = {f for f in cands if sym in dict(f.t) and all(x in defs or x not in LOOP_SYMS for x, _ in f.t)
+             and all(holds(f, e, st) for e in entries)}
     pin = State(st.regs, st.stack, st.env)
     while cands:
         pin = with_facts(sorted(cands, key=lambda f: (-f.c, repr(f))))
@@ -340,7 +420,7 @@ def _propose(sym, base, body, incoming, around):
     exprs = sorted({pin.regs[r].iv.lo for r in steps if pin.regs[r].iv.st == 0}, key=repr)
     for r in cand:
         val = pin.regs[r]
-        if r in steps or val.reg is not None or is_top(val) or val.iv.st == 0:
+        if r in steps or val.reg is not None or is_top(val) or val.iv.st != 1:
             continue
         for upper in (True, False):
             if (val.iv.hi if upper else val.iv.lo) is not None:
@@ -451,11 +531,16 @@ def analyze(fn, contract, callees, max_rounds=2000):
                 break
         return out
 
+    owner = []  # (loop symbol, the body of its loop)
+
     def fixpoint(pins):
-        inv, work, count, pool = {lo: initial_state(contract)}, [lo], {}, set()
+        inv, work, count, pool = {lo: pins[lo][0] if lo in pins else initial_state(contract)}, [lo], {}, set()
 
         def merge(q, st, back, guard):
-            st = _solve(State(st.regs, st.stack, st.env)) if pins else State(st.regs, st.stack, st.env)
+            st = State(st.regs, st.stack, st.env)
+            if pins:  # outside a loop, its symbol can go if the path knows what it equals
+                out = tuple(x for x in LOOP_SYMS if not any(x == y and q in body for y, body in owner))
+                st = _project(_solve(st, 0, out), out)
             if q in pins:  # a proposed loop invariant: taken as it is, the verifier will judge it
                 if q in inv:
                     return
@@ -496,24 +581,71 @@ def analyze(fn, contract, callees, max_rounds=2000):
 
     # pass 3: the plain invariants are not enough. Propose, at each loop head, that the
     # registers stepping by a constant are all functions of one loop symbol, and try again.
-    graph = {p: succs(p) for p in points}
+    rev = {}
+    for p in points:
+        for q in succs(p):
+            rev.setdefault(q, []).append(p)
+    heads = {q for _, q in back}
 
-    def reach(p, g):
-        seen, todo = set(), [p]
+    def natural(head):
+        """The body of the loop at head: what reaches a jump back to it without passing it."""
+        seen, todo = {head}, [p for p, q in back if q == head]
         while todo:
-            for q in g.get(todo.pop(), ()):
-                if q not in seen:
-                    seen.add(q)
-                    todo.append(q)
+            p = todo.pop()
+            if p not in seen:
+                seen.add(p)
+                todo += rev.get(p, ())
         return seen
 
-    rev = {}
-    for p, qs in graph.items():
-        for q in qs:
-            rev.setdefault(q, []).append(p)
+    def summary(h, st, depth, free):
+        """st as it may be after any number of turns of the inner loop at h.
 
-    def around(head, st, body, cmps=None):
-        """States coming back to the loop head along every path through the body, or None."""
+        What a turn changes is forgotten, unless it moves in step: then it is described
+        with a spare loop symbol (index `free`), which the walk drops again later.
+        """
+        cur = State(st.regs, st.stack, st.env)
+        for _ in range(8):
+            rets = around(h, cur, natural(h), None, depth + 1, len(LOOP_SYMS)) if depth < 3 else None
+            if rets is None:
+                return None
+            regs = [v if all(x.regs[r] == v for x in rets) else TOP for r, v in enumerate(cur.regs)]
+            stack = {o: sv for o, sv in cur.stack.items() if all(x.stack.get(o) == sv for x in rets)}
+            if regs == cur.regs and stack == cur.stack:
+                break
+            cur = State(regs, stack, cur.env)
+        else:
+            return None
+        if free < len(LOOP_SYMS):
+            pin = _propose(LOOP_SYMS[free], cur, natural(h), [(None, st)],
+                           lambda s, body, cmps=None: around(h, s, body, cmps, depth + 1, free + 1))
+            if pin:
+                return pin[0]
+        return cur
+
+    def settle(st, free):
+        """Remove the spare loop symbols that summaries brought in: by their value if the path knows it."""
+        tmp = set(LOOP_SYMS[free:])
+        uses = lambda e: e is not None and any(x in tmp for x, _ in e.t)
+        if not any(uses(e) for v in st.regs for e in (v.iv.lo, v.iv.hi)) and not tmp & set(st.env):
+            return st
+        st = _solve(State(st.regs, st.stack, st.env, st.flags), 0, tmp)
+        sub = {x: Aff(r[0]) for x, r in st.env.items() if x in tmp and r[0] == r[1]}
+        fix = lambda v: val_subst(v, sub)
+        gone = lambda v: any(uses(e) for e in (v.iv.lo, v.iv.hi, v.iv.an))
+        regs = [TOP if gone(v) else v for v in map(fix, st.regs)]
+        stack = {o: (size, v) for o, (size, v) in ((o, (size, fix(v))) for o, (size, v) in st.stack.items()) if not gone(v)}
+        env = {x: val for x, val in st.env.items() if x not in tmp and x != '<='}
+        for f in st.env.get('<=', ()):
+            if not uses(f.subst(sub)):
+                env = add_fact(env, f.subst(sub))
+        return State(regs, stack, env)
+
+    def around(head, st, body, cmps=None, depth=0, free=len(LOOP_SYMS)):
+        """States coming back to the loop head along every path through the body, or None.
+
+        A loop inside the body is not followed round: at its head the state is replaced
+        by a summary, and from there the walk goes once through it and on.
+        """
         out, todo, n = [], [(head, st.copy(), frozenset())], 0
         while todo:
             pc, st, seen = todo.pop()
@@ -522,8 +654,14 @@ def analyze(fn, contract, callees, max_rounds=2000):
                 i = insn(pc)
                 if i is None:
                     break
+                if pc in heads and pc != head and pc in seen:
+                    break  # round the inner loop: its summary stands for this
                 if n > 3000 or pc in seen:
-                    return None  # too big, or a loop inside the loop
+                    return None  # too big, or not a properly nested loop
+                if pc in heads and pc != head:
+                    st = summary(pc, settle(st, free), depth, free)  # (spare symbols of an earlier loop go first)
+                    if st is None:
+                        return None
                 seen = seen | {pc}
                 if cmps is not None and i.mnem == 'jcc' and st.flags is not None:
                     cmps.append((st.flags[2], st.flags[4]))  # what the branch compares
@@ -532,7 +670,7 @@ def analyze(fn, contract, callees, max_rounds=2000):
                     if target is None:
                         st2 = s
                     elif target == head:
-                        out.append(s)
+                        out.append(settle(s, free))
                     elif target in body:
                         todo.append((target, s, seen))
                 st = st2
@@ -540,25 +678,33 @@ def analyze(fn, contract, callees, max_rounds=2000):
                     break
                 pc += i.size
                 if pc == head:
-                    out.append(st)
+                    out.append(settle(st, free))
                     break
                 if pc in points and pc not in body:
                     break
         return out
 
     pins = {}
-    for head in sorted({q for _, q in back}):
-        if len(pins) == len(LOOP_SYMS) or head not in inv:
+    for head in sorted(heads, key=lambda h: (-len(natural(h)), h)):  # enclosing loops first
+        # A loop's symbol means something only inside the loop, so loops that do not
+        # enclose one another can share it: this one takes the first its enclosing loops left.
+        n, body = len({x for x, b in owner if head in b}), natural(head)
+        if n >= len(LOOP_SYMS) or head not in inv:
             continue
-        incoming = [(p, s) for p in inv for target, s, _ in flows(p, inv[p].copy()) if target == head]
-        pin = _propose(LOOP_SYMS[len(pins)], inv[head], reach(head, graph) & reach(head, rev) | {head},
-                       incoming, lambda st, body, cmps=None, head=head: around(head, st, body, cmps))
+        sym = LOOP_SYMS[n]
+        incoming = [(p, s if p in body else _project(_solve(s, 0, (sym,)), (sym,)))
+                    for p in inv for target, s, _ in flows(p, inv[p].copy()) if target == head]
+        if head == lo:  # the function starts at the loop head
+            incoming.append((None, initial_state(contract)))
+        pin = _propose(sym, inv[head], body, incoming,
+                       lambda st, body, cmps=None, head=head, free=n + 1: around(head, st, body, cmps, 0, free))
         if pin:
+            owner.append((sym, body))
             pins[head] = pin
             inv, n, done = fixpoint(pins)  # later loops are looked at in the light of this one
             rounds += n
     if pins:
         cert2 = certificate(inv, pins)
         if _accepted(fn, contract, callees, cert2):
-            return cert2, {'rounds': rounds, 'converged': done, 'loop symbols': len(pins)}
+            return cert2, {'rounds': rounds, 'converged': done, 'loops with a symbol': len(pins)}
     return cert, notes

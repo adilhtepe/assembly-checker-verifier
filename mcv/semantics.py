@@ -11,7 +11,8 @@ Policy enforced here, per instruction:
   * only direct jumps/calls; calls go to functions whose contract is satisfied
   * ret happens with rsp restored and callee-saved registers restored
 """
-from .domain import (LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
+from math import gcd
+from .domain import (loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
                      derived, dsym, srange, residue, add_fact, _set_range, MAX_NAME,
@@ -29,16 +30,19 @@ class Violation(Exception):
 
 
 class State:
-    __slots__ = ('regs', 'stack', 'env', 'flags')
+    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools')
 
-    def __init__(self, regs, stack, env, flags=None):
+    def __init__(self, regs, stack, env, flags=None, bools=None):
         self.regs = regs    # 16 Vals
         self.stack = stack  # entry-rsp-relative offset -> (size, Val)
         self.env = env      # symbol -> (lo, hi)
         self.flags = flags  # None | (width, regA, valA, regB, valB, kind, parity)
+        # register -> (condition code, flags): its low byte is 1 if that condition held on
+        # those flags, else 0 (what setcc left there). Not part of invariants.
+        self.bools = bools or {}
 
     def copy(self):
-        return State(list(self.regs), dict(self.stack), self.env, self.flags)
+        return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools))
 
 
 class Ctx:
@@ -75,22 +79,31 @@ def _instantiate(s, i, defs):
 
     A loop symbol v is defined by a register whose value i gives as exactly
     rest + k*v. If s knows that register exactly, as e, then v = (e - rest) / k.
+    rest may mention loop symbols that other registers define; those are solved first.
     Symbols whose value s knows are replaced by it first, so that the division works out.
     """
     sub, known = {}, {}
     for x, val in s.env.items():
         if x != '<=' and not x.endswith('%') and val[0] == val[1]:
             known[x] = Aff(val[0])
-    for sym, r in defs.items():
-        a, b = i.regs[r], s.regs[r]
-        k = dict(a.iv.lo.t).get(sym) if a.iv.st == 0 else None
-        if not k or a.reg != b.reg or b.iv.st != 0:
+    todo = dict(defs)
+    while todo:  # a definition may rest on loop symbols defined by other registers: those first
+        for sym, r in sorted(todo.items()):
+            a, b = i.regs[r], s.regs[r]
+            k = dict(a.iv.lo.t).get(sym) if a.iv.st == 0 else None
+            if not k or a.reg != b.reg or b.iv.st != 0:
+                return None
+            rest = a.iv.lo - Aff(0, ((sym, k),))
+            if any(y not in sub for x, _ in rest.t for y in loop_syms(x)):
+                continue
+            e = (b.iv.lo - rest.subst(sub)).subst(known)
+            if not e.divisible(abs(k)):
+                return None
+            sub[sym] = Aff(e.c // k, tuple((x, q // k) for x, q in e.t))
+            del todo[sym]
+            break
+        else:
             return None
-        rest = a.iv.lo - Aff(0, ((sym, k),))
-        e = (b.iv.lo - rest).subst(known)
-        if any(x in LOOP_SYMS for x, _ in rest.t) or not e.divisible(abs(k)):
-            return None
-        sub[sym] = Aff(e.c // k, tuple((x, q // k) for x, q in e.t))
     return sub
 
 
@@ -112,8 +125,20 @@ def entails(s, i, defs=None):
             lo, hi = srange(sym, i.env)
             if not (leq(Aff(lo), e, s.env) and leq(e, Aff(hi), s.env)):
                 return 'range of %s' % sym
-        env = {x: tuple(f.subst(sub) for f in val) if x == '<=' else val
-               for x, val in i.env.items() if x not in sub}
+        env = {}
+        for x, val in i.env.items():
+            if x == '<=':
+                env[x] = tuple(f.subst(sub) for f in val)
+            elif x not in sub:
+                e = Aff(0, ((x, 1),)).subst(sub) if loop_syms(x) else None
+                if e is None:
+                    env[x] = val
+                elif not e.t:  # a remainder that the replacement turned into a number
+                    if not val[0] <= e.c <= val[1]:
+                        return 'range of %s' % x
+                else:  # ... or into another remainder: the range is now claimed of that one
+                    old = env.get(e.t[0][0], val)
+                    env[e.t[0][0]] = (max(old[0], val[0]), min(old[1], val[1]))
         i = State([val_subst(v, sub) for v in i.regs],
                   {off: (size, val_subst(v, sub)) for off, (size, v) in i.stack.items()}, env)
     for sym, val in i.env.items():
@@ -153,6 +178,17 @@ def fit(v, size, env):
             return vconst(c % m)
         if within(v.iv, 0, m - 1, env):
             return v
+        # The result is v mod m. What v is known to be congruent to, modulo a divisor
+        # of m, stays true of it; and if that is modulo m itself and lies in range,
+        # it is the result.
+        an, g = (v.iv.lo, m) if v.iv.st == 0 else (v.iv.an, gcd(v.iv.st, m))
+        if g == m:  # (tried as it stands and with coefficients moved to the range around zero: -1 for m - 1)
+            near = lambda k: (k + m // 2) % m - m // 2
+            for e in (an, Aff.of(near(an.c), {x: near(k) for x, k in an.t})):
+                if within(exact(e), 0, m - 1, env):
+                    return Val(None, exact(e))
+        if g > 1:
+            return Val(None, iv(Aff(0), Aff(m - 1), g, an))
     return Val(None, rng(0, m - 1))
 
 
@@ -182,6 +218,7 @@ def set_reg(st, cx, r, v):
             cx.fail('stack pointer leaves the frame or is not known exactly')
             st.stack.clear()
     st.regs[r] = v
+    st.bools.pop(r, None)
     f = st.flags
     if f is not None and (f[1] == r or f[3] == r):
         st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6])
@@ -237,7 +274,10 @@ def load(st, cx, a, size):
 def store(st, cx, a, size, v):
     kind = access(st, cx, a, size, True)
     if kind == 'bad':
-        st.stack.clear()
+        # (only reached when not strict: the analyzer goes on. A store aimed at another
+        # region is taken to stay off the stack; the verifier will insist on the bounds.)
+        if a.reg is None or a.reg == STACK:
+            st.stack.clear()
     elif kind == 'stack':
         lo, hi = amin(a.iv.lo, st.env), amax(a.iv.hi, st.env) + size
         for off in [o for o, (s, _) in st.stack.items() if o < hi and o + s > lo]:
@@ -312,9 +352,15 @@ def hull(a, b, ea, eb):
 def and_symbolic(v, mask, w, env):
     """v & mask as an exact value, when v is a known expression and the mask keeps or clears the low k bits."""
     c, e = const_of(mask), v.iv.lo
-    if c is None or v.reg is not None or v.iv.st != 0 or not e.t:
+    if c is None or v.reg is not None:
         return None
     mk = c % (1 << (8 * w))
+    if v.iv.st > 1 and v.iv.an.t and mk + 1 >= 2 and v.iv.st % (mk + 1) == 0 and mk & (mk + 1) == 0:
+        # only v's remainder modulo the stride is known: enough for the low bits, if the mask asks for no more
+        name = dsym(v.iv.an, mk + 1)
+        return Val(None, exact(Aff.of(0, {name: 1}))) if len(name) <= MAX_NAME else None
+    if v.iv.st != 0 or not e.t:
+        return None
     for m, low in ((mk + 1, True), ((1 << (8 * w)) - mk, False)):
         if 2 <= m <= 1 << 32 and m & (m - 1) == 0:
             name = dsym(e, m)  # e mod m: the low bits of the machine word
@@ -424,6 +470,18 @@ def refine(st, cx, cc):
         return st
     w, ra, va, rb, vb, kind, par = f
     for item in (par or ()) if rel in ('eq', 'ne') else ():
+        if item[0] == 'sub':
+            continue
+        if item[0] == 'bool':
+            # A byte left by setcc is zero: its condition did not hold. It is the only
+            # byte tested and not zero: the condition held.
+            if rel == 'eq' or item[3]:
+                st.flags = item[2]
+                st = refine(st, cx, item[1] ^ (rel == 'eq'))
+                if st is None:
+                    return None
+                st.flags = f
+            continue
         if item[0] == 'mod':
             fact = item[2] if rel == 'eq' else item[3]
             env = constrain_mod(st.env, item[1], fact[0], fact[1]) if fact is not None else st.env
@@ -437,6 +495,14 @@ def refine(st, cx, cc):
             return st
         rel = 'lt' if rel == 's' else 'ge'
     elif kind == 'res' and rel not in ('eq', 'ne'):
+        sub = next((item for item in par or () if item[0] == 'sub'), None)
+        if sub is None:
+            return st
+        # sub sets the flags cmp would: an ordering condition compares the operands as they were
+        st.flags = (w, None, sub[1], None, sub[2], 'cmp', None)
+        st = refine(st, cx, cc)
+        if st is not None:
+            st.flags = f
         return st
     signed = not rel.endswith('u')
     rel = rel.rstrip('u')
@@ -448,10 +514,12 @@ def refine(st, cx, cc):
         return st
     env, A, B = st.env, va.iv, vb.iv
     h, m = 1 << (8 * w - 1), 1 << (8 * w)
-    if va.reg is not None:
+    if va.reg is not None and (w != 8 or rel not in ('eq', 'ne')):
         if w != 8 or not (_in_region(cx, va.reg, A, env) and _in_region(cx, vb.reg, B, env)):
             return st
     elif rel in ('eq', 'ne'):
+        # (two pointers into one region are the same word exactly when their offsets
+        # are, wherever they point: only ordering needs them to lie inside it)
         if not (within(A, -h, h - 1, env) and within(B, -h, h - 1, env)) and \
            not (within(A, 0, m - 1, env) and within(B, 0, m - 1, env)):
             return st
@@ -480,11 +548,14 @@ def refine(st, cx, cc):
                 env = constrain_le0(x.lo - y.hi, env)
                 if env is None:
                     return None
-        if A.st == 0 and B.st == 0:
+        if A.st == 0 and B.st == 0:  # two known values, and the path now knows they agree
             env = constrain_eq0(A.lo - B.lo, env)
             if env is None:
                 return None
-        if A.st == 0 or B.st == 0:  # equal to a single known value: both are that value
+            # (a plain number takes the other's expression, which says more further on;
+            # two expressions each stay as they are)
+            A2, B2 = (B, B) if not A.lo.t else (A, A) if not B.lo.t else (A, B)
+        elif A.st == 0 or B.st == 0:  # equal to a single known value: both are that value
             A2 = B2 = A if A.st == 0 else B
         else:
             A2 = with_lo(with_hi(A, tighter_hi(A.hi, B.hi, env)), tighter_lo(A.lo, B.lo, env))
@@ -497,9 +568,12 @@ def refine(st, cx, cc):
             if env is None:
                 return None
             if len(e.t) > 1:  # e != 0 and of known sign: it is at least one away from zero
-                if leq(Aff(0), e, env):
+                pos, neg = leq(Aff(0), e, env), leq(e, Aff(0), env)
+                if pos and neg:
+                    return None  # e is zero after all: this branch is not taken
+                if pos:
                     env = add_fact(env, Aff(1) - e)
-                elif leq(e, Aff(0), env):
+                elif neg:
                     env = add_fact(env, e + 1)
         elif B.st == 0:
             A2 = _exclude(A, B.lo, env)
@@ -591,6 +665,7 @@ def do_call(ins, st, cx):
     if callee is not None and callee.ret is not None:
         st.regs[RAX] = Val(None, rng(*callee.ret))
     st.flags = None
+    st.bools = {}
 
 
 # ---------------------------------------------------------------- transfer function
@@ -633,7 +708,9 @@ def step(ins, st, cx):
     if m == 'test':
         a, b = read(st, cx, ops[0]), read(st, cx, ops[1])
         if ops[0] == ops[1]:
-            st.flags = (w, regof(ops[0]), a, None, ZERO, 'cmp', None)
+            par = (('bool',) + st.bools[ops[0][1]] + (True,),) if w == 1 and ops[0][0] == 'r' and ops[0][1] in st.bools \
+                else None
+            st.flags = (w, regof(ops[0]), a, None, ZERO, 'cmp', par)
         else:  # flags describe a & b, which is not stored anywhere
             r = fit(alu('and', a, b, w, False, env), w, env)
             st.flags = (w, None, r, None, ZERO, 'cmp', bit_flags(a, b, w))
@@ -649,6 +726,11 @@ def step(ins, st, cx):
             r = alu(m, a, b, w, ops[0] == ops[1] and ops[0][0] == 'r', env)
             if m == 'and' and ops[0] != ops[1]:
                 par = bit_flags(a, b, w)
+            if m == 'sub':
+                par = (('sub', a, b),)
+            if m == 'or' and w == 1 and ops[0][0] == 'r' and ops[1][0] == 'r':
+                # the result is zero exactly when both bytes are
+                par = tuple(('bool',) + st.bools[o[1]] + (ops[0] == ops[1],) for o in set(ops) if o[1] in st.bools)
         r = fit(r, w, env)
         write(st, cx, ops[0], r, w)
         if m in ('adc', 'sbb'):
@@ -738,7 +820,10 @@ def step(ins, st, cx):
         write(st, cx, ops[0], r, w)
         return nxt
     if m == 'set':
+        f = st.flags
         write(st, cx, ops[0], Val(None, rng(0, 1)), 1)
+        if f is not None and ops[0][0] == 'r':  # (the flags are kept without their registers: those may change)
+            st.bools[ops[0][1]] = (ins.cc, (f[0], None, f[2], None, f[4], f[5], f[6]))
         return nxt
     cx.fail('instruction not allowed by the policy: %s' % m)
     return []

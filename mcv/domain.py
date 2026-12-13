@@ -61,12 +61,25 @@ MAX_FACTS = 8
 LOOP_SYMS = ('v0', 'v1', 'v2', 'v3')  # per-invariant symbols, each defined by a register
 
 
+_LOOPS = {}
+
+
+def loop_syms(s):
+    """The loop symbols that symbol s is or, for a derived symbol, is made of."""
+    out = _LOOPS.get(s)
+    if out is None:
+        d = derived(s)
+        out = _LOOPS[s] = frozenset((s,) if s in LOOP_SYMS else
+                                    (y for x, _ in d[0].t for y in loop_syms(x)) if d else ())
+    return out
+
+
 class Symbols:
     """The set of valid symbol names over the given base symbols."""
 
     def __init__(self, bases, extra=()):
         self.bases = bases
-        self.extra = extra  # loop symbols: valid on their own, not inside a derived name
+        self.extra = extra  # loop symbols
 
     def __contains__(self, name):
         if name in self.bases or name in self.extra:
@@ -78,7 +91,7 @@ class Symbols:
         if not (2 <= mod <= 1 << 32 and mod & (mod - 1) == 0):
             return False
         try:
-            inner = parse_aff(m.group(2), Symbols(self.bases))
+            inner = parse_aff(m.group(2), self)
         except ValueError:
             return False
         return bool(inner.t) and dsym(inner, mod) == name  # only the canonical spelling
@@ -136,12 +149,26 @@ class Aff:
         return self.c if not self.t else repr(self)
 
     def subst(self, sub):
-        """Replace the symbols in sub (symbol -> Aff) by their expressions."""
-        if not any(x in sub for x, _ in self.t):
+        """Replace the symbols in sub (symbol -> Aff) by their expressions.
+
+        A derived symbol built on a replaced one becomes the remainder of the new
+        expression: mod4(v0+1) with v0 := v0+1 is mod4(v0+2), with v0 := 7 it is 0.
+        """
+        if not any(x in sub or (x[0] == 'm' and any(y in x for y in sub)) for x, _ in self.t):
             return self
         out = Aff(self.c)
         for x, k in self.t:
-            out = out + (sub[x].scale(k) if x in sub else Aff(0, ((x, k),)))
+            if x in sub:
+                out = out + sub[x].scale(k)
+                continue
+            d = derived(x)
+            if d:
+                e = d[0].subst(sub)
+                if e is not d[0]:
+                    e = Aff.of(e.c % d[1], {y: q % d[1] for y, q in e.t})
+                    out = out + (Aff(0, ((dsym(e, d[1]), k),)) if e.t else Aff(e.c * k))
+                    continue
+            out = out + Aff(0, ((x, k),))
         return out
 
 
@@ -263,6 +290,25 @@ def _slack(d, env, facts):
     return ub
 
 
+def _le0(d, env, facts):
+    """True only if d <= 0 follows from the ranges, one or two facts, and rounding to what d can be."""
+    ub = _slack(d, env, facts)
+    if ub <= 0:
+        return True
+    g = gcd(d.c, *(k for _, k in d.t))
+    if g > 1:  # d <= 0 exactly when d / g <= 0, and the smaller expression rounds better
+        d = Aff(d.c // g, tuple((s, k // g) for s, k in d.t))
+        ub = min(ub // g, _slack(d, env, facts))
+        if ub <= 0:
+            return True
+    mods = {derived(s)[1] for s, _ in d.t if derived(s)} | {mod for _, _, mod in _known_residues(env)}
+    for m in mods:
+        r = residue(d, m, env)  # d <= ub and d == r (mod m): round ub down onto that class
+        if r is not None and ub - (ub - r) % m <= 0:
+            return True
+    return False
+
+
 def _combine(d, facts, env, budget):
     """True only if d <= 0 follows from the ranges and some of the facts, each scaled as needed.
 
@@ -280,7 +326,9 @@ def _combine(d, facts, env, budget):
             budget[0] -= 1
             g = gcd(x, y)
             e = d.scale(abs(y) // g) - f.scale(abs(x) // g)
-            if amax(e, env) <= 0 or _combine(e, facts[:i] + facts[i + 1:], env, budget):
+            rest = facts[:i] + facts[i + 1:]
+            if amax(e, env) <= 0 or (any(derived(z) for z, _ in e.t) and _le0(e, env, rest)) \
+               or _combine(e, rest, env, budget):
                 return True
     return False
 
@@ -297,25 +345,14 @@ def leq(a, b, env):
             facts += (Aff(0, ((x, 1),)) - inner,)
             if amax(inner, env) < m:
                 facts += (inner - Aff(0, ((x, 1),)),)
-    ub = _slack(d, env, facts)
-    if ub <= 0:
-        return True
-    g = gcd(d.c, *(k for _, k in d.t))
-    if g > 1:  # d <= 0 exactly when d / g <= 0, and the smaller expression rounds better
-        d = Aff(d.c // g, tuple((s, k // g) for s, k in d.t))
-        ub = min(ub // g, _slack(d, env, facts))
-        if ub <= 0:
-            return True
-    mods = {derived(s)[1] for s, _ in d.t if derived(s)} | {mod for _, _, mod in _known_residues(env)}
-    for m in mods:
-        r = residue(d, m, env)  # d <= ub and d == r (mod m): round ub down onto that class
-        if r is not None and ub - (ub - r) % m <= 0:
-            return True
-    return _combine(d, facts, env, [200])
+    return _le0(d, env, facts) or _combine(d, facts, env, [200])
 
 
 def add_fact(env, f):
     """Record that f <= 0 holds on this path."""
+    one = {s: Aff(r[0]) for s, r in ((s, srange(s, env)) for s, _ in f.t) if r[0] == r[1]}
+    if one:  # symbols with a single possible value count as constants, which lets the rounding below see them
+        f = f.subst(one)
     for m in {derived(s)[1] for s, _ in f.t if derived(s)}:
         r = residue(f, m, env)
         if r:  # f <= 0 and f == r (mod m): f is at most the largest such value, r - m
@@ -352,7 +389,10 @@ def exact(e):
 
 def divisible(e, m, env):
     """True only if m divides e for every symbol valuation allowed by env."""
-    return residue(e, m, env) == 0
+    r = residue(e, m, env)
+    if r is None and e.t and '<=' in env:  # nothing known about its remainder, but the facts may say it is zero
+        return leq(e, Aff(0), env) and leq(Aff(0), e, env)
+    return r == 0
 
 
 def rng(lo, hi):
@@ -369,7 +409,8 @@ def vconst(c):
 
 
 def is_top(v):
-    return v.reg is None and v.iv.lo is None and v.iv.hi is None
+    """Does v say nothing? (A value without bounds may still say what it is congruent to.)"""
+    return v.reg is None and v.iv.lo is None and v.iv.hi is None and v.iv.st <= 1
 
 
 def const_of(v):

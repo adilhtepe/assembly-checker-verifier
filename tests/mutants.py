@@ -10,7 +10,7 @@ dst = sys.argv[1] if len(sys.argv) > 1 else os.path.join(tempfile.mkdtemp(prefix
 M = [
  ('semantics.py', "d = -1 if rel == 'lt' else 0", 'd = 0'),
  ('semantics.py', 'return with_hi(i, e + (-step))', 'return with_hi(i, e + (-step - 1))'),
- ('semantics.py', '        if within(v.iv, 0, m - 1, env):\n            return v\n    return Val(None, rng(0, m - 1))', '        return v\n    return Val(None, rng(0, m - 1))'),
+ ('semantics.py', '        if within(v.iv, 0, m - 1, env):\n            return v\n        # The result', '        if True:\n            return v\n        # The result'),
  ('x86.py', '(rex & 4) << 1', '0'),
  ('x86.py', 'disp = imm(1)\n        elif mod == 2', 'disp = imm(1) & 0xFF\n        elif mod == 2'),
  ('semantics.py', 'amax(i.hi, env) + size > 0', 'amax(i.hi, env) + size > 8'),
@@ -58,14 +58,31 @@ M = [
  ('domain.py', '        if amin(inner, env) >= 0:\n            facts +=', '        if True:\n            facts +='),
  ('domain.py', '            if amax(inner, env) < m:', '            if True:'),
  ('domain.py', "            facts += (Aff(0, ((x, 1),)) - inner,)", "            facts += (inner - Aff(0, ((x, 1),)),)"),
- ('domain.py', '            inner = parse_aff(m.group(2), Symbols(self.bases))', '            inner = parse_aff(m.group(2), self)'),
- ('domain.py', '            out = out + (sub[x].scale(k) if x in sub else Aff(0, ((x, k),)))', '            out = out + (sub[x] if x in sub else Aff(0, ((x, k),)))'),
+ ('domain.py', '                out = out + sub[x].scale(k)\n', '                out = out + sub[x]\n'),
+ ('domain.py', '            d = derived(x)\n            if d:\n                e = d[0].subst(sub)', '            d = derived(x)\n            if False:\n                e = d[0].subst(sub)'),
+ ('domain.py', 'if e.t else Aff(e.c * k))', 'if e.t else Aff(e.c))'),
+ ('domain.py', '                    e = Aff.of(e.c % d[1], {y: q % d[1] for y, q in e.t})', '                    e = Aff.of(e.c, {y: q % d[1] for y, q in e.t})'),
+ ('domain.py', '    one = {s: Aff(r[0]) for s, r in', '    one = {s: Aff(r[0] + 1) for s, r in'),
+ ('semantics.py', '                    if not val[0] <= e.c <= val[1]:', '                    if False:'),
+ ('semantics.py', '                    env[e.t[0][0]] = (max(old[0], val[0]), min(old[1], val[1]))', '                    pass'),
+ ('semantics.py', "        st.flags = (w, None, sub[1], None, sub[2], 'cmp', None)", "        st.flags = (w, None, sub[2], None, sub[1], 'cmp', None)"),
+ ('semantics.py', "                st = refine(st, cx, item[1] ^ (rel == 'eq'))", "                st = refine(st, cx, item[1] ^ (rel != 'eq'))"),
+ ('semantics.py', "            if rel == 'eq' or item[3]:", "            if True:"),
+ ('semantics.py', '    st.regs[r] = v\n    st.bools.pop(r, None)', '    st.regs[r] = v'),
+ ('semantics.py', "            st.bools[ops[0][1]] = (ins.cc, (f[0], None, f[2], None, f[4], f[5], f[6]))", "            st.bools[ops[0][1]] = (ins.cc, f)"),
+ ('domain.py', 'and v.iv.hi is None and v.iv.st <= 1', 'and v.iv.hi is None'),
+ ('semantics.py', '            return Val(None, iv(Aff(0), Aff(m - 1), g, an))', '            return Val(None, iv(Aff(0), Aff(m - 1), m, an))'),
+ ('semantics.py', '                if within(exact(e), 0, m - 1, env):\n                    return Val(None, exact(e))', '                if True:\n                    return Val(None, exact(e))'),
+ ('semantics.py', 'and v.iv.st % (mk + 1) == 0 and mk & (mk + 1) == 0:', 'and mk & (mk + 1) == 0:'),
+ ('semantics.py', '        name = dsym(v.iv.an, mk + 1)\n', '        name = dsym(v.iv.an, 2 * mk + 2)\n'),
+ ('domain.py', '        return leq(e, Aff(0), env) and leq(Aff(0), e, env)\n    return r == 0', '        return leq(e, Aff(0), env)\n    return r == 0'),
+ ('semantics.py', '                if pos and neg:\n                    return None', '                if pos or neg:\n                    return None'),
  ('semantics.py', '            if not (leq(Aff(lo), e, s.env) and leq(e, Aff(hi), s.env)):', '            if False:'),
  ('semantics.py', '            if not (leq(Aff(lo), e, s.env) and leq(e, Aff(hi), s.env)):', '            if not leq(Aff(lo), e, s.env):'),
  ('semantics.py', '        if not k or a.reg != b.reg or b.iv.st != 0:', '        if not k or a.reg != b.reg or b.iv.lo is None:'),
- ('semantics.py', '        if any(x in LOOP_SYMS for x, _ in rest.t) or not e.divisible(abs(k)):', '        if any(x in LOOP_SYMS for x, _ in rest.t):'),
+ ('semantics.py', '            if not e.divisible(abs(k)):\n                return None', '            if False:\n                return None'),
  ('semantics.py', '        sub[sym] = Aff(e.c // k, tuple((x, q // k) for x, q in e.t))', '        sub[sym] = Aff(e.c // abs(k), tuple((x, q // abs(k)) for x, q in e.t))'),
- ('semantics.py', "        env = {x: tuple(f.subst(sub) for f in val) if x == '<=' else val", "        env = {x: () if x == '<=' else val"),
+ ('semantics.py', "                env[x] = tuple(f.subst(sub) for f in val)", "                env[x] = ()"),
  ('semantics.py', "        if x != '<=' and not x.endswith('%') and val[0] == val[1]:\n            known[x] = Aff(val[0])", "        if x != '<=' and not x.endswith('%'):\n            known[x] = Aff(val[0])"),
  ('semantics.py', '                  {off: (size, val_subst(v, sub)) for off, (size, v) in i.stack.items()}, env)', '                  {}, env)'),
  ('verifier.py', "    if not isinstance(defs, dict) or any(v not in LOOP_SYMS or r not in REGS for v, r in defs.items()):", "    if not isinstance(defs, dict) or any(r not in REGS for v, r in defs.items()):"),
@@ -104,7 +121,7 @@ def run(job):
 
 
 jobs = [j for j in enumerate(M) if len(sys.argv) < 3 or str(j[0]) in sys.argv[2].split(',')]  # optional: only these
-with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as ex:
+with ThreadPoolExecutor(max_workers=max(1, min(16, (os.cpu_count() or 2) // 2))) as ex:
     results = list(ex.map(run, jobs))
 for n, f, fails in results:
     print('M%-2d %-13s %-9s %s' % (n, f, 'CAUGHT' if fails else 'MISSED', ' '.join(fails)[:110]))
