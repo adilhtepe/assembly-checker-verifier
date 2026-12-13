@@ -1,17 +1,17 @@
 # Graph Report - assembly-checker-verifier  (2026-12-13)
 
 ## Corpus Check
-- 23 files · ~33,462 words
+- 26 files · ~41,676 words
 - Verdict: corpus is large enough that graph structure adds value.
-- Unclassified: 3 file(s) not represented in the graph (top: .s 2, (none) 1)
+- Unclassified: 4 file(s) not represented in the graph (top: .s 3, (none) 1)
 
 ## Summary
-- 442 nodes · 1298 edges · 13 communities (10 shown, 3 thin omitted)
-- Extraction: 98% EXTRACTED · 2% INFERRED · 0% AMBIGUOUS · INFERRED: 21 edges (avg confidence: 0.93)
+- 469 nodes · 1327 edges · 15 communities (12 shown, 3 thin omitted)
+- Extraction: 99% EXTRACTED · 1% INFERRED · 0% AMBIGUOUS · INFERRED: 13 edges (avg confidence: 0.92)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `549870de`
+- Built from commit: `4ea7ca14`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -19,16 +19,18 @@
 - analyzer.py
 - test_fuzz.py
 - emu.py
+- derived
 - u64
 - test_mcv.py
 - good.c
 - mcv — certificate-based safety verification of x86-64 machine code
 - bad.c
+- Findings
 - semantics.py
-- Aff
+- verifier.py
 
 ## God Nodes (most connected - your core abstractions)
-1. `Aff` - 64 edges
+1. `Aff` - 63 edges
 2. `step()` - 39 edges
 3. `leq()` - 35 edges
 4. `analyze()` - 28 edges
@@ -37,44 +39,48 @@
 7. `_propose()` - 22 edges
 8. `amax()` - 22 edges
 9. `decode()` - 22 edges
-10. `parse_aff()` - 21 edges
+10. `add_fact()` - 21 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `DomainTest` --uses--> `State`  [INFERRED]
-  tests/test_mcv.py → mcv/semantics.py
-- `DomainTest` --uses--> `Ctx`  [INFERRED]
-  tests/test_mcv.py → mcv/semantics.py
-- `GoodTest` --uses--> `Reject`  [INFERRED]
-  tests/test_mcv.py → mcv/verifier.py
-- `TamperTest` --uses--> `Reject`  [INFERRED]
-  tests/test_mcv.py → mcv/verifier.py
+- `load()` --calls--> `load_contracts()`  [EXTRACTED]
+  tests/test_mcv.py → mcv/contract.py
+- `load()` --calls--> `load_elf()`  [EXTRACTED]
+  tests/test_mcv.py → mcv/contract.py
 - `analyze()` --indirect_call--> `st()`  [INFERRED]
   mcv/analyzer.py → tests/test_mcv.py
+- `_bind()` --calls--> `Aff`  [EXTRACTED]
+  tests/emu.py → mcv/domain.py
+- `run_checked()` --calls--> `Ctx`  [EXTRACTED]
+  tests/emu.py → mcv/semantics.py
 
 ## Import Cycles
 - None detected.
 
-## Communities (13 total, 3 thin omitted)
+## Communities (15 total, 3 thin omitted)
 
 ### Community 0 - "analyzer.py"
 Cohesion: 0.07
-Nodes (42): _accepted(), analyze(), around(), certificate(), fixpoint(), merge(), flows(), insn() (+34 more)
+Nodes (39): _accepted(), analyze(), around(), certificate(), fixpoint(), merge(), flows(), insn() (+31 more)
 
 ### Community 2 - "test_fuzz.py"
-Cohesion: 0.06
-Nodes (28): Contract, Function, load_contracts(), load_elf(), _load(), main(), decode(), imm() (+20 more)
+Cohesion: 0.07
+Nodes (23): Contract, Function, load_contracts(), load_elf(), _load(), main(), decode(), imm() (+15 more)
 
 ### Community 3 - "emu.py"
-Cohesion: 0.08
-Nodes (21): Ctx, Violation, _bind(), contains(), _covers(), _eval(), execute(), ea() (+13 more)
+Cohesion: 0.10
+Nodes (17): _bind(), contains(), _covers(), _eval(), execute(), ea(), get(), put() (+9 more)
+
+### Community 4 - "derived"
+Cohesion: 0.09
+Nodes (16): _Any, _combine(), constrain_mod(), constrain_ne0(), derived(), _known_residues(), _le0(), residue() (+8 more)
 
 ### Community 5 - "u64"
 Cohesion: 0.21
 Nodes (14): block4(), fill_rows(), isort(), pairs(), rev_rows(), spread_sums(), sums_down(), tri() (+6 more)
 
 ### Community 6 - "test_mcv.py"
-Cohesion: 0.09
-Nodes (14): certify_all(), verify_all(), verify_function(), build(), configs(), bad_elf(), BadTest, GoodTest (+6 more)
+Cohesion: 0.06
+Nodes (21): certify_all(), verify_all(), verify_function(), build(), configs(), have(), run_concrete(), run() (+13 more)
 
 ### Community 7 - "good.c"
 Cohesion: 0.26
@@ -88,13 +94,17 @@ Nodes (9): Assumptions (the trusted base beyond the code), Contracts, Evidence, 
 Cohesion: 0.43
 Nodes (4): fill_too_far(), get_unchecked(), smash(), sum_off_by_one()
 
-### Community 13 - "semantics.py"
-Cohesion: 0.07
-Nodes (58): amax(), amin(), _Any, _combine(), const_of(), constrain_eq0(), constrain_le0(), constrain_mod() (+50 more)
+### Community 11 - "Findings"
+Cohesion: 0.11
+Nodes (18): 10. Confidence: medium (votes: 3-0), 1. Confidence: high (votes: 3-0 on all merged claims), 2. Confidence: high (votes: 3-0 on all merged claims), 3. Confidence: high (votes: 3-0 on all merged claims), 4. Confidence: medium (votes: 3-0), 5. Confidence: medium (votes: 3-0), 6. Confidence: medium (votes: 3-0), 7. Confidence: medium (votes: 3-0) (+10 more)
 
-### Community 15 - "Aff"
+### Community 13 - "semantics.py"
 Cohesion: 0.06
-Nodes (20): _bound(), _join_val(), _known(), _scrub(), fix(), Aff, divisible(), dsym() (+12 more)
+Nodes (54): fix(), Aff, amax(), amin(), const_of(), constrain_eq0(), divisible(), dsym() (+46 more)
+
+### Community 15 - "verifier.py"
+Cohesion: 0.12
+Nodes (14): _defs(), _loopy(), _scrub(), loop_syms(), parse_aff(), val_from_json(), Ctx, entails() (+6 more)
 
 ## Knowledge Gaps
 - **3 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
@@ -102,17 +112,17 @@ Nodes (20): _bound(), _join_val(), _known(), _scrub(), fix(), Aff, divisible(), 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Aff` connect `Aff` to `analyzer.py`, `test_fuzz.py`, `emu.py`, `semantics.py`?**
-  _High betweenness centrality (0.111) - this node is a cross-community bridge._
-- **Are the 3 inferred relationships involving `Aff` (e.g. with `and_symbolic()` and `check_ret()`) actually correct?**
-  _`Aff` has 3 INFERRED edges - model-reasoned connections that need verification._
+- **Why does `Aff` connect `semantics.py` to `analyzer.py`, `emu.py`, `derived`, `test_mcv.py`, `verifier.py`?**
+  _High betweenness centrality (0.099) - this node is a cross-community bridge._
+- **Are the 2 inferred relationships involving `Aff` (e.g. with `and_symbolic()` and `check_ret()`) actually correct?**
+  _`Aff` has 2 INFERRED edges - model-reasoned connections that need verification._
 - **Should `analyzer.py` be split into smaller, more focused modules?**
-  _Cohesion score 0.06557377049180328 - nodes in this community are weakly interconnected._
-- **Why does `analyze()` connect `analyzer.py` to `test_fuzz.py`, `emu.py`, `test_mcv.py`, `semantics.py`, `Aff`?**
-  _High betweenness centrality (0.041) - this node is a cross-community bridge._
+  _Cohesion score 0.07142857142857142 - nodes in this community are weakly interconnected._
+- **Why does `analyze()` connect `analyzer.py` to `test_fuzz.py`, `semantics.py`, `test_mcv.py`, `verifier.py`?**
+  _High betweenness centrality (0.038) - this node is a cross-community bridge._
 - **Should `test_fuzz.py` be split into smaller, more focused modules?**
-  _Cohesion score 0.05639097744360902 - nodes in this community are weakly interconnected._
-- **Why does `decode()` connect `test_fuzz.py` to `analyzer.py`, `emu.py`?**
-  _High betweenness centrality (0.035) - this node is a cross-community bridge._
+  _Cohesion score 0.06818181818181818 - nodes in this community are weakly interconnected._
+- **Why does `decode()` connect `test_fuzz.py` to `analyzer.py`, `emu.py`, `test_mcv.py`, `verifier.py`?**
+  _High betweenness centrality (0.032) - this node is a cross-community bridge._
 - **Should `emu.py` be split into smaller, more focused modules?**
-  _Cohesion score 0.07676767676767676 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.10252100840336134 - nodes in this community are weakly interconnected._

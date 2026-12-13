@@ -1,0 +1,21 @@
+{"functions": {
+ "h_ok":           {"args": {"rdi": {"ptr": 8}}, "frame": 0},
+ "h_alloca":       {"args": {"rsi": {"int": [0, 1000000]}}, "frame": 64},
+ "h_creep":        {"args": {"rsi": {"int": [0, 1000000]}}, "frame": 64},
+ "h_caller_frame": {},
+ "h_guard_skip":   {},
+ "h_check_late":   {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "h_check_narrow": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "h_data_as_code": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "h_call_checked": {"args": {"rdi": {"ptr": 8}, "rsi": {"int": [0, 16]}}},
+ "h_call_mid":     {"args": {"rdi": {"ptr": 8}}},
+ "h_table_jump":   {"args": {"rsi": {"int": [0, 1000]}}},
+ "h_no_base":      {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000000]}}},
+ "h_breaks_rbx":   {"frame": 0},
+ "h_trusts_rbx":   {"args": {"rdi": {"ptr": 8}}},
+ "h_halt":         {},
+ "h_string":       {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+ "h_segment":      {"args": {"rdi": {"ptr": 8}}},
+ "h_addr32":       {"args": {"rdi": {"ptr": 8}}},
+ "h_opsize":       {"args": {"rdi": {"ptr": 8}}}
+}}

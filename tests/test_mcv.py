@@ -3,6 +3,7 @@
   DecoderTest    the trusted decoder agrees with GNU objdump, instruction by instruction
   GoodTest       safe compiler output is certified and verified (completeness)
   BadTest        unsafe code is rejected whatever certificate accompanies it
+  HistoryTest    bugs that other sandboxing toolchains and verifiers have had are rejected
   TamperTest     corrupted or forged certificates never crash and never help unsafe code
   SoundnessTest  verified functions run in a concrete emulator in lockstep with the
                  abstract semantics; the abstraction must cover every execution
@@ -150,6 +151,7 @@ class DecoderTest(unittest.TestCase):
         for tag, cmd in configs().items():
             self.check_elf(build('good-' + tag, ['good.c'], cmd), must_decode=True)
         self.check_elf(bad_elf(), must_decode=False)
+        self.check_elf(build('hist', ['hist.s'], ['gcc']), must_decode=False)
 
     def test_generated_encodings(self):
         """Thousands of register/memory/immediate combinations, assembled by GNU as."""
@@ -828,6 +830,79 @@ class BadTest(unittest.TestCase):
         self.assertGreater(len(results), 20)
         for name, why in results.items():
             self.assertIsNotNone(why, '%s was accepted' % name)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class HistoryTest(unittest.TestCase):
+    """hist.s: unsafe code modelled on bugs of MiSFIt, PittSFIeld, Native Client, Lucet and VeriWasm."""
+    FAULTS = ('h_alloca', 'h_creep', 'h_caller_frame', 'h_guard_skip', 'h_check_late', 'h_check_narrow',
+              'h_no_base', 'h_opsize', 'h_trusts_rbx')
+    REFUSED = ('h_halt', 'h_string', 'h_segment', 'h_addr32')   # the decoder does not accept these at all
+
+    def setUp(self):
+        self.contracts, self.funcs, self.callees = load(build('hist', ['hist.s'], ['gcc']), 'hist.json')
+        self.cert = certify_all(self.contracts, self.funcs, self.callees)
+
+    def test_each_is_rejected(self):
+        results = verify_all(self.contracts, self.funcs, self.callees, self.cert, out=None)
+        self.assertEqual(len(results), 19)
+        self.assertIsNone(results.pop('h_ok'))
+        self.assertIsNone(results.pop('h_trusts_rbx'))           # see test_a_caller_is_only_as_good_as_its_callees
+        for name, why in results.items():
+            self.assertIsNotNone(why, '%s was accepted' % name)
+            self.assertEqual('unsupported' in why, name in self.REFUSED, '%s: %s' % (name, why))
+        # the reasons are the intended ones, not accidents
+        for name, text in (('h_alloca', 'stack pointer'), ('h_creep', 'stack pointer'), ('h_guard_skip', 'stack pointer'),
+                           ('h_caller_frame', 'outside the frame'), ('h_check_late', 'outside region'),
+                           ('h_check_narrow', 'outside region'), ('h_data_as_code', 'jmp_ind'),
+                           ('h_call_checked', 'call_ind'), ('h_call_mid', 'without a contract'),
+                           ('h_table_jump', 'jmp_ind'), ('h_no_base', 'callee contract'),
+                           ('h_breaks_rbx', 'callee-saved'), ('h_opsize', 'read-only')):
+            self.assertIn(text, results[name], name)
+
+    def test_no_certificate_helps(self):
+        rnd, tried = random.Random(5), 0
+        for name, c in self.cert['functions'].items():
+            if name in ('h_ok', 'h_trusts_rbx'):
+                continue
+            for forged in [{'points': {}}] + [mutate(c, rnd) for _ in range(60)]:
+                tried += 1
+                try:
+                    verify_function(self.funcs[name], self.contracts[name], self.callees, forged)
+                except Reject:
+                    continue
+                self.fail('%s accepted with %s' % (name, json.dumps(forged)))
+        self.assertGreater(tried, 1000)
+
+    def test_they_do_go_wrong(self):
+        by_addr = {f.addr: f for f in self.funcs.values()}
+        for name in self.FAULTS:
+            faults = 0
+            for seed in range(40):
+                cpu, mem, _, _ = make_run(self.contracts, self.funcs, name, random.Random(seed))
+                try:
+                    run_concrete(by_addr, self.funcs[name].addr, cpu, mem)
+                except Fault:
+                    faults += 1
+            self.assertGreater(faults, 0, name)
+
+    def test_a_caller_is_only_as_good_as_its_callees(self):
+        """A function is checked against the contracts of what it calls, and against the calling
+        convention. Alone, a caller of a function that breaks the convention verifies; the
+        program does not, and the command line says so."""
+        verify_function(self.funcs['h_trusts_rbx'], self.contracts['h_trusts_rbx'], self.callees,
+                        self.cert['functions']['h_trusts_rbx'])
+        with self.assertRaises(Reject):
+            verify_function(self.funcs['h_breaks_rbx'], self.contracts['h_breaks_rbx'], self.callees,
+                            self.cert['functions']['h_breaks_rbx'])
+        path = os.path.join(_dir.name, 'hist.cert.json')
+        with open(path, 'w') as f:
+            json.dump(self.cert, f)
+        run = subprocess.run([sys.executable, '-m', 'mcv', 'verify', build('hist', ['hist.s'], ['gcc']),
+                              os.path.join(PROGRAMS, 'hist.json'), path], capture_output=True, text=True,
+                             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn('2 of 19 functions verified', run.stdout)
 
 
 def mutate(cert, rnd):

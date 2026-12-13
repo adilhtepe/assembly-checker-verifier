@@ -143,13 +143,16 @@ invariant stored there. By induction every reachable state is covered.
 - Calls follow the System V ABI: a callee may clobber every caller-saved
   register. GCC's `-fipa-ra` breaks this assumption in the code it emits, so
   build with `-fno-ipa-ra`.
+- A function is checked against the contracts of the functions it calls and
+  against the calling convention, so its verdict holds only if those functions
+  verify too. `mcv verify` reports failure unless every function does.
 - Signal handlers respect the 128-byte red zone.
 - The trusted modules are correct. They are tested (below) but not formally
   proved or independently reviewed.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 36 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 40 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -187,6 +190,13 @@ invariant stored there. By induction every reachable state is covered.
   counter, an inner loop running to the outer loop's end, two tests combined
   in a byte with `and` instead of `or`, an index computed in 32 bits, …): each safe one verifies and runs clean
   in the interpreter, each unsafe one is rejected and faults when run.
+- **Bugs others have had.** `tests/programs/hist.s` holds 18 unsafe functions
+  modelled on bugs of MiSFIt, PittSFIeld, Native Client, Lucet and VeriWasm
+  (after the suite in the VeriWasm paper, which spells out only some of its
+  eleven), plus instruction prefixes that change what the CPU runs. All but
+  one are rejected, whatever certificate accompanies them, and those that can
+  be run fault. The exception verifies on its own but calls a function that
+  does not, so the program as a whole is refused.
 - **Unsafe code is rejected.** 31 more functions (off-by-one loops, signed or 32-bit
   bounds checks, stale flags, return-address overwrite, hidden instructions
   reached by jumping into an immediate, bad calls, unrolled loops with a missing
