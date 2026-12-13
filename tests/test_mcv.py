@@ -226,6 +226,55 @@ class DecoderTest(unittest.TestCase):
                 pass
 
 
+# ------------------------------------------------------------------ domain
+
+class DomainTest(unittest.TestCase):
+    """Direct checks of the congruence reasoning that proofs about unrolled loops rest on."""
+
+    def test_divisible(self):
+        from mcv.domain import Aff, divisible
+        n = Aff.of(0, {'rsi': 1})
+        self.assertTrue(divisible(Aff(6), 2, {}))
+        self.assertFalse(divisible(Aff(7), 2, {}))
+        self.assertTrue(divisible(n.scale(4) + 8, 4, {}))
+        self.assertFalse(divisible(n.scale(4) + 6, 4, {}))
+        self.assertFalse(divisible(n, 2, {}))                    # parity of n unknown
+        self.assertTrue(divisible(n, 2, {'rsi%': (2, 0)}))
+        self.assertFalse(divisible(n, 2, {'rsi%': (2, 1)}))
+        self.assertTrue(divisible(n + 1, 2, {'rsi%': (2, 1)}))
+        self.assertTrue(divisible(n.scale(8) + 8, 16, {'rsi%': (2, 1)}))
+        self.assertFalse(divisible(n.scale(8), 16, {'rsi%': (2, 1)}))
+        self.assertFalse(divisible(n, 4, {'rsi%': (2, 0)}))      # even does not mean multiple of 4
+
+    def test_constrain_mod(self):
+        from mcv.domain import constrain_mod
+        env = constrain_mod({'rsi': (1, 10)}, 'rsi', 2, 0)
+        self.assertEqual(env, {'rsi': (2, 10), 'rsi%': (2, 0)})  # end points move onto even values
+        self.assertEqual(constrain_mod({'rsi': (1, 10)}, 'rsi', 2, 1)['rsi'], (1, 9))
+        self.assertIsNone(constrain_mod({'rsi': (3, 3)}, 'rsi', 2, 0))
+        self.assertIs(constrain_mod(env, 'rsi', 2, 0), env)
+        self.assertEqual(constrain_mod(env, 'rsi', 4, 2)['rsi%'], (4, 2))
+        self.assertIsNone(constrain_mod(env, 'rsi', 4, 1))       # odd contradicts even
+
+    def test_strided_entailment_and_exclusion(self):
+        from mcv.domain import Aff, iv, exact, iv_entails
+        from mcv.semantics import _exclude
+        n = Aff.of(0, {'rsi': 1})
+        even, odd = {'rsi': (2, 100), 'rsi%': (2, 0)}, {'rsi': (3, 99), 'rsi%': (2, 1)}
+        inv = iv(Aff(0), n + (-2), 2, n)                         # offset in [0, n-2], same parity as n
+        self.assertTrue(iv_entails(exact(Aff(0)), inv, even))
+        self.assertFalse(iv_entails(exact(Aff(0)), inv, odd))
+        self.assertTrue(iv_entails(exact(Aff(1)), inv, odd))
+        self.assertFalse(iv_entails(exact(Aff(0)), inv, {'rsi': (2, 100)}))
+        self.assertFalse(iv_entails(iv(Aff(0), n + (-2)), inv, even))   # no stride known
+        after = iv(Aff(2), n, 2, n)                              # after "add 2": n is a member
+        self.assertEqual(_exclude(after, n, even).hi, n + (-2))
+        wrong = iv(Aff(2), n, 2, n + 1)                          # n is not a member: nothing to exclude
+        self.assertEqual(_exclude(wrong, n, even), wrong)
+        self.assertEqual(_exclude(iv(Aff(1), Aff(9), 2, Aff(1)), Aff(9), {}).hi, Aff(7))
+        self.assertEqual(_exclude(iv(Aff(1), Aff(8), 2, Aff(1)), Aff(8), {}).hi, Aff(8))
+
+
 # ------------------------------------------------------------------ verification
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
@@ -278,7 +327,7 @@ def mutate(cert, rnd):
     """A randomly damaged copy of a certificate."""
     cert = copy.deepcopy(cert)
     junk = [0, 1, -1, 8, 4096, -(1 << 63), 1 << 70, None, True, 1.5, [], {}, 'rsi', 'rdi', 'stack', '4*rsi-4',
-            'rsi+1', '8*rsi', 'nonsense', '', [None, None, None, 1], [None, 0, 0, 0], ['rdi', 0, 0, 0],
+            'rsi+1', '8*rsi', 'nonsense', '', [2, 0], [2, 1], ['rdi', 0, 'rsi-2', 2, 'rsi'], [None, None, None, 1], [None, 0, 0, 0], ['rdi', 0, 0, 0],
             ['rdi', 0, '8*rsi-8', 8], ['stack', 0, 0, 0], [None, 'rsi', 'rsi', 0]]
     for _ in range(rnd.randint(1, 3)):
         node, path = cert, []
@@ -295,7 +344,7 @@ def mutate(cert, rnd):
         elif op < 0.4 and isinstance(parent[key], int) and not isinstance(parent[key], bool):
             parent[key] += rnd.choice((-8, -4, -1, 1, 4, 8))
         elif op < 0.5 and isinstance(parent, dict):
-            parent[rnd.choice(['0', '5', '-8', 'rax', 'rsp', 'regs', 'env', 'stack', '99999'])] = rnd.choice(junk)
+            parent[rnd.choice(['0', '5', '-8', 'rax', 'rsp', 'regs', 'env', 'stack', '99999', 'rsi%', 'rsi'])] = rnd.choice(junk)
         else:
             parent[key] = rnd.choice(junk)
     return cert
@@ -327,7 +376,8 @@ class TamperTest(unittest.TestCase):
         his = [0, 7, 'rsi-1', 'rsi', '4*rsi-4', '8*rsi-8', '4*rsi', '8*rsi']
         pool = [[None, lo, hi, st] for lo in (0, 1) for hi in his for st in (1, 4, 8)]
         pool += [['rdi', lo, hi, st] for lo in (0, 4, 8) for hi in his for st in (1, 4, 8)]
-        pool += [['stack', 0, 0, 0], ['stack', -8, -8, 0]]
+        pool += [['stack', 0, 0, 0], ['stack', -8, -8, 0], ['rdi', 0, 'rsi-2', 2, 'rsi'], ['rdi', 0, 'rsi-1', 2, 'rsi+1'],
+                 ['rdi', 8, '8*rsi-16', 16, '8*rsi'], [None, 0, 'rsi-2', 2, 'rsi']]
         tried = 0
         for name, c in cert.items():
             for point in c['points']:
@@ -339,6 +389,20 @@ class TamperTest(unittest.TestCase):
                         with self.assertRaises(Reject, msg='%s@%s %s=%s' % (name, point, reg, v)):
                             verify_function(funcs[name], contracts[name], callees, forged)
         self.assertGreater(tried, 5000)
+
+    def test_forged_parity_fact_is_refuted(self):
+        """A certificate may not simply assert that the length is even."""
+        contracts, funcs, callees = load(bad_elf(), 'bad.json')
+        name = 'fill_pairs'
+        cert = certify_all(contracts, funcs, callees)['functions'][name]
+        head = min(cert['points'], key=int)
+        for parity in (0, 1):
+            forged = copy.deepcopy(cert)
+            forged['points'][head]['regs']['rdi'] = ['rdi', 0, 'rsi-2', 2]
+            forged['points'][head]['env'] = {'rsi': [2, 1000000000], 'rsi%': [2, parity]}
+            with self.assertRaises(Reject) as cm:
+                verify_function(funcs[name], contracts[name], callees, forged)
+            self.assertIn('congruence', str(cm.exception))
 
     def test_damaged_certificates_never_crash(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')

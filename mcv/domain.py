@@ -3,12 +3,13 @@
 TRUSTED. Everything here must be sound; nothing here needs to be clever.
 
 A symbol is the signed 64-bit value a register held at function entry ("rsi").
-`env` maps symbols to integer ranges known to hold on the current path.
+`env` maps symbols to integer ranges known to hold on the current path; the key
+sym + '%' maps to (m, r), meaning sym == r (mod m).
 
 Val(reg, iv) describes a 64-bit machine word w:
   reg is None : w == v (mod 2**64) for some integer v in iv
   reg == R    : w == base(R) + v (mod 2**64) for some integer v in iv
-Interval(lo, hi, st): lo <= v <= hi, and v == lo (mod st) when st > 1.
+Interval(lo, hi, st, an): lo <= v <= hi, and v == an (mod st) when st > 1.
 A bound of None is infinite. st == 0 means the interval is the single value lo.
 """
 import re
@@ -120,29 +121,42 @@ def leq(a, b, env):
     return amax(a - b, env) <= 0
 
 
-Interval = namedtuple('Interval', 'lo hi st')
+Interval = namedtuple('Interval', 'lo hi st an')
 Val = namedtuple('Val', 'reg iv')
 
 
-def iv(lo, hi, st=1):
-    if lo is None:
-        st = 1
-    elif hi is not None and lo == hi:
-        st = 0
-    elif st == 0:
-        st = 1
-    return Interval(lo, hi, st)
+def iv(lo, hi, st=1, an=None):
+    if lo is not None and hi is not None and lo == hi:
+        return Interval(lo, hi, 0, lo)
+    if an is None:
+        an = lo
+    if st <= 1 or an is None:
+        return Interval(lo, hi, 1, None)
+    # the anchor only matters modulo st: keep one canonical representative
+    return Interval(lo, hi, st, Aff.of(an.c % st, {s: k % st for s, k in an.t}))
 
 
 def exact(e):
-    return Interval(e, e, 0)
+    return Interval(e, e, 0, e)
+
+
+def divisible(e, m, env):
+    """True only if m divides e for every symbol valuation allowed by env."""
+    c = e.c
+    for s, k in e.t:
+        if k % m:
+            ms, rs = env.get(s + '%', (0, 0))
+            if not ms or (k * ms) % m:
+                return False
+            c += k * rs
+    return c % m == 0
 
 
 def rng(lo, hi):
     return iv(Aff(lo), Aff(hi))
 
 
-TOPI = Interval(None, None, 1)
+TOPI = Interval(None, None, 1, None)
 TOP = Val(None, TOPI)
 ZERO = Val(None, exact(Aff(0)))
 
@@ -174,14 +188,14 @@ def empty(i, env):
 def iv_add(a, b):
     lo = a.lo + b.lo if a.lo is not None and b.lo is not None else None
     hi = a.hi + b.hi if a.hi is not None and b.hi is not None else None
-    return iv(lo, hi, gcd(a.st, b.st))
+    st = gcd(a.st, b.st)
+    return iv(lo, hi, st, a.an + b.an if st > 1 else None)
 
 
 def iv_neg(a):
     lo = -a.hi if a.hi is not None else None
     hi = -a.lo if a.lo is not None else None
-    ok = a.st > 1 and lo is not None and hi is not None and (a.hi - a.lo).divisible(a.st)
-    return iv(lo, hi, a.st if ok else 1)
+    return iv(lo, hi, a.st, -a.an if a.an is not None else None)
 
 
 def iv_scale(a, k):
@@ -189,17 +203,19 @@ def iv_scale(a, k):
         return exact(Aff(0))
     if k < 0:
         return iv_neg(iv_scale(a, -k))
-    return iv(a.lo.scale(k) if a.lo is not None else None,
-              a.hi.scale(k) if a.hi is not None else None, a.st * k)
+    lo = a.lo.scale(k) if a.lo is not None else None
+    hi = a.hi.scale(k) if a.hi is not None else None
+    if a.st == 1:  # any integer times k is a multiple of k
+        return iv(lo, hi, k, Aff(0))
+    return iv(lo, hi, a.st * k, a.an.scale(k))
 
 
 def with_hi(i, hi):
-    return iv(i.lo, hi, i.st)
+    return iv(i.lo, hi, i.st, i.an if i.st > 1 else None)
 
 
 def with_lo(i, lo):
-    keep = i.lo is not None and lo is not None and i.st > 1 and (lo - i.lo).divisible(i.st)
-    return iv(lo, i.hi, i.st if keep else 1)
+    return iv(lo, i.hi, i.st, i.an if i.st > 1 else None)
 
 
 def vadd(a, b):
@@ -237,7 +253,7 @@ def iv_entails(a, b, env):
     if not (lo_ge(a.lo, b.lo, env) and hi_le(a.hi, b.hi, env)):
         return False
     if b.st > 1:
-        return a.lo is not None and a.st % b.st == 0 and (a.lo - b.lo).divisible(b.st)
+        return a.st % b.st == 0 and divisible(a.an - b.an, b.st, env)
     return True
 
 
@@ -265,6 +281,9 @@ def tighter_lo(old, new, env):
 
 
 def _set_range(env, s, lo, hi):
+    m, r = env.get(s + '%', (1, 0))
+    lo += (r - lo) % m  # move the end points onto values the congruence allows
+    hi -= (hi - r) % m
     if lo > hi:
         return None
     env = dict(env)
@@ -307,19 +326,34 @@ def constrain_ne0(e, env):
     return _set_range(env, s, lo, hi)
 
 
+def constrain_mod(env, s, m, r):
+    """Assume s == r (mod m). Returns a refined env, or None if that is impossible."""
+    mo, ro = env.get(s + '%', (1, 0))
+    if mo % m == 0:  # already known at least as precisely
+        return env if ro % m == r else None
+    if m % mo == 0 and r % mo != ro:
+        return None
+    env = dict(env)
+    env[s + '%'] = (m, r)  # replacing an unrelated older fact is sound, only less precise
+    lo, hi = env.get(s, FULL)
+    return _set_range(env, s, lo, hi)
+
+
 def val_to_json(v):
     i = v.iv
-    return [v.reg, i.lo.to_json() if i.lo is not None else None,
-            i.hi.to_json() if i.hi is not None else None, i.st]
+    j = [v.reg, i.lo.to_json() if i.lo is not None else None,
+         i.hi.to_json() if i.hi is not None else None, i.st]
+    return j + [i.an.to_json()] if i.st > 1 else j
 
 
 def val_from_json(j, symbols, regions):
-    if not isinstance(j, list) or len(j) != 4:
+    if not isinstance(j, list) or len(j) not in (4, 5):
         raise ValueError('bad value')
-    reg, lo, hi, st = j
+    reg, lo, hi, st = j[:4]
     if reg is not None and reg not in regions:
         raise ValueError('unknown region %r' % (reg,))
     if isinstance(st, bool) or not isinstance(st, int) or not 0 <= st < (1 << 64):
         raise ValueError('bad stride')
     return Val(reg, iv(parse_aff(lo, symbols) if lo is not None else None,
-                       parse_aff(hi, symbols) if hi is not None else None, st))
+                       parse_aff(hi, symbols) if hi is not None else None, st,
+                       parse_aff(j[4], symbols) if len(j) == 5 else None))

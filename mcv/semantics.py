@@ -13,7 +13,8 @@ Policy enforced here, per instruction:
 """
 from .domain import (Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
-                     constrain_le0, constrain_eq0, constrain_ne0, val_entails, lo_ge, hi_le)
+                     constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
+                     lo_ge, hi_le)
 from .x86 import REGS, RAX, RCX, RDX, RSP, RBP
 
 CALLEE_SAVED = (3, 5, 12, 13, 14, 15)
@@ -33,7 +34,7 @@ class State:
         self.regs = regs    # 16 Vals
         self.stack = stack  # entry-rsp-relative offset -> (size, Val)
         self.env = env      # symbol -> (lo, hi)
-        self.flags = flags  # None | (width, regA, valA, regB, valB, kind)
+        self.flags = flags  # None | (width, regA, valA, regB, valB, kind, parity)
 
     def copy(self):
         return State(list(self.regs), dict(self.stack), self.env, self.flags)
@@ -71,6 +72,11 @@ def initial_state(contract):
 def entails(s, i):
     """None if every machine state described by s is described by i, else a reason."""
     for sym, (lo, hi) in i.env.items():
+        if sym.endswith('%'):  # congruence: here lo is the modulus, hi the remainder
+            m, r = s.env.get(sym, (1, 0))
+            if m % lo or r % lo != hi:
+                return 'congruence of %s' % sym[:-1]
+            continue
         slo, shi = s.env.get(sym, FULL)
         if slo < lo or shi > hi:
             return 'range of %s' % sym
@@ -128,7 +134,7 @@ def set_reg(st, cx, r, v):
     st.regs[r] = v
     f = st.flags
     if f is not None and (f[1] == r or f[3] == r):
-        st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5])
+        st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6])
 
 
 def ea(st, m):
@@ -253,6 +259,26 @@ def alu(m, a, b, w, same, env):
     return TOP
 
 
+def and_parity(v, mask, w):
+    """What `v & mask == 0` says about a symbol, when v is k*sym + d exactly.
+
+    Returns (sym, congruence if zero, congruence if non-zero); a congruence is
+    (m, r) or None. The low bits of the machine word equal those of k*sym + d.
+    """
+    c = const_of(mask)
+    e = v.iv.lo
+    if c is None or v.reg is not None or v.iv.st != 0 or len(e.t) != 1:
+        return None
+    mk, (s, k), d = c % (1 << (8 * w)), e.t[0], e.c
+    if mk and mk & (mk + 1) == 0 and k == 1:  # low mask 2**j - 1
+        m = mk + 1
+        return (s, (m, -d % m), (2, (1 - d) % 2) if m == 2 else None)
+    if mk and mk & (mk - 1) == 0 and k == mk and d % mk == 0:  # single bit of a multiple of that bit
+        q = d // mk
+        return (s, (2, -q % 2), (2, (1 - q) % 2))
+    return None
+
+
 # ---------------------------------------------------------------- branches
 
 REL = {2: 'ltu', 3: 'geu', 4: 'eq', 5: 'ne', 6: 'leu', 7: 'gtu',
@@ -271,7 +297,14 @@ def refine(st, cx, cc):
     rel = REL.get(cc)
     if f is None or rel is None:
         return st
-    w, ra, va, rb, vb, kind = f
+    w, ra, va, rb, vb, kind, par = f
+    if par is not None and rel in ('eq', 'ne'):
+        fact = par[1] if rel == 'eq' else par[2]
+        if fact is not None:
+            env = constrain_mod(st.env, par[0], fact[0], fact[1])
+            if env is None:
+                return None
+            st.env = env
     if rel in ('s', 'ns'):
         if const_of(vb) != 0:
             return st
@@ -333,9 +366,9 @@ def refine(st, cx, cc):
             if env is None:
                 return None
         elif B.st == 0:
-            A2 = _exclude(A, B.lo)
+            A2 = _exclude(A, B.lo, env)
         elif A.st == 0:
-            B2 = _exclude(B, A.lo)
+            B2 = _exclude(B, A.lo, env)
     if empty(A2, env) or empty(B2, env):
         return None
     va, vb = Val(va.reg, A2), Val(vb.reg, B2)
@@ -346,17 +379,19 @@ def refine(st, cx, cc):
         st.regs[ra] = va
     if rb is not None:
         st.regs[rb] = vb
-    st.flags = (w, ra, va, rb, vb, kind)
+    st.flags = (w, ra, va, rb, vb, kind, par)
     return st
 
 
-def _exclude(i, e):
-    """i with the single value e removed, when e is an end point."""
+def _exclude(i, e, env):
+    """i with the single value e removed, when e is an end point that is a member."""
     step = max(i.st, 1)
-    if i.hi is not None and i.hi == e and (step == 1 or (i.hi - i.lo).divisible(step)):
+    if step > 1 and not divisible(e - i.an, step, env):
+        return i
+    if i.hi is not None and i.hi == e:
         return with_hi(i, e + (-step))
     if i.lo is not None and i.lo == e:
-        return iv(e + step, i.hi, i.st)
+        return with_lo(i, e + step)
     return i
 
 
@@ -457,28 +492,34 @@ def step(ins, st, cx):
     if m == 'cmp':
         a, b = read(st, cx, ops[0]), read(st, cx, ops[1])
         ra, rb = regof(ops[0]), regof(ops[1])
-        st.flags = (w, None, a, None, b, 'cmp') if ra is not None and ra == rb else (w, ra, a, rb, b, 'cmp')
+        st.flags = (w, None, a, None, b, 'cmp', None) if ra is not None and ra == rb else (w, ra, a, rb, b, 'cmp', None)
         return nxt
     if m == 'test':
-        a = read(st, cx, ops[0])
-        read(st, cx, ops[1])
-        st.flags = (w, regof(ops[0]), a, None, ZERO, 'cmp') if ops[0] == ops[1] else None
+        a, b = read(st, cx, ops[0]), read(st, cx, ops[1])
+        if ops[0] == ops[1]:
+            st.flags = (w, regof(ops[0]), a, None, ZERO, 'cmp', None)
+        else:  # flags describe a & b, which is not stored anywhere
+            r = fit(alu('and', a, b, w, False, env), w, env)
+            st.flags = (w, None, r, None, ZERO, 'cmp', and_parity(a, b, w) or and_parity(b, a, w))
         return nxt
     if m in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'inc', 'dec', 'neg'):
-        a = read(st, cx, ops[0])
+        a, par = read(st, cx, ops[0]), None
         if m in ('inc', 'dec'):
             r = vadd(a, vconst(1 if m == 'inc' else -1))
         elif m == 'neg':
             r = vsub(ZERO, a)
         else:
-            r = alu(m, a, read(st, cx, ops[1]), w, ops[0] == ops[1] and ops[0][0] == 'r', env)
+            b = read(st, cx, ops[1])
+            r = alu(m, a, b, w, ops[0] == ops[1] and ops[0][0] == 'r', env)
+            if m == 'and' and ops[0] != ops[1]:
+                par = and_parity(a, b, w) or and_parity(b, a, w)
         r = fit(r, w, env)
         write(st, cx, ops[0], r, w)
         if m in ('adc', 'sbb'):
             st.flags = None
         else:
             kind = 'cmp' if m in ('and', 'or', 'xor') else 'res'
-            st.flags = (w, regof(ops[0]) if w >= 4 else None, r, None, ZERO, kind)
+            st.flags = (w, regof(ops[0]) if w >= 4 else None, r, None, ZERO, kind, par)
         return nxt
     if m == 'not':
         write(st, cx, ops[0], fit(vsub(vconst(-1), read(st, cx, ops[0])), w, env), w)

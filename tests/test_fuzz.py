@@ -59,7 +59,7 @@ def gen_function(rnd, name):
             out.append(pending.pop(0) + ':')
             flags = False
         s = rnd.choice([8, 8, 8, 4, 4, 4, 2, 1])
-        kind = rnd.choice(['alu', 'alu', 'alu', 'cmpj', 'cmpj', 'cmpj', 'mov', 'mov', 'lea', 'ext', 'shift',
+        kind = rnd.choice(['alu', 'alu', 'alu', 'cmpj', 'cmpj', 'cmpj', 'bitj', 'bitj', 'mov', 'mov', 'lea', 'ext', 'shift',
                            'imul', 'un', 'cx', 'set', 'cmov', 'jcc', 'jcc'])
         if kind == 'alu':
             op = rnd.choice(['add', 'sub', 'and', 'or', 'xor'] + (['adc', 'sbb'] if flags else []))
@@ -69,6 +69,13 @@ def gen_function(rnd, name):
             elif s == 2:
                 imm = (imm & 0xffff) - (65536 if imm & 0x8000 else 0)
             out.append('%s %s, %s' % (op, R(rnd, s), R(rnd, s) if rnd.random() < 0.6 else imm))
+            flags = True
+        elif kind == 'bitj':  # bit tests on (often symbolic) values, then a branch on the outcome
+            s = rnd.choice([8, 4, 4, 1])
+            if rnd.random() < 0.4:
+                out.append('lea %s, [%s*%d%+d]' % (R(rnd, 8), R(rnd, 8), rnd.choice([1, 2, 4, 8]), rnd.choice([0, 1, 4, 8, -8, 3])))
+            out.append('%s %s, %d' % (rnd.choice(['and', 'test']), R(rnd, s), rnd.choice([1, 1, 2, 3, 4, 7, 8, 15, 16, 0x80])))
+            out.append('j%s %s' % (rnd.choice(['e', 'ne', 'e', 'ne', 'a', 'be', 's', 'g']), branch()))
             flags = True
         elif kind == 'cmpj':
             s = rnd.choice([8, 8, 4, 4, 1])

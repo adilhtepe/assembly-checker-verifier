@@ -38,9 +38,16 @@ def state_from_json(j, cx):
         raise ValueError('overlapping stack slots')
     env = {}
     for sym, (lo, hi) in j.get('env', {}).items():
-        if sym not in REGS or type(lo) is not int or type(hi) is not int or lo > hi:
+        if type(lo) is not int or type(hi) is not int:
             raise ValueError('bad env entry')
-        env[sym] = (max(lo, FULL[0]), min(hi, FULL[1]))
+        if sym.endswith('%'):  # congruence (modulus, remainder)
+            if sym[:-1] not in REGS or not (2 <= lo <= 1 << 32 and 0 <= hi < lo):
+                raise ValueError('bad env entry')
+            env[sym] = (lo, hi)
+        elif sym not in REGS or lo > hi:
+            raise ValueError('bad env entry')
+        else:
+            env[sym] = (max(lo, FULL[0]), min(hi, FULL[1]))
     return State(regs, stack, env)
 
 

@@ -216,7 +216,7 @@ def contains(v, word, bases, syms):
     for _ in range(3):
         if hi is not None and cand > hi:
             return False
-        if v.iv.st <= 1 or (cand - lo) % v.iv.st == 0:
+        if v.iv.st <= 1 or (cand - _eval(v.iv.an, syms)) % v.iv.st == 0:
             return True
         cand += 1 << 64
     return False
@@ -258,7 +258,10 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None):
             if not contains(st.regs[i], cpu.r[i], bases, syms):
                 raise SoundnessBug('%r: %s = %#x is outside %r' % (ins, REGS[i], cpu.r[i], st.regs[i]))
         for s, (lo, hi) in st.env.items():
-            if not lo <= syms[s] <= hi:
+            if s.endswith('%'):
+                if syms[s[:-1]] % lo != hi:
+                    raise SoundnessBug('%r: symbol %s = %d is not %d mod %d' % (ins, s[:-1], syms[s[:-1]], hi, lo))
+            elif not lo <= syms[s] <= hi:
                 raise SoundnessBug('%r: symbol %s = %d outside [%d, %d]' % (ins, s, syms[s], lo, hi))
         for off, (size, v) in st.stack.items():
             if not contains(v, mem.read((bases[STACK] + off) & M64, size), bases, syms):

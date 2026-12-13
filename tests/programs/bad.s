@@ -146,6 +146,36 @@ FN push_loop                    # stack pointer drifts on every iteration
     ret
 END push_loop
 
+FN fill_pairs                   # writes two bytes per step: overruns when the length is odd
+    test rsi, rsi
+    je 2f
+    lea rax, [rdi+rsi]
+1:  mov byte ptr [rdi], dl
+    add rdi, 2
+    mov byte ptr [rdi-1], dl
+    cmp rdi, rax
+    jne 1b
+2:  ret
+END fill_pairs
+
+FN fill_wrong_parity            # peels one byte when the length is even instead of odd
+    test rsi, rsi
+    je 2f
+    lea rax, [rdi+rsi]
+    and esi, 1
+    jne 1f
+    mov byte ptr [rdi], dl
+    add rdi, 1
+    cmp rdi, rax
+    je 2f
+1:  mov byte ptr [rdi], dl
+    add rdi, 2
+    mov byte ptr [rdi-1], dl
+    cmp rdi, rax
+    jne 1b
+2:  ret
+END fill_wrong_parity
+
 FN fallthrough                  # runs off the end of the function
     mov eax, 1
 END fallthrough

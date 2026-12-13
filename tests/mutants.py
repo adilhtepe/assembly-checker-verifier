@@ -22,19 +22,37 @@ M = [
  ('semantics.py', "    elif signed:\n        if not (within(A, -h, h - 1, env) and within(B, -h, h - 1, env)):\n            return st", "    elif signed:\n        pass"),
  ('semantics.py', "        for off in [o for o in st.stack if o < sp]:\n            del st.stack[off]", "        pass"),
  ('semantics.py', "                r = vscale(a, 1 << k)", "                r = vscale(a, k)"),
- ('domain.py', "return iv(lo, hi, gcd(a.st, b.st))", "return iv(lo, hi, max(a.st, b.st))"),
+ ('domain.py', "    st = gcd(a.st, b.st)\n    return iv(lo, hi, st,", "    st = max(a.st, b.st)\n    return iv(lo, hi, st,"),
+ ('domain.py', "    return c % m == 0", "    return True"),
+ ('domain.py', "    lo += (r - lo) % m", "    lo += (r - lo + 1) % m"),
+ ('semantics.py', "(2, (1 - d) % 2) if m == 2 else None)", "(2, d % 2) if m == 2 else None)"),
+ ('semantics.py', "return (s, (2, -q % 2), (2, (1 - q) % 2))", "return (s, (2, (1 - q) % 2), (2, -q % 2))"),
+ ('semantics.py', "            if m % lo or r % lo != hi:", "            if False:"),
+ ('semantics.py', "    if step > 1 and not divisible(e - i.an, step, env):", "    if False:"),
+ ('semantics.py', "k == mk and d % mk == 0", "d % mk == 0"),
  ('domain.py', "    if not (lo_ge(a.lo, b.lo, env) and hi_le(a.hi, b.hi, env)):\n        return False", "    if not hi_le(a.hi, b.hi, env):\n        return False"),
  ('semantics.py', "        if not val_entails(s.regs[r], i.regs[r], s.env):", "        if r != 4 and not val_entails(s.regs[r], i.regs[r], s.env):"),
  ('semantics.py', "            return slot[1]\n    return TOP", "            return slot[1]\n    return ZERO"),
 ]
-caught = 0
-for n, (f, a, b) in enumerate(M):
-    shutil.rmtree(dst, ignore_errors=True); shutil.copytree(src, dst, ignore=shutil.ignore_patterns('__pycache__','graphify-out'))
-    p = os.path.join(dst, 'mcv', f); s = open(p).read()
+from concurrent.futures import ThreadPoolExecutor
+
+
+def run(job):
+    n, (f, a, b) = job
+    d = '%s-%d' % (dst, n)
+    shutil.rmtree(d, ignore_errors=True)
+    shutil.copytree(src, d, ignore=shutil.ignore_patterns('__pycache__', 'graphify-out', '.git'))
+    p = os.path.join(d, 'mcv', f)
+    s = open(p).read()
     assert s.count(a) == 1, (n, f, a, s.count(a))
     open(p, 'w').write(s.replace(a, b))
-    r = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'], cwd=dst, capture_output=True, text=True)
-    fails = sorted({l.split()[1] for l in r.stderr.splitlines() if l.startswith(('FAIL:', 'ERROR:'))})
-    caught += bool(fails)
+    r = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'], cwd=d, capture_output=True, text=True)
+    shutil.rmtree(d, ignore_errors=True)
+    return n, f, sorted({l.split()[1] for l in r.stderr.splitlines() if l.startswith(('FAIL:', 'ERROR:'))})
+
+
+with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as ex:
+    results = list(ex.map(run, enumerate(M)))
+for n, f, fails in results:
     print('M%-2d %-13s %-9s %s' % (n, f, 'CAUGHT' if fails else 'MISSED', ' '.join(fails)[:110]))
-print(caught, 'of', len(M), 'caught')
+print(sum(bool(r[2]) for r in results), 'of', len(M), 'caught')

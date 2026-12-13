@@ -85,7 +85,10 @@ A contract is what the caller promises; it is the specification you trust.
 
 Values are tracked as strided intervals whose bounds are affine in the entry
 values of registers, e.g. "pointer into region `rdi`, offset in `[0, 4*rsi-4]`,
-multiple of 4". A certificate maps code offsets (every jump target) to such an
+multiple of 4". Strides may be anchored to a symbol ("offset has the same
+parity as `rsi`"), and paths carry congruence facts about entry values learned
+from bit tests such as `and esi, 1`; together these cover loops the compiler
+unrolled by two. A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
 reaches another certified offset checks that the current state implies the
@@ -104,7 +107,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 14 tests in under a minute:
+`python3 -m unittest discover -s tests` runs 18 tests in under a minute:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -116,22 +119,22 @@ invariant stored there. By induction every reachable state is covered.
   the CPU, every concrete register must lie inside its abstract value at every
   instruction, and no branch the abstraction calls impossible may be taken.
 - **Safe code is accepted.** 11 C functions × 6 compiler configurations
-  (gcc and clang at `-O1`, `-O2`, `-Os`): 64 of 66 certify and verify. The two
-  misses are listed under limits. Each verified function is also run in the
+  (gcc and clang at `-O1`, `-O2`, `-Os`): all 66 certify and verify. Each verified function is also run in the
   interpreter on random inputs with only the contract's memory mapped, in
   lockstep with the abstract semantics, and its result compared with the C
   source.
-- **Unsafe code is rejected.** 27 functions (off-by-one loops, signed or 32-bit
+- **Unsafe code is rejected.** 29 functions (off-by-one loops, signed or 32-bit
   bounds checks, stale flags, return-address overwrite, hidden instructions
-  reached by jumping into an immediate, bad calls, …) are rejected with the
+  reached by jumping into an immediate, bad calls, unrolled loops with a missing
+  or inverted parity check, …) are rejected with the
   analyzer's certificate, with 150 randomly damaged certificates each, and with
   thousands of "wishful" certificates that assert exactly the false invariant
   the code would need.
 
-The suite itself was checked by injecting 18 deliberate bugs into the trusted
-modules, one at a time (`python3 tests/mutants.py`, about 10 minutes): all 18
-make at least one test fail. An earlier version of the suite missed 8 of them,
-which is why the fuzzer and the wishful-certificate test exist.
+The suite itself is checked by injecting 25 deliberate bugs into the trusted
+modules, one at a time (`python3 tests/mutants.py`, a few minutes): all 25
+make at least one test fail. Earlier versions of the suite missed some, which
+is why the fuzzer, the wishful-certificate test and the domain unit tests exist.
 
 ## Limits
 
@@ -143,11 +146,12 @@ which is why the fuzzer and the wishful-certificate test exist.
   to the function's own stack are tracked.
 - **32-bit arguments.** Contracts describe whole 64-bit registers; `int`
   parameters (upper half undefined by the ABI) cannot be given a range yet.
-- **Analyzer incompleteness.** Loops unrolled with a remainder check need a
-  parity relation the domain cannot express: GCC `-O2` output for `fill` and
-  `max` in the test set, and Clang's default unrolling, are rejected although
-  safe. Relations between two loop variables are not inferred either.
-- **Cost.** In Python the verifier checks about 11,000 instructions per second
+- **Analyzer incompleteness.** Loops unrolled by two with a parity check are
+  handled; Clang's default unrolling by eight (`and rsi, -8` plus a remainder
+  loop) is not, so build Clang code with `-fno-unroll-loops`. Relations between
+  two loop variables are not inferred either. GCC `-O3` can emit high-byte
+  registers (`ah`…), which the decoder refuses.
+- **Cost.** In Python the verifier checks about 9,000 instructions per second
   on the test set and is roughly 3× faster than inference. Certificates are
   verbose JSON, about 10× the size of the code they cover.
 

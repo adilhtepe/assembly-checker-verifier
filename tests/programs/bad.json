@@ -26,5 +26,7 @@
  "do_syscall":     {},
  "ret_range":      {"ret": [0, 1]},
  "push_loop":      {"args": {"rdi": {"int": [1, 8]}}},
+ "fill_pairs":     {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [2, 1000000000]}}},
+ "fill_wrong_parity": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
  "fallthrough":    {}
 }}

@@ -8,7 +8,7 @@ joins at jump targets and widening on back edges. Widening picks loop bounds
 from a pool of candidate expressions harvested from comparisons.
 """
 from math import gcd
-from .domain import (Aff, Val, TOP, FULL, iv, amin, amax, lo_ge, hi_le, val_to_json, is_top)
+from .domain import (Aff, Val, TOP, FULL, iv, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible)
 from .semantics import State, Ctx, initial_state, step
 from .x86 import REGS, decode, Unsupported
 
@@ -19,10 +19,19 @@ TYPE_BOUNDS = [Aff(c) for c in (0, 255, 65535, (1 << 31) - 1, (1 << 32) - 1, -(1
 def _join_env(a, b):
     out = {}
     for s in set(a) & set(b):
+        if s.endswith('%'):
+            if a[s] == b[s]:
+                out[s] = a[s]
+            continue
         r = (min(a[s][0], b[s][0]), max(a[s][1], b[s][1]))
         if r != FULL:
             out[s] = r
     return out
+
+
+def _split(a, b):
+    """Symbols the two paths know to be in different residue classes: [(sym, modulus)]."""
+    return [(s[:-1], a[s][0]) for s in a if s.endswith('%') and s in b and a[s] != b[s] and a[s][0] == b[s][0]]
 
 
 def _bound(old, new, eo, en, ej, mode, pool, upper):
@@ -30,7 +39,13 @@ def _bound(old, new, eo, en, ej, mode, pool, upper):
     le = hi_le if upper else lo_ge
     if le(new, old, en):
         return old
-    if mode == 'join':
+    if mode == 'split' and old is not None and new is not None:
+        # The paths differ in a parity fact, typically a peeled loop iteration:
+        # a bound relative to what the code compares against may hold on both.
+        ok = [c for c in pool[0] if le(old, c, eo) and le(new, c, en)]
+        if ok:
+            return min(ok, key=(lambda c: amax(c, ej)) if upper else (lambda c: -amin(c, ej)))
+    if mode in ('join', 'split'):
         if le(old, new, eo):
             return new
         return Aff(max(amax(old, eo), amax(new, en)) if upper else min(amin(old, eo), amin(new, en)))
@@ -55,19 +70,31 @@ def _join_val(a, b, eo, en, ej, mode, pool):
     x, y = a.iv, b.iv
     lo = _bound(x.lo, y.lo, eo, en, ej, mode, pool, False)
     hi = _bound(x.hi, y.hi, eo, en, ej, mode, pool, True)
-    st = 1
-    if lo is not None and x.lo is not None and y.lo is not None:
-        d1, d2 = x.lo - lo, y.lo - lo
-        st = gcd(x.st, y.st)
-        if not d1.t and not d2.t:
-            st = gcd(st, abs(d1.c), abs(d2.c))
-        elif not (st and d1.divisible(st) and d2.divisible(st)):
+    # stride: both sides agree with a common anchor modulo st
+    st, an = gcd(x.st, y.st), x.an
+    if x.st == 1 or y.st == 1:
+        st = 1
+    else:
+        d = x.an - y.an
+        if not d.t:
+            st = gcd(st, abs(d.c))
+        elif not (st and d.divisible(st)):
             st = 1
-    return Val(a.reg, iv(lo, hi, st))
+    g = max(st, 1) if x.st != 1 and y.st != 1 else 0
+    for sym, m in (_split(eo, en) if g else ()):
+        # e.g. offset 0 when n is even, 1 when n is odd: offset == n (mod 2)
+        for cand in (Aff.of(0, {sym: g}), Aff.of(0, {sym: -g}), x.an + Aff.of(0, {sym: g})):
+            if x.st % (g * m) == 0 and y.st % (g * m) == 0 and \
+               divisible(x.an - cand, g * m, eo) and divisible(y.an - cand, g * m, en):
+                st, an = g * m, cand
+                break
+    return Val(a.reg, iv(lo, hi, st, an if st > 1 else None))
 
 
 def join(old, new, mode, pool):
     ej = _join_env(old.env, new.env)
+    if mode == 'join' and _split(old.env, new.env):
+        mode = 'split'
     regs = [_join_val(a, b, old.env, new.env, ej, mode, pool) for a, b in zip(old.regs, new.regs)]
     stack = {}
     for off, (size, v) in old.stack.items():
@@ -163,7 +190,7 @@ def analyze(fn, contract, callees, max_rounds=2000):
                 guard = {e + d for e in found for d in DELTAS}
                 if len(pool) < 600:
                     pool |= guard
-            elif i.mnem not in ('mov', 'lea', 'movzx', 'movsx', 'movsxd', 'nop'):
+            elif i.mnem not in ('mov', 'lea', 'movzx', 'movsx', 'movsxd', 'nop', 'jcc', 'cmov', 'set'):
                 nx = insn(pc + i.size)  # "dec r; jne": the bound is zero
                 zero = f is not None and nx is not None and nx.mnem == 'jcc'
                 guard = {Aff(d) for d in DELTAS} if zero else ()

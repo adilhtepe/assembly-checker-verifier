@@ -22,9 +22,8 @@ CONFIGS = {
 }
 
 # Safe functions the analyzer cannot yet certify (the verifier rejects them: a
-# false alarm, never a soundness problem). GCC -O2 unrolls these loops by two,
-# which needs a parity relation between pointer and length the domain lacks.
-KNOWN_GAPS = {('gcc-O2', 'fill'), ('gcc-O2', 'max')}
+# false alarm, never a soundness problem). Currently none.
+KNOWN_GAPS = set()
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')
 
