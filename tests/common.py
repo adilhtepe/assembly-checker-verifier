@@ -25,8 +25,10 @@ CONFIGS = {
 }
 
 # Safe functions the analyzer cannot yet certify (the verifier rejects them: a
-# false alarm, never a soundness problem), as (configuration, function). Currently none.
-KNOWN_GAPS = set()
+# false alarm, never a soundness problem), as (configuration, function).
+KNOWN_GAPS = {
+    ('gcc-O3', 'ufill'),  # narrow.c: the word loop runs ((n - peel) >> 3) * 8 bytes; a quotient is not expressible
+}
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')
 

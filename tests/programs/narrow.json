@@ -1,0 +1,11 @@
+{"functions": {
+ "isum":   {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int32": [-2147483648, 2147483647]}}},
+ "ufill":  {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"uint32": [0, 4294967295]}}},
+ "iget":   {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int32": [0, 100000000]}, "rdx": {"int32": [-2147483648, 2147483647]}}},
+ "uget":   {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"uint32": [0, 100000000]}, "rdx": {"uint32": [0, 4294967295]}}},
+ "icount": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int32": [-2147483648, 2147483647]}, "rdx": {"int32": [-2147483648, 2147483647]}}},
+ "irev":   {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int32": [0, 2147483647]}}},
+ "ilast":  {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int32": [-2147483648, 2147483647]}}},
+ "at":     {"args": {"rdi": {"ptr": "8*rsi+8"}, "rsi": {"int32": [0, 100000000]}}, "frame": 0},
+ "both":   {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int32": [0, 100000000]}}, "frame": 64}
+}}

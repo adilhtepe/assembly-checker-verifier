@@ -3,6 +3,7 @@
   DecoderTest    the trusted decoder agrees with GNU objdump, instruction by instruction
   GoodTest       safe compiler output is certified and verified (completeness)
   BadTest        unsafe code is rejected whatever certificate accompanies it
+  HalfTest       32-bit (C int and unsigned) arguments, whose upper half is undefined
   HistoryTest    bugs that other sandboxing toolchains and verifiers have had are rejected
   TamperTest     corrupted or forged certificates never crash and never help unsafe code
   SoundnessTest  verified functions run in a concrete emulator in lockstep with the
@@ -152,6 +153,9 @@ class DecoderTest(unittest.TestCase):
             self.check_elf(build('good-' + tag, ['good.c'], cmd), must_decode=True)
         self.check_elf(bad_elf(), must_decode=False)
         self.check_elf(build('hist', ['hist.s'], ['gcc']), must_decode=False)
+        self.check_elf(build('half', ['half.s'], ['gcc']), must_decode=True)
+        for tag, cmd in configs().items():
+            self.check_elf(build('narrow-' + tag, ['narrow.c'], cmd), must_decode=True)
 
     def test_generated_encodings(self):
         """Thousands of register/memory/immediate combinations, assembled by GNU as."""
@@ -476,19 +480,22 @@ class DomainTest(unittest.TestCase):
     def test_congruences_survive_truncation(self):
         """What is known of a value modulo a power of two: kept when it is cut to 8 or 32 bits,
         used when it is masked, and never taken for more than it is."""
-        from mcv.domain import Aff, Symbols, parse_aff, Val, TOP, exact, iv, is_top, val_entails, divisible, leq, LOOP_SYMS
+        from mcv.domain import Aff, Symbols, parse_aff, Val, TOP, exact, iv, is_top, val_entails, divisible, leq, LOOP_SYMS, low_bits
         from mcv.semantics import fit, and_symbolic
         P = lambda x: parse_aff(x, Symbols(REGS, LOOP_SYMS))
         num = lambda x: Val(None, exact(P(x)))
         env = {'rsi': (1, 1000), 'rdx': (0, 1000), '<=': (P('rdx-rsi+1'),)}       # rdx < rsi
         W = 1 << 32
-        # ~i in 32 bits is not -i-1, but it is that modulo 2**32 ...
+        # ~i in 32 bits is not -i-1, but it is that modulo 2**32: the remainder, by name ...
         low = fit(num('-rdx-1'), 4, env)
-        self.assertEqual(low, Val(None, iv(Aff(0), Aff(W - 1), W, P('-rdx-1'))))
+        self.assertEqual(low, num(low_bits(P('-rdx-1'), W)))
         # ... so adding n and cutting again gives n-i-1 itself, which is in range
+        self.assertEqual(fit(Val(None, exact(low.iv.lo + P('rsi'))), 4, env), num('rsi-rdx-1'))
         self.assertEqual(fit(Val(None, iv(P('rsi'), P('rsi') + (W - 1), W, P('rsi-rdx-1'))), 4, env), num('rsi-rdx-1'))
-        self.assertNotEqual(fit(Val(None, iv(P('rsi'), P('rsi') + (W - 1), W, P('rsi-rdx-2'))), 4, env).iv.st, 0)  # may be -1
-        self.assertNotEqual(fit(num('rsi-5'), 4, env).iv.st, 0)                    # negative for small rsi
+        # never taken for the value itself when that may be negative: only for its remainder
+        rem = lambda x: num(low_bits(P(x), W))
+        self.assertEqual(fit(Val(None, iv(P('rsi'), P('rsi') + (W - 1), W, P('rsi-rdx-2'))), 4, env), rem('rsi-rdx-2'))  # may be -1
+        self.assertEqual(fit(num('rsi-5'), 4, env), rem('rsi-5'))                  # negative for small rsi
         self.assertEqual(fit(num('rsi-5'), 4, {'rsi': (5, 1000)}), num('rsi-5'))
         self.assertEqual(fit(num('rsi+%d' % W), 4, env), num('rsi'))               # the same low 32 bits
         # a byte of a value known modulo 4 is still known modulo 4, not modulo 256
@@ -762,6 +769,19 @@ class GoodTest(unittest.TestCase):
         self.assertGreater(total, 7)
         self.assertGreater(nested, total // 3)                   # points that speak about two loops at once
 
+    def test_32bit_arguments_are_verified(self):
+        """narrow.c: int and unsigned arguments, of which only the low half of the register is defined."""
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('narrow-' + tag, ['narrow.c'], cmd), 'narrow.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                if (tag, name) not in KNOWN_GAPS:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                    total += 1
+        self.assertGreater(total, 8)
+
     def test_empty_certificate_suffices_only_without_jumps(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
         verify_function(funcs['first'], contracts['first'], callees, {'points': {}})
@@ -818,6 +838,64 @@ class PairTest(unittest.TestCase):
                 self.assertEqual(faults, 0, name)
             else:
                 self.assertGreater(faults, 0, '%s never went wrong in 60 runs' % name)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class HalfTest(PairTest):
+    """half.s: pairs for 32-bit arguments; and what such a contract promises, and to whom."""
+
+    def setUp(self):
+        self.elf = build('half', ['half.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'half.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 10)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+
+    def test_contracts(self):
+        from mcv.contract import Contract
+        for bad in ({'int32': [0, 1 << 31]}, {'int32': [-(1 << 31) - 1, 0]}, {'uint32': [-1, 5]},
+                    {'uint32': [0, 1 << 32]}, {'int32': [5, 4]}, {'int32': [0, 1], 'int': [0, 1]}, {'int32': [0, True]}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                Contract('f', {'args': {'rsi': bad}})
+        c = Contract('f', {'args': {'rdi': {'ptr': '8*rsi'}, 'rsi': {'int32': [-5, 9]}}})
+        self.assertEqual(c.ints['rsi'], (-5, 9))                                   # what callers must pass
+        self.assertEqual(repr(c.own_regions['rdi'][0]), '8*mod4294967296(rsi+2147483648)-17179869184')
+        self.assertEqual(c.entry_env, {'mod4294967296(rsi+2147483648)': ((1 << 31) - 5, (1 << 31) + 9)})
+
+    @unittest.skipUnless('gcc-Os' in configs(), 'needs gcc')
+    def test_int_min(self):
+        """gcc -Os computes n-1 for irev in 32 bits before it tests n: for n = INT_MIN that wraps to
+        INT_MAX and the loop runs. The full int range is rejected, and the code does go wrong."""
+        from mcv.contract import Contract
+        from mcv.analyzer import analyze
+        contracts, funcs, callees = load(build('narrow-gcc-Os', ['narrow.c'], configs()['gcc-Os']), 'narrow.json')
+        full = Contract('irev', {'args': {'rdi': {'ptr': '8*rsi', 'write': True}, 'rsi': {'int32': [-(1 << 31), (1 << 31) - 1]}}})
+        with self.assertRaises(Reject):
+            verify_function(funcs['irev'], full, callees, analyze(funcs['irev'], full, callees)[0])
+        cpu, mem, _, _ = make_run(contracts, funcs, 'irev', random.Random(1))
+        cpu.r[REGS.index('rsi')] = 0x1234567880000000                              # INT_MIN, under garbage
+        with self.assertRaises(Fault):
+            run_concrete({f.addr: f for f in funcs.values()}, funcs['irev'].addr, cpu, mem)
+
+    def test_calls_check_the_low_half(self):
+        """both() passes n-1 to at(), whose contract bounds its int argument: the caller must show the
+        low half of the register in range, and need not care about the upper half."""
+        from mcv.contract import Contract
+        from mcv.analyzer import analyze
+        contracts, funcs, callees = load(build('narrow-gcc-O1', ['narrow.c'], configs()['gcc-O1']), 'narrow.json')
+        cert = analyze(funcs['both'], contracts['both'], callees)[0]
+        verify_function(funcs['both'], contracts['both'], callees, cert)
+        tight = dict(callees)
+        tight[funcs['at'].addr] = Contract('at', {'args': {'rdi': {'ptr': 16}, 'rsi': {'int32': [0, 1]}}, 'frame': 0})
+        with self.assertRaises(Reject):
+            verify_function(funcs['both'], contracts['both'], tight, analyze(funcs['both'], contracts['both'], tight)[0])
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
@@ -1121,7 +1199,8 @@ def make_run(contracts, funcs, name, rnd, small=24):
     cpu, mem = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem()
     ints = {r: rnd.randint(lo, min(hi, max(lo, small))) for r, (lo, hi) in c.ints.items()}
     for r, v in ints.items():
-        cpu.r[REGS.index(r)] = v & M64
+        # (a 32-bit argument: the upper half is whatever the caller left there)
+        cpu.r[REGS.index(r)] = rnd.getrandbits(32) << 32 | (v & 0xFFFFFFFF) if r in c.narrow else v & M64
     bufs, base = {}, 0x10000000 + rnd.randrange(16)  # any alignment
     for r, (size, writable) in c.regions.items():
         n = size.c + sum(k * ints[s] for s, k in size.t)
@@ -1228,6 +1307,24 @@ class SoundnessTest(unittest.TestCase):
         elif name == 'pairs':
             a = words('rdi', 8)
             self.assertEqual(rax, sum(a[i] == a[j] for i in range(len(a)) for j in range(i + 1, len(a))))
+        # narrow.c: int results fill only eax
+        n = ints.get('rsi')
+        if name == 'isum':
+            self.assertEqual(rax, sum(words('rdi', 4)) & M64)
+        elif name == 'ufill':
+            self.assertEqual(bytes(mem.regions[0][1]), bytes([before[2] & 0xFF]) * n)
+        elif name in ('iget', 'uget'):
+            a, i = words('rdi', 8, False), ints['rdx']
+            self.assertEqual(rax, a[i] if 0 <= i < n else M64)
+        elif name == 'icount':
+            self.assertEqual(rax & 0xFFFFFFFF, bufs['rdi'][1].count(ints['rdx']) if 0 <= ints['rdx'] < 256 else 0)
+        elif name == 'irev':
+            self.assertEqual(out(8), words('rdi', 8)[::-1])
+        elif name == 'ilast':
+            self.assertEqual(rax, words('rdi', 8, False)[n - 1] if n > 0 else 0)
+        elif name == 'both':
+            a = words('rdi', 8, False)
+            self.assertEqual(rax, (a[0] + a[n - 1]) & M64 if n >= 2 else 0)
 
     def test_abstraction_covers_concrete_runs(self):
         for tag, cmd in configs().items():
@@ -1243,6 +1340,11 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('nest', tag, cmd, runs=25)
+
+    def test_32bit_argument_invariants_hold_in_concrete_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('narrow', tag, cmd)
 
     def test_emulator_catches_real_violations(self):
         """Sanity check of the oracle: rejected functions do go wrong when run."""

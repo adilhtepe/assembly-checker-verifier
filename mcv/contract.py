@@ -8,35 +8,61 @@ TRUSTED. A contract states what the caller guarantees at entry:
       "frame": 64,          # stack bytes below the entry rsp the function may use
       "ret":   [0, 255]     # optional promise about rax
   }}}
+
+A C `int` or `unsigned` argument fills only the low 32 bits of its register; the
+ABI leaves the upper half undefined. {"int32": [lo, hi]} and {"uint32": [lo, hi]}
+promise only the low half, read as signed or unsigned. The argument is then the
+derived symbol mod4294967296(rsi), or mod4294967296(rsi+2147483648) - 2**31 if it
+may be negative, and a region size that mentions rsi means that value.
 """
 import json
 import struct
-from .domain import parse_aff, FULL
+from .domain import parse_aff, dsym, Aff, FULL
 from .x86 import REGS
 
 ARG_REGS = ('rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9')
 MAX_FRAME = 1 << 20
+NARROW = {'int32': (-(1 << 31), (1 << 31) - 1), 'uint32': (0, (1 << 32) - 1)}
 
 
 class Contract:
     def __init__(self, name, spec):
         self.name = name
-        self.regions, self.ints = {}, {}
+        self.regions, self.ints, self.narrow = {}, {}, {}
         for reg, a in spec.get('args', {}).items():
             if reg not in ARG_REGS or not isinstance(a, dict):
                 raise ValueError('%s: bad argument %r' % (name, reg))
-            if 'int' in a:
-                lo, hi = a['int']
-                if not (isinstance(lo, int) and isinstance(hi, int) and FULL[0] <= lo <= hi <= FULL[1]):
+            kinds = [k for k in ('int', 'int32', 'uint32', 'ptr') if k in a]
+            if len(kinds) != 1:
+                raise ValueError('%s: argument %s needs one of "int", "int32", "uint32" or "ptr"' % (name, reg))
+            kind = kinds[0]
+            if kind != 'ptr':
+                r = a[kind]
+                bounds = NARROW.get(kind, FULL)
+                if not (isinstance(r, list) and len(r) == 2 and all(type(x) is int for x in r)
+                        and bounds[0] <= r[0] <= r[1] <= bounds[1]):
                     raise ValueError('%s: bad range for %s' % (name, reg))
-                self.ints[reg] = (lo, hi)
-            elif 'ptr' in a:
-                self.regions[reg] = (parse_aff(a['ptr'], ARG_REGS), bool(a.get('write', False)))
+                self.ints[reg] = (r[0], r[1])
+                if kind != 'int':
+                    self.narrow[reg] = kind
             else:
-                raise ValueError('%s: argument %s needs "int" or "ptr"' % (name, reg))
+                self.regions[reg] = (parse_aff(a['ptr'], ARG_REGS), bool(a.get('write', False)))
         for reg, (size, _) in self.regions.items():
             if any(s in self.regions for s, _ in size.t):
                 raise ValueError('%s: size of %s refers to a pointer' % (name, reg))
+        # Each integer argument as an expression in entry symbols, and the ranges those
+        # symbols have at entry. Region sizes are restated in those terms for the function
+        # itself; self.regions keeps them in terms of argument registers, for callers.
+        self.value, self.entry_env = {}, {}
+        for reg, (lo, hi) in self.ints.items():
+            kind = self.narrow.get(reg)
+            if kind is None:
+                self.value[reg], self.entry_env[reg] = Aff(0, ((reg, 1),)), (lo, hi)
+            else:
+                off = 0 if lo >= 0 else 1 << 31  # (a value that may be negative: shift it into range first)
+                sym = dsym(Aff.of(off, {reg: 1}), 1 << 32)
+                self.value[reg], self.entry_env[sym] = Aff.of(-off, {sym: 1}), (lo + off, hi + off)
+        self.own_regions = {reg: (size.subst(self.value), w) for reg, (size, w) in self.regions.items()}
         self.frame = spec.get('frame', 256)
         if not (isinstance(self.frame, int) and 0 <= self.frame <= MAX_FRAME):
             raise ValueError('%s: bad frame' % name)

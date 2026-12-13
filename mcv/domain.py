@@ -48,6 +48,32 @@ def dsym(e, m):
     return 'mod%d(%r)' % (m, Aff.of(e.c % m, {s: k % m for s, k in e.t}))
 
 
+def flat(e, m, centred=False):
+    """An expression congruent to e modulo m, with remainders modulo multiples of m
+    replaced by their expressions (mod4(mod8(x)+1) is x+1) and coefficients reduced
+    modulo m: into [0, m), or with centred=True into [-m/2, m/2)."""
+    c, t, work = e.c, {}, list(e.t)
+    while work:
+        s, k = work.pop()
+        d = derived(s)
+        if d is not None and d[1] % m == 0:
+            c += k * d[0].c
+            work.extend((s2, k * k2) for s2, k2 in d[0].t)
+        else:
+            t[s] = t.get(s, 0) + k
+    red = (lambda k: (k + m // 2) % m - m // 2) if centred else (lambda k: k % m)
+    return Aff.of(red(c), {s: red(k) for s, k in t.items()})
+
+
+def low_bits(e, m):
+    """e mod m, as an int or as the name of a derived symbol (None if the name is too long)."""
+    e = flat(e, m)
+    if not e.t:
+        return e.c
+    name = dsym(e, m)
+    return name if len(name) <= MAX_NAME else None
+
+
 def srange(s, env):
     """The range of symbol s on this path."""
     r = env.get(s)

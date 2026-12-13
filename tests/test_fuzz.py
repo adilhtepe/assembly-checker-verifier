@@ -150,17 +150,28 @@ def gen_function(rnd, name):
             'add rax, r10', 'xor rax, r11', 'ret', '.size %s, .-%s' % (name, name)]
     spec = {'args': {}}
     for a in ARGS:
+        if rnd.random() < 0.3:  # a C int or unsigned: only the low half of the register is promised
+            kind = rnd.choice(['int32', 'uint32'])
+            spec['args'][a] = {kind: list(rnd.choice(RANGES32[kind]))}
+            continue
         r = rnd.choice(RANGES)
         if r is not None:
             spec['args'][a] = {'int': list(r)}
     return out, spec
 
 
-def pick(rnd, r):
+RANGES32 = {'int32': [(0, 10), (-4, 4), (-2**31, 2**31 - 1), (-2**31, -2**31 + 3), (2**31 - 4, 2**31 - 1), (1, 1000)],
+            'uint32': [(0, 10), (0, 2**32 - 1), (2**31 - 2, 2**31 + 2), (2**32 - 4, 2**32 - 1), (5, 70000)]}
+
+
+def pick(rnd, r, narrow=None):
     if r is None:
         return rnd.choice([rnd.getrandbits(64), rnd.getrandbits(32), rnd.getrandbits(8), 0, M64, 1 << 63, (1 << 63) - 1])
     lo, hi = r
-    return rnd.choice([lo, hi, rnd.randint(lo, hi), rnd.randint(lo, min(hi, lo + 3))]) & M64
+    v = rnd.choice([lo, hi, rnd.randint(lo, hi), rnd.randint(lo, min(hi, lo + 3))])
+    if narrow:  # the upper half is whatever the caller left there
+        return rnd.choice([0, M64 >> 32, rnd.getrandbits(32)]) << 32 | (v & 0xFFFFFFFF)
+    return v & M64
 
 
 @unittest.skipUnless(have('gcc') and platform.machine() == 'x86_64', 'needs gcc on an x86-64 host')
@@ -188,7 +199,7 @@ class SemanticsFuzzTest(unittest.TestCase):
             fn = getattr(native, name)
             fn.restype, fn.argtypes = ctypes.c_uint64, [ctypes.c_uint64] * 4
             for _ in range(self.RUNS):
-                args = [pick(rnd, contract.ints.get(a)) for a in ARGS]
+                args = [pick(rnd, contract.ints.get(a), contract.narrow.get(a)) for a in ARGS]
                 cpu, mem = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem()
                 for a, v in zip(ARGS, args):
                     cpu.r[REGS.index(a)] = v

@@ -15,7 +15,7 @@ from math import gcd
 from .domain import (loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
-                     derived, dsym, srange, residue, add_fact, _set_range, MAX_NAME,
+                     derived, dsym, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
                      lo_ge, hi_le)
 from .x86 import REGS, RAX, RCX, RDX, RSP, RBP
 
@@ -49,7 +49,7 @@ class Ctx:
     def __init__(self, contract, callees, strict=True):
         self.contract = contract
         self.frame = contract.frame
-        self.regions = contract.regions  # name -> (size Aff, writable)
+        self.regions = contract.own_regions  # name -> (size Aff in entry symbols, writable)
         self.callees = callees           # address -> Contract
         self.strict = strict
         self.violations = []
@@ -65,10 +65,9 @@ def initial_state(contract):
     for r in CALLEE_SAVED:
         regs[r] = Val(None, exact(Aff.of(0, {REGS[r]: 1})))
     regs[RSP] = Val(STACK, exact(Aff(0)))
-    env = {}
-    for name, (lo, hi) in contract.ints.items():
+    for name in contract.ints:  # (a 32-bit argument: the whole entry value, of which only the low half is known)
         regs[REGS.index(name)] = Val(None, exact(Aff.of(0, {name: 1})))
-        env[name] = (lo, hi)
+    env = dict(contract.entry_env)
     for name in contract.regions:
         regs[REGS.index(name)] = Val(name, exact(Aff(0)))
     return State(regs, {}, env)
@@ -182,21 +181,57 @@ def fit(v, size, env):
         # of m, stays true of it; and if that is modulo m itself and lies in range,
         # it is the result.
         an, g = (v.iv.lo, m) if v.iv.st == 0 else (v.iv.an, gcd(v.iv.st, m))
-        if g == m:  # (tried as it stands and with coefficients moved to the range around zero: -1 for m - 1)
-            near = lambda k: (k + m // 2) % m - m // 2
-            for e in (an, Aff.of(near(an.c), {x: near(k) for x, k in an.t})):
+        if g == m:  # (tried as it stands, and with remainders modulo multiples of m expanded and
+            # coefficients moved to the range around zero: -1 for m - 1)
+            for e in (an, flat(an, m, centred=True)):
                 if within(exact(e), 0, m - 1, env):
                     return Val(None, exact(e))
+            known = via_known(an, m, env)
+            if known is not None:
+                return known
+            low = low_bits(an, m)  # otherwise it is the remainder itself, named as a derived symbol
+            if low is not None:
+                return vconst(low) if isinstance(low, int) else Val(None, exact(Aff.of(0, {low: 1})))
         if g > 1:
             return Val(None, iv(Aff(0), Aff(m - 1), g, an))
     return Val(None, rng(0, m - 1))
 
 
+def via_known(an, m, env):
+    """an mod m in terms of a remainder modulo m that this path has a range for, or None.
+
+    If d = (an - t) mod m, then an mod m == d + t (mod m): it is d + t + k*m for
+    the k (-1, 0 or 1) that the path shows puts it in [0, m).
+    """
+    for sym in env:
+        dd = derived(sym) if sym[0] == 'm' and not sym.endswith('%') else None
+        if dd is None or dd[1] != m:
+            continue
+        t = flat(an - dd[0], m, centred=True)
+        for k in (0, -1, 1):
+            e = t + Aff.of(k * m, {sym: 1})
+            if within(exact(e), 0, m - 1, env):
+                return Val(None, exact(e))
+    return None
+
+
 def sext(v, size, env):
     """The sign-extended low `size` bytes of v."""
-    h = 1 << (8 * size - 1)
+    h, m = 1 << (8 * size - 1), 1 << (8 * size)
     if v.reg is None and within(v.iv, -h, h - 1, env):
         return v
+    if v.reg is None:
+        z = fit(v, size, env)
+        if within(z.iv, 0, h - 1, env):  # the sign bit is clear: sign and zero extension agree
+            return z
+        an, g = (v.iv.lo, m) if v.iv.st == 0 else (v.iv.an, gcd(v.iv.st, m))
+        if g == m:  # the low bytes are those of an: read as signed, they are (an + h) mod m - h
+            known = via_known(an + h, m, env)
+            if known is not None:
+                return Val(None, exact(known.iv.lo + (-h)))
+            low = low_bits(an + h, m)
+            if low is not None:
+                return vconst(low - h) if isinstance(low, int) else Val(None, exact(Aff.of(-h, {low: 1})))
     return Val(None, rng(-h, h - 1))
 
 
@@ -331,6 +366,24 @@ def signed_ok(v, w, env):
     return v.reg is None and within(v.iv, -h, h - 1, env)
 
 
+def narrow(v, w, env):
+    """(value, whole) for an operand of a w-byte comparison: what the flags compare.
+
+    whole: the value describes the whole register, so a refinement may be written back.
+    Otherwise it describes only the low w bytes, and a refinement may still narrow the
+    symbols it is made of. refine reads it as signed or unsigned only when it lies in
+    that range, so either extension may be chosen; the one known more tightly is.
+    """
+    if w == 8 or v.reg is not None or signed_ok(v, w, env):
+        return v, True
+    z, x = fit(v, w, env), sext(v, w, env)  # (z is v itself if v is already in unsigned range)
+    # (narrower first; then one made of symbols this path has a range for)
+    key = lambda u: (amax(u.iv.hi, env) - amin(u.iv.lo, env), not any(sym in env for sym, _ in u.iv.lo.t))
+    if key(z) <= key(x):
+        return z, unsigned_ok(v, w, env)
+    return x, False
+
+
 def hull(a, b, ea, eb):
     """A value covering a (which holds under env ea) and b (under eb)."""
     if a == b:
@@ -354,14 +407,17 @@ def and_symbolic(v, mask, w, env):
     c, e = const_of(mask), v.iv.lo
     if c is None or v.reg is not None:
         return None
-    mk = c % (1 << (8 * w))
+    full = 1 << (8 * w)
+    mk = wide = c % full
+    if unsigned_ok(v, w, env):  # bits v cannot have may as well be kept: 0x7ffffff8 acts as -8 on a non-negative int
+        wide |= (full - 1) & ~((1 << amax(v.iv.hi, env).bit_length()) - 1)
     if v.iv.st > 1 and v.iv.an.t and mk + 1 >= 2 and v.iv.st % (mk + 1) == 0 and mk & (mk + 1) == 0:
         # only v's remainder modulo the stride is known: enough for the low bits, if the mask asks for no more
         name = dsym(v.iv.an, mk + 1)
         return Val(None, exact(Aff.of(0, {name: 1}))) if len(name) <= MAX_NAME else None
     if v.iv.st != 0 or not e.t:
         return None
-    for m, low in ((mk + 1, True), ((1 << (8 * w)) - mk, False)):
+    for m, low in ((mk + 1, True), (full - wide, False)):
         if 2 <= m <= 1 << 32 and m & (m - 1) == 0:
             name = dsym(e, m)  # e mod m: the low bits of the machine word
             if len(name) > MAX_NAME:
@@ -626,6 +682,12 @@ def check_ret(st, cx):
         cx.fail('return value may be outside the declared range')
 
 
+def arg_value(st, callee, name):
+    """The integer that the callee's contract reads from register `name`."""
+    v, kind = st.regs[REGS.index(name)], callee.narrow.get(name)
+    return v if kind is None else fit(v, 4, st.env) if kind == 'uint32' else sext(v, 4, st.env)
+
+
 def do_call(ins, st, cx):
     callee = cx.callees.get(ins.target)
     sp = sp_off(st, cx)
@@ -636,13 +698,13 @@ def do_call(ins, st, cx):
         if 8 - sp + callee.frame > cx.frame:
             cx.fail('call would exceed the stack budget')
         for name, (lo, hi) in callee.ints.items():
-            v = st.regs[REGS.index(name)]
+            v = arg_value(st, callee, name)
             if not (v.reg is None and within(v.iv, lo, hi, env)):
                 cx.fail('call: argument %s may violate the callee contract' % name)
         for name, (size, writable) in callee.regions.items():
             p, need = st.regs[REGS.index(name)], Aff(size.c)
             for sym, k in size.t:  # upper bound of the callee's size in our terms
-                u = st.regs[REGS.index(sym)]
+                u = arg_value(st, callee, sym)
                 b = u.iv.hi if k > 0 else u.iv.lo
                 if b is None or not signed_ok(u, 8, env):
                     need = None
@@ -709,8 +771,8 @@ def step(ins, st, cx):
         write(st, cx, ops[0], fit(v, s, env) if m == 'movzx' else sext(v, s, env), w)
         return nxt
     if m == 'cmp':
-        a, b = read(st, cx, ops[0]), read(st, cx, ops[1])
-        ra, rb = regof(ops[0]), regof(ops[1])
+        (a, wa), (b, wb) = narrow(read(st, cx, ops[0]), w, env), narrow(read(st, cx, ops[1]), w, env)
+        ra, rb = regof(ops[0]) if wa else None, regof(ops[1]) if wb else None
         st.flags = (w, None, a, None, b, 'cmp', None) if ra is not None and ra == rb else (w, ra, a, rb, b, 'cmp', None)
         return nxt
     if m == 'test':
@@ -718,7 +780,8 @@ def step(ins, st, cx):
         if ops[0] == ops[1]:
             par = (('bool',) + st.bools[ops[0][1]] + (True,),) if w == 1 and ops[0][0] == 'r' and ops[0][1] in st.bools \
                 else None
-            st.flags = (w, regof(ops[0]), a, None, ZERO, 'cmp', par)
+            a, whole = narrow(a, w, env)
+            st.flags = (w, regof(ops[0]) if whole else None, a, None, ZERO, 'cmp', par)
         else:  # flags describe a & b, which is not stored anywhere
             r = fit(alu('and', a, b, w, False, env), w, env)
             st.flags = (w, None, r, None, ZERO, 'cmp', bit_flags(a, b, w))
@@ -735,7 +798,7 @@ def step(ins, st, cx):
             if m == 'and' and ops[0] != ops[1]:
                 par = bit_flags(a, b, w)
             if m == 'sub':
-                par = (('sub', a, b),)
+                par = (('sub', narrow(a, w, env)[0], narrow(b, w, env)[0]),)
             if m == 'or' and w == 1 and ops[0][0] == 'r' and ops[1][0] == 'r':
                 # the result is zero exactly when both bytes are
                 par = tuple(('bool',) + st.bools[o[1]] + (ops[0] == ops[1],) for o in set(ops) if o[1] in st.bools)

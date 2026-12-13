@@ -5,6 +5,7 @@ with the abstract semantics, checks that every concrete register and stack slot
 is inside the abstract value the verifier computed, and that no access leaves
 the memory the contract grants.
 """
+from math import gcd
 from mcv.domain import derived, srange, Aff, LOOP_SYMS
 from mcv.semantics import Ctx, initial_state, step, STACK
 from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, decode
@@ -224,14 +225,17 @@ def contains(v, word, bases, syms):
     hi = _eval(v.iv.hi, syms) if v.iv.hi is not None else None
     if lo is None:
         return True  # some word + k * 2**64 is always below hi
-    cand = word + -((word - lo) // (1 << 64)) * (1 << 64)
-    for _ in range(3):
-        if hi is not None and cand > hi:
+    cand = word + -((word - lo) // (1 << 64)) * (1 << 64)  # the least word + k * 2**64 that is >= lo
+    st = v.iv.st
+    if st > 1:  # the least of those that is also == an (mod st): solve k * 2**64 == an - cand (mod st)
+        g = gcd(1 << 64, st)
+        need = _eval(v.iv.an, syms) - cand
+        if need % g:
             return False
-        if v.iv.st <= 1 or (cand - _eval(v.iv.an, syms)) % v.iv.st == 0:
-            return True
-        cand += 1 << 64
-    return False
+        n = st // g
+        k = (need // g) * pow((1 << 64) // g, -1, n) % n if n > 1 else 0
+        cand += k * (1 << 64)
+    return hi is None or cand <= hi
 
 
 def _covers(st, cpu, mem, bases, syms, where):

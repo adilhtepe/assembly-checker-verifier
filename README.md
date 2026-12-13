@@ -13,7 +13,7 @@ It follows the proof-carrying-code split:
 | Part | Role | Trusted? |
 |---|---|---|
 | `mcv/analyzer.py` | Infers loop invariants and writes a **certificate**. Slow, heuristic. | No |
-| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 1,700 lines) |
+| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 1,800 lines) |
 
 A wrong, stale or malicious certificate can only make the verifier say
 "REJECT". That is what makes checking both reliable (small trusted core, no
@@ -81,6 +81,7 @@ A contract is what the caller promises; it is the specification you trust.
 {"functions": {
   "sum":  {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [0, 1000000000]}}},
   "fill": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000000]}}},
+  "isum": {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int32": [-2147483648, 2147483647]}}},
   "pair": {"args": {"rdi": {"ptr": 16}}, "frame": 64, "ret": [0, 255]}
 }}
 ```
@@ -88,6 +89,10 @@ A contract is what the caller promises; it is the specification you trust.
 - `ptr`: the register points to a region of that many bytes; the size may be an
   affine expression over other argument registers' entry values.
 - `int`: the full 64-bit register, read as signed, lies in the range.
+- `int32`, `uint32`: a C `int` or `unsigned`. The ABI defines only the low 32
+  bits of the register, so only they are promised, read as signed or unsigned;
+  the upper half may hold anything. A region size that mentions the register
+  means that 32-bit value.
 - `frame`: stack bytes below the entry `rsp` the function may use, callees
   included (default 256). Because a call needs the callee's frame to fit inside
   the caller's, recursion cannot be certified.
@@ -140,6 +145,16 @@ is known modulo a divisor of the cut, and masking the low bits then gives a
 definite remainder. The analyzer proposes such a congruence for a register
 whose change per turn is constant only modulo 16, 8, 4 or 2.
 
+A 32-bit argument is the remainder of its register's entry value:
+`mod4294967296(rsi)` for an `unsigned`, and `mod4294967296(rsi+2147483648) -
+2147483648` for an `int` that may be negative, with the contract's range on
+that symbol. Cutting any known expression to 32 bits gives its remainder by
+name, stated through a remainder the path already has a range for when the two
+differ by an expression that keeps it inside `[0, 2**32)`: after `test esi,
+esi; jle`, both `mov eax, esi` and `movsxd rax, esi` yield the argument
+itself, and `lea eax, [rsi-1]` yields one less. A 32-bit comparison compares
+the low halves, read as signed or unsigned, whichever is known more tightly.
+
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
@@ -162,14 +177,15 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 40 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 47 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
   objdump; 20,000 random byte strings must decode or be refused without
   crashing.
 - **Semantics vs the real CPU** (`tests/test_fuzz.py`). 400 random
-  register-only functions are run natively, in a small x86 interpreter
+  register-only functions, some with 32-bit arguments whose upper half is
+  random, are run natively, in a small x86 interpreter
   (`tests/emu.py`), and abstractly in lockstep. The interpreter must agree with
   the CPU, every concrete register must lie inside its abstract value at every
   instruction, and no branch the abstraction calls impossible may be taken.
@@ -189,6 +205,18 @@ invariant stored there. By induction every reachable state is covered.
   pointer a fixed distance, an inner bound that is the outer index, insertion
   sort, all pairs, …) × the same 9 configurations: all 72 verify and are run
   and compared with the C source in the same way.
+- **32-bit arguments.** 9 more C functions with `int` and `unsigned`
+  arguments (`tests/programs/narrow.c`: sums, fills, bounds-checked reads,
+  a reversal with two indices, a call passing `n-1`) × the same 9
+  configurations: 80 of 81 verify, and are run with random upper halves and
+  compared with the C source. The exception is gcc `-O3`'s word-at-a-time
+  fill, whose trip count is a quotient (`(n - k) >> 3`), which the domain cannot
+  express. With the full `int` range, gcc `-Os`'s reversal is rejected, and
+  rightly: it computes `n - 1` before testing `n`, which for `INT_MIN` wraps,
+  and the code then faults in the interpreter.
+  `tests/programs/half.s` adds hand-written safe and unsafe pairs: an index
+  compared in 32 bits but used with its upper half, an unsigned compared as
+  signed, `n - 1` for `n = 0`, a sum checked in 32 bits but used in 64.
 - **Certified invariants are true.** While a verified function runs in the
   interpreter, every invariant of its certificate that execution passes is
   checked against the actual machine state, loop symbols included. The same is
@@ -232,8 +260,6 @@ wishful-certificate tests, the twins and the domain unit tests exist.
 - **No pointers in memory.** A pointer loaded from a contract region is an
   unknown number, so linked structures and `char **` cannot be verified. Spills
   to the function's own stack are tracked.
-- **32-bit arguments.** Contracts describe whole 64-bit registers; `int`
-  parameters (upper half undefined by the ABI) cannot be given a range yet.
 - **Analyzer incompleteness.** Unrolled loops with a power-of-two step and a
   remainder loop, fills that first align the pointer, loops whose registers
   step by constants or are bounded by one that does, and such loops nested up

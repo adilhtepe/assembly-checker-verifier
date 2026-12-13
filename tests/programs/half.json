@@ -1,0 +1,12 @@
+{"functions": {
+ "ok_zext":           {"args": {"rdi": {"ptr": "8*rdx"}, "rsi": {"uint32": [0, 4294967295]}, "rdx": {"uint32": [0, 1000000]}}},
+ "bad_upper":         {"args": {"rdi": {"ptr": "8*rdx"}, "rsi": {"uint32": [0, 4294967295]}, "rdx": {"uint32": [0, 1000000]}}},
+ "ok_sext":           {"args": {"rdi": {"ptr": "8*rdx"}, "rsi": {"int32": [-2147483648, 2147483647]}, "rdx": {"int32": [0, 1000000]}}},
+ "bad_sext_unsigned": {"args": {"rdi": {"ptr": "8*rdx"}, "rsi": {"uint32": [2147483648, 4294967295]}, "rdx": {"uint32": [0, 1000000]}}},
+ "ok_last":           {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int32": [-2147483648, 2147483647]}}},
+ "bad_last":          {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int32": [0, 1000000]}}},
+ "ok_wrap":           {"args": {"rdi": {"ptr": "8*rcx"}, "rsi": {"int32": [-2147483648, 2147483647]}, "rdx": {"int32": [-2147483648, 2147483647]}, "rcx": {"uint32": [0, 1000000]}}},
+ "bad_wrap":          {"args": {"rdi": {"ptr": "8*rcx"}, "rsi": {"int32": [0, 20]}, "rdx": {"int32": [0, 20]}, "rcx": {"uint32": [41, 1000000]}}},
+ "ok_forward":        {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int32": [-2147483648, 2147483647]}}, "frame": 512},
+ "bad_forward":       {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int32": [0, 1000000]}}, "frame": 512}
+}}

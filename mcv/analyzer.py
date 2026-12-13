@@ -394,16 +394,32 @@ def _propose(sym, base, body, incoming, around):
             if not leq(f, Aff(0), e):
                 e = constrain_le0(f, e) or e
         return State(st.regs, st.stack, e)
-    cands, cmps, shifts = hints, [], {0}
-    for x in around(st, body, cmps) or ():
-        sub = _instantiate(x, st, defs)
-        if sub is not None and not (sub[sym] - v).t:
-            shifts.add((sub[sym] - v).c)  # a comparison may speak about the previous turn
-    for a, b in cmps:
-        if a.iv.st == 0 and b.iv.st == 0 and a.reg == b.reg:
-            for back in shifts:
-                e = (a.iv.lo - b.iv.lo).subst({sym: v - back})
-                cands |= {f + d for f in (e, -e) for d in {0, 1} | {abs(q) for q in steps.values()}}
+    def harvest(start):
+        cmps, shifts, out = [], {0}, set()
+        for x in around(start, body, cmps) or ():
+            sub = _instantiate(x, start, defs)
+            if sub is not None and not (sub[sym] - v).t:
+                shifts.add((sub[sym] - v).c)  # a comparison may speak about the previous turn
+        for a, b in cmps:
+            if a.iv.st == 0 and b.iv.st == 0 and a.reg == b.reg:
+                for back in shifts:
+                    e = (a.iv.lo - b.iv.lo).subst({sym: v - back})
+                    out |= {f + d for f in (e, -e) for d in {0, 1} | {abs(q) for q in steps.values()}}
+        return out
+    cands = hints | harvest(st)
+    # A counter kept within a 32-bit type: its comparisons are exact only once it is known to
+    # stay in that range. Guess so, and look at the comparisons again in that light.
+    typed = {v - c for c in ((1 << 31) - 1, (1 << 32) - 1)}
+    typed = {f for f in typed if all(holds(f, e, st) for e in entries)}
+    if typed:
+        cands |= typed | harvest(with_facts(typed | {-v}))
+    # A test that compares two values moving in opposite directions (i < n-1-i) speaks
+    # of 2*sym; what survives every turn may be the weaker bound with sym once (i <= n).
+    for f in list(cands):
+        k = dict(f.t).get(sym, 0)
+        if abs(k) > 1:
+            g = f - v.scale(k) + v.scale(1 if k > 0 else -1)
+            cands |= {g + d for d in (-2, -1, 0, 1)}
     cands = {f for f in cands if sym in dict(f.t) and all(x in defs or x not in LOOP_SYMS for x, _ in f.t)
              and all(holds(f, e, st) for e in entries)}
     pin = State(st.regs, st.stack, st.env)
@@ -533,7 +549,7 @@ def analyze(fn, contract, callees, max_rounds=2000):
 
     owner = []  # (loop symbol, the body of its loop)
 
-    def fixpoint(pins):
+    def fixpoint(pins, types_first=False):
         inv, work, count, pool = {lo: pins[lo][0] if lo in pins else initial_state(contract)}, [lo], {}, set()
 
         def merge(q, st, back, guard):
@@ -550,7 +566,8 @@ def analyze(fn, contract, callees, max_rounds=2000):
             else:
                 n = count.get(q, 0)
                 mode = 'top' if n > 24 else 'widen' if back or n > 8 else 'join'
-                new = join(inv[q], st, mode, (guard, pool, TYPE_BOUNDS), bool(pins))
+                tiers = (TYPE_BOUNDS, guard, pool) if types_first else (guard, pool, TYPE_BOUNDS)
+                new = join(inv[q], st, mode, tiers, bool(pins))
                 if _same(new, inv[q]):
                     return
                 inv[q], count[q] = new, n + 1
@@ -578,6 +595,14 @@ def analyze(fn, contract, callees, max_rounds=2000):
     cert, notes = certificate(inv, {}), {'rounds': rounds, 'converged': done}
     if not back or _accepted(fn, contract, callees, cert):
         return cert, notes
+
+    # pass 2: a bound taken from an unrelated comparison can lose a counter that a type's
+    # range would have kept (a C int counted up to n, which may be negative: [0, 2**31-1]).
+    inv2, n2, done2 = fixpoint({}, types_first=True)
+    cert2 = certificate(inv2, {})
+    if _accepted(fn, contract, callees, cert2):
+        return cert2, {'rounds': rounds + n2, 'converged': done2, 'type bounds first': True}
+    rounds += n2
 
     # pass 3: the plain invariants are not enough. Propose, at each loop head, that the
     # registers stepping by a constant are all functions of one loop symbol, and try again.
@@ -684,27 +709,35 @@ def analyze(fn, contract, callees, max_rounds=2000):
                     break
         return out
 
-    pins = {}
-    for head in sorted(heads, key=lambda h: (-len(natural(h)), h)):  # enclosing loops first
-        # A loop's symbol means something only inside the loop, so loops that do not
-        # enclose one another can share it: this one takes the first its enclosing loops left.
-        n, body = len({x for x, b in owner if head in b}), natural(head)
-        if n >= len(LOOP_SYMS) or head not in inv:
-            continue
-        sym = LOOP_SYMS[n]
-        incoming = [(p, s if p in body else _project(_solve(s, 0, (sym,)), (sym,)))
-                    for p in inv for target, s, _ in flows(p, inv[p].copy()) if target == head]
-        if head == lo:  # the function starts at the loop head
-            incoming.append((None, initial_state(contract)))
-        pin = _propose(sym, inv[head], body, incoming,
-                       lambda st, body, cmps=None, head=head, free=n + 1: around(head, st, body, cmps, 0, free))
-        if pin:
-            owner.append((sym, body))
-            pins[head] = pin
-            inv, n, done = fixpoint(pins)  # later loops are looked at in the light of this one
-            rounds += n
-    if pins:
-        cert2 = certificate(inv, pins)
-        if _accepted(fn, contract, callees, cert2):
-            return cert2, {'rounds': rounds, 'converged': done, 'loops with a symbol': len(pins)}
-    return cert, notes
+    def symbolic(inv, types_first):
+        """Loop symbols proposed head by head, starting from the plain invariants inv."""
+        nonlocal rounds
+        pins, done = {}, True
+        del owner[:]
+        for head in sorted(heads, key=lambda h: (-len(natural(h)), h)):  # enclosing loops first
+            # A loop's symbol means something only inside the loop, so loops that do not
+            # enclose one another can share it: this one takes the first its enclosing loops left.
+            n, body = len({x for x, b in owner if head in b}), natural(head)
+            if n >= len(LOOP_SYMS) or head not in inv:
+                continue
+            sym = LOOP_SYMS[n]
+            incoming = [(p, s if p in body else _project(_solve(s, 0, (sym,)), (sym,)))
+                        for p in inv for target, s, _ in flows(p, inv[p].copy()) if target == head]
+            if head == lo:  # the function starts at the loop head
+                incoming.append((None, initial_state(contract)))
+            pin = _propose(sym, inv[head], body, incoming,
+                           lambda st, body, cmps=None, head=head, free=n + 1: around(head, st, body, cmps, 0, free))
+            if pin:
+                owner.append((sym, body))
+                pins[head] = pin
+                inv, n, done = fixpoint(pins, types_first)  # later loops are looked at in the light of this one
+                rounds += n
+        if pins:
+            cert3 = certificate(inv, pins)
+            if _accepted(fn, contract, callees, cert3):
+                return cert3, {'rounds': rounds, 'converged': done, 'loops with a symbol': len(pins)}
+        return None
+
+    # (the type-bounded invariants may give a counter the range its comparisons need)
+    found = symbolic(inv, False) or symbolic(inv2, True)
+    return found or (cert, notes)
