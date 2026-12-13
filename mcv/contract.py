@@ -20,6 +20,11 @@ Memory may hold pointers. Top-level "types" declares records and which of their
   {"types": {"node": {"size": 16, "write": true, "ptrs": {"8": {"to": "node", "null": true}}}},
    "functions": {"list_sum": {"args": {"rdi": {"obj": "node", "null": true}}}}}
 
+A type may instead be a function: {"cmp": {"fn": {"args": ..., "ret": ...}}}, and a
+function may implement it ({"type": "cmp"} as its contract). A pointer to a
+function of that type may then be called, or kept wherever a pointer to a cmp
+may be: it is never read through.
+
 {"obj": T} says the register points to an object of type T (or is null, with
 "null": true); a region may be an array of such pointers: {"ptr": "8*rsi",
 "elem": {"to": T, "null": false}}. The caller promises that every pointer field
@@ -49,6 +54,13 @@ MAX_TYPE = 1 << 16
 
 class Type:
     def __init__(self, name, spec, names):
+        self.fn = self.contract = None
+        if TYPE_NAME.fullmatch(name) and isinstance(spec, dict) and set(spec) == {'fn'}:
+            # a function: a pointer to one is called, never read; contract is filled in by load_types
+            if not isinstance(spec['fn'], dict):
+                raise ValueError('type %s: bad fn' % name)
+            self.name, self.size, self.write, self.ptrs, self.fn = name, 0, False, {}, spec['fn']
+            return
         if not TYPE_NAME.fullmatch(name) or not isinstance(spec, dict) or set(spec) - {'size', 'write', 'ptrs'}:
             raise ValueError('bad type %r' % (name,))
         self.name, self.size, self.write = name, spec.get('size'), spec.get('write', False)
@@ -79,13 +91,18 @@ def load_types(spec):
     t = spec.get('types', {})
     if not isinstance(t, dict):
         raise ValueError('bad types')
-    return {n: Type(n, s, t) for n, s in t.items()}
+    types = {n: Type(n, s, t) for n, s in t.items()}
+    for ty in types.values():
+        if ty.fn is not None:
+            ty.contract = Contract('<%s>' % ty.name, ty.fn, types)
+    return types
 
 
 class Contract:
     def __init__(self, name, spec, types=None):
         self.name = name
         self.types = types or {}
+        self.fntype = None  # the function type it implements, if its contract is one
         self.regions, self.ints, self.narrow = {}, {}, {}
         self.objs, self.elems = {}, {}  # register -> (type, may be null): an object; an array of pointers
         for reg, a in spec.get('args', {}).items():
@@ -148,7 +165,17 @@ def load_contracts(path):
     with open(path) as f:
         spec = json.load(f)
     types = load_types(spec)
-    return {name: Contract(name, s, types) for name, s in spec['functions'].items()}
+    out = {}
+    for name, s in spec['functions'].items():
+        if isinstance(s, dict) and 'type' in s:  # a function of a function type: that type's contract
+            t = types.get(s['type'])
+            if set(s) != {'type'} or t is None or t.fn is None:
+                raise ValueError('%s: bad type' % name)
+            out[name] = Contract(name, t.fn, types)
+            out[name].fntype = t.name
+        else:
+            out[name] = Contract(name, s, types)
+    return out
 
 
 class Function:

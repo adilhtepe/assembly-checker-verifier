@@ -30,9 +30,9 @@ class Violation(Exception):
 
 
 class State:
-    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools')
+    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies')
 
-    def __init__(self, regs, stack, env, flags=None, bools=None):
+    def __init__(self, regs, stack, env, flags=None, bools=None, copies=None):
         self.regs = regs    # 16 Vals
         self.stack = stack  # entry-rsp-relative offset -> (size, Val)
         self.env = env      # symbol -> (lo, hi)
@@ -40,9 +40,12 @@ class State:
         # register -> (condition code, flags): its low byte is 1 if that condition held on
         # those flags, else 0 (what setcc left there). Not part of invariants.
         self.bools = bools or {}
+        # register -> group: registers of one group hold the same word, one having been moved
+        # into the other and neither changed since. Not part of invariants.
+        self.copies = copies or {}
 
     def copy(self):
-        return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools))
+        return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools), dict(self.copies))
 
 
 class Ctx:
@@ -70,8 +73,9 @@ class Ctx:
         # (type, may be null)}) or ('elem', type, may be null) for every slot of an array.
         self.layouts = {}
         for t in contract.types.values():
-            self.regions['*' + t.name] = (Aff(t.size), t.write)
+            self.regions['*' + t.name] = (Aff(t.size), t.write)  # (a function's has size 0: never accessed)
             self.layouts['*' + t.name] = ('fields', t.ptrs)
+        self.fnptrs = {a: c.fntype for a, c in callees.items() if c.fntype is not None}  # entry -> function type
         for r, (t, null) in contract.elems.items():
             self.layouts[r] = ('elem', t, null)
         self.names = set(self.regions) | {'?' + t for t in contract.types} | {STACK}  # what a value may point into
@@ -291,6 +295,7 @@ def set_reg(st, cx, r, v):
             st.stack.clear()
     st.regs[r] = v
     st.bools.pop(r, None)
+    st.copies.pop(r, None)
     f = st.flags
     if f is not None and (f[1] == r or f[3] == r):
         st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6])
@@ -310,6 +315,8 @@ def data_ptr(cx, addr):
 
 def ea(st, m, cx):
     _, base, idx, scale, disp, _ = m
+    if base in (None, 'rip') and idx is None and disp in cx.fnptrs:  # the address of a typed function
+        return Val('*' + cx.fnptrs[disp], exact(Aff(0)))
     v = data_ptr(cx, disp) if base in (None, 'rip') else None  # a fixed address: perhaps of data
     if v is None:
         if base == 'rip':
@@ -783,6 +790,9 @@ def null_test(st, rel, w, ra, va, rb, vb):
             else:
                 new = Val('*' + x.reg[1:], x.iv)
             if r is not None:
+                g = st.copies.get(r)
+                for q in [q for q, h in st.copies.items() if h == g and q != r] if g is not None else ():
+                    st.regs[q] = new  # (a copy of the same word: as null, or as not null, as it is)
                 st.regs[r] = new
             return st
     return st
@@ -824,10 +834,27 @@ def arg_value(st, callee, name):
     return v if kind is None else fit(v, 4, st.env) if kind == 'uint32' else sext(v, 4, st.env)
 
 
-def tail_call(ins, st, cx):
+def indirect_callee(st, cx, ins):
+    """The contract of what an indirect call or jump goes to, or None (and a failure)."""
+    v = read(st, cx, ins.ops[0])
+    c = const_of(v)
+    if c is not None and c % (1 << 64) in cx.callees:
+        return cx.callees[c % (1 << 64)]
+    if typed(v.reg) and v.iv.st == 0 and v.iv.lo == Aff(0):
+        t = cx.contract.types.get(v.reg[1:])
+        if t is not None and t.contract is not None:
+            if v.reg[0] == '?':
+                cx.fail('%s through a function pointer that may be null' % ins.mnem)
+                return None
+            return t.contract
+    cx.fail('%s through a value that is not a pointer to a function of known type' % ins.mnem)
+    return None
+
+
+def tail_call(ins, st, cx, callee=None):
     """A jump to another function's entry: it returns to our caller, so it is checked as a call
     followed by ret. The callee's frame takes the place of ours, so no pointer into ours may go along."""
-    callee = cx.callees.get(ins.target)
+    callee = callee or cx.callees.get(ins.target)
     if callee is None:
         cx.fail('jump out of the function to a target without a contract')
         return
@@ -838,11 +865,12 @@ def tail_call(ins, st, cx):
         check_args(st, cx, callee, None)
 
 
-def do_call(ins, st, cx):
-    callee = cx.callees.get(ins.target)
+def do_call(ins, st, cx, callee=None):
+    callee = callee or (cx.callees.get(ins.target) if ins.mnem == 'call' else None)
     sp = sp_off(st, cx)
     if callee is None:
-        cx.fail('call to a target without a contract')
+        if ins.mnem == 'call':
+            cx.fail('call to a target without a contract')
     elif sp is not None:
         if 8 - sp + callee.frame > cx.frame:
             cx.fail('call would exceed the stack budget')
@@ -854,6 +882,7 @@ def do_call(ins, st, cx):
         st.stack.clear()
     for r in CALLER_SAVED:
         st.regs[r] = TOP
+        st.copies.pop(r, None)
     if callee is not None and callee.ret is not None:
         st.regs[RAX] = Val(None, rng(*callee.ret))
     st.flags = None
@@ -865,6 +894,8 @@ def check_args(st, cx, callee, sp):
     into the frame may be passed (a tail call)."""
     env = st.env
     for name, (lo, hi) in callee.ints.items():
+        if (lo, hi) == FULL and name not in callee.narrow:
+            continue  # any word is a signed 64-bit integer
         v = arg_value(st, callee, name)
         if not (v.reg is None and within(v.iv, lo, hi, env)):
             cx.fail('call: argument %s may violate the callee contract' % name)
@@ -936,8 +967,18 @@ def step(ins, st, cx):
     if m == 'call':
         do_call(ins, st, cx)
         return nxt
+    if m == 'call_ind':  # (with no known callee, do_call fails again and still forgets what a call may change)
+        do_call(ins, st, cx, indirect_callee(st, cx, ins))
+        return nxt
+    if m == 'jmp_ind':
+        callee = indirect_callee(st, cx, ins)
+        if callee is not None:
+            tail_call(ins, st, cx, callee)
+        return []
     if m == 'mov':
         write(st, cx, ops[0], read(st, cx, ops[1]), w)
+        if w == 8 and ops[0][0] == 'r' and ops[1][0] == 'r' and ops[0][1] != ops[1][1]:
+            st.copies[ops[0][1]] = st.copies.setdefault(ops[1][1], max(st.copies.values(), default=-1) + 1)
         return nxt
     if m == 'lea':
         write(st, cx, ops[0], ea(st, ops[1], cx), w)

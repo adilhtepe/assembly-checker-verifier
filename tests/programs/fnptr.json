@@ -1,0 +1,17 @@
+{"types": {
+  "unop":    {"fn": {"args": {"rdi": {"int": [-9223372036854775808, 9223372036854775807]}}, "frame": 64}},
+  "reader":  {"fn": {"args": {"rdi": {"ptr": 16}}, "frame": 64}},
+  "handler": {"size": 16, "write": true, "ptrs": {"0": {"to": "unop"}}}
+ },
+ "functions": {
+  "twice":     {"type": "unop"},
+  "negate":    {"type": "unop"},
+  "first":     {"type": "reader"},
+  "last2":     {"type": "reader"},
+  "map":       {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000]}, "rdx": {"obj": "unop"}}, "frame": 256},
+  "run":       {"args": {"rdi": {"obj": "handler"}}, "frame": 128},
+  "pick":      {"frame": 128},
+  "read_pair": {"args": {"rdi": {"ptr": 16}, "rsi": {"obj": "reader"}}, "frame": 256},
+  "install":   {"args": {"rdi": {"obj": "handler"}}},
+  "call_opt":  {"args": {"rdi": {"obj": "unop", "null": true}}, "frame": 128}
+ }}

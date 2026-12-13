@@ -1,0 +1,22 @@
+{"types": {
+  "unop":    {"fn": {"args": {"rdi": {"int": [-9223372036854775808, 9223372036854775807]}}, "frame": 0}},
+  "reader":  {"fn": {"args": {"rdi": {"ptr": 16}}, "frame": 0}},
+  "handler": {"size": 16, "write": true, "ptrs": {"0": {"to": "unop"}}}
+ },
+ "functions": {
+  "ok_inc":           {"type": "unop"},
+  "ok_peek":          {"type": "reader"},
+  "ok_call_unop":     {"args": {"rdi": {"obj": "unop"}, "rsi": {"int": [-9223372036854775808, 9223372036854775807]}}, "frame": 0},
+  "bad_call_int":     {"args": {"rdi": {"int": [-9223372036854775808, 9223372036854775807]}, "rsi": {"int": [0, 9]}}, "frame": 0},
+  "ok_call_opt":      {"args": {"rdi": {"obj": "unop", "null": true}, "rsi": {"int": [0, 9]}}, "frame": 0},
+  "bad_call_null":    {"args": {"rdi": {"obj": "unop", "null": true}, "rsi": {"int": [0, 9]}}, "frame": 0},
+  "ok_call_reader":   {"args": {"rdi": {"ptr": 16}, "rsi": {"obj": "reader"}}, "frame": 0},
+  "bad_call_reader":  {"args": {"rsi": {"obj": "reader"}, "rdx": {"int": [0, 4096]}}, "frame": 0},
+  "ok_install":       {"args": {"rdi": {"obj": "handler"}}, "frame": 0},
+  "bad_install":      {"args": {"rdi": {"obj": "handler"}, "rsi": {"obj": "reader"}}, "frame": 0},
+  "bad_install_peek": {"args": {"rdi": {"obj": "handler"}}, "frame": 0},
+  "bad_two_opt":      {"args": {"rdi": {"obj": "unop", "null": true}, "rsi": {"obj": "unop", "null": true}, "rdx": {"int": [0, 9]}}, "frame": 0},
+  "bad_stale_copy":   {"args": {"rdi": {"obj": "unop", "null": true}, "rsi": {"obj": "unop", "null": true}, "rdx": {"int": [0, 9]}}, "frame": 0},
+  "ok_const_call":    {"args": {"rdi": {"ptr": 16}}, "frame": 0},
+  "bad_const_call":   {"args": {"rdi": {"int": [-9223372036854775808, 9223372036854775807]}}, "frame": 0}
+ }}

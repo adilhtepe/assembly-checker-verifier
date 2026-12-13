@@ -150,6 +150,13 @@ M = [
  ('domain.py', '    if len(names) == 1 and all(r is None or typed(r) for r in (r1, r2)):', '    if names and all(r is None or typed(r) for r in (r1, r2)):'),
  ('domain.py', '    if typed(b.reg):\n        return TOP', '    if False:\n        return TOP'),
  ('contract.py', '        if any(b - a < 8 for a, b in zip(offs, offs[1:])):', '        if any(b - a < 0 for a, b in zip(offs, offs[1:])):'),
+ # calls through function pointers
+ ('semantics.py', "        return Val('*' + cx.fnptrs[disp], exact(Aff(0)))", "        return Val('*' + sorted(set(cx.fnptrs.values()))[0], exact(Aff(0)))"),
+ ('semantics.py', "            if v.reg[0] == '?':\n                cx.fail('%s through a function pointer that may be null' % ins.mnem)", "            if False:\n                cx.fail('%s through a function pointer that may be null' % ins.mnem)"),
+ ('semantics.py', '        if (lo, hi) == FULL and name not in callee.narrow:', '        if True:'),
+ ('semantics.py', '                for q in [q for q, h in st.copies.items() if h == g and q != r] if g is not None else ():', '                for q in [q for q in range(16) if st.regs[q] == x and q != r]:'),
+ ('semantics.py', '    st.bools.pop(r, None)\n    st.copies.pop(r, None)\n', '    st.bools.pop(r, None)\n'),
+ ('semantics.py', '    if c is not None and c % (1 << 64) in cx.callees:\n        return cx.callees[c % (1 << 64)]', '    if c is not None and c % (1 << 64) in cx.callees:\n        return cx.contract'),
 ]
 from concurrent.futures import ThreadPoolExecutor
 

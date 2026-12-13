@@ -6,6 +6,7 @@
   HalfTest       32-bit (C int and unsigned) arguments, whose upper half is undefined
   DataTest       global data through rip-relative addresses, and tail calls
   PtrTest        pointers kept in memory: typed objects, null checks, arrays of pointers
+  CallTest       calls through function pointers of declared function types
   HistoryTest    bugs that other sandboxing toolchains and verifiers have had are rejected
   TamperTest     corrupted or forged certificates never crash and never help unsafe code
   SoundnessTest  verified functions run in a concrete emulator in lockstep with the
@@ -158,6 +159,9 @@ class DecoderTest(unittest.TestCase):
         self.check_elf(build('half', ['half.s'], ['gcc']), must_decode=True)
         self.check_elf(build('data', ['data.s'], ['gcc']), must_decode=True)
         self.check_elf(build('ptrs', ['ptrs.s'], ['gcc']), must_decode=True)
+        self.check_elf(build('calls', ['calls.s'], ['gcc']), must_decode=True)
+        for tag, cmd in configs().items():
+            self.check_elf(build('fnptr-' + tag, ['fnptr.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('heap-' + tag, ['heap.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
@@ -824,6 +828,18 @@ class GoodTest(unittest.TestCase):
                     total += 1
         self.assertGreater(total, 60)
 
+    def test_function_pointers_are_verified(self):
+        """fnptr.c: callbacks passed in, kept in a record, chosen by a test, possibly null."""
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('fnptr-' + tag, ['fnptr.c'], cmd), 'fnptr.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                total += 1
+        self.assertGreater(total, 80)
+
     def test_empty_certificate_suffices_only_without_jumps(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
         verify_function(funcs['first'], contracts['first'], callees, {'points': {}})
@@ -1045,6 +1061,43 @@ class PtrTest(PairTest):
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
+class CallTest(PairTest):
+    """calls.s: pairs for calls through function pointers, under the types of calls.json."""
+
+    def setUp(self):
+        self.elf = build('calls', ['calls.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'calls.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 15)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name, text in (('bad_call_int', 'not a pointer to a function'), ('bad_call_null', 'may be null'),
+                           ('bad_call_reader', 'pointer argument'), ('bad_install', 'not a pointer to unop'),
+                           ('bad_install_peek', 'not a pointer to unop')):
+            self.assertIn(text, results[name], name)
+
+    def test_function_types(self):
+        from mcv.contract import load_types
+        t = load_types({'types': {'f': {'fn': {'args': {'rdi': {'obj': 'f'}}}}}})  # (may take itself)
+        self.assertEqual(t['f'].contract.objs, {'rdi': ('f', False)})
+        for bad in ({'f': {'fn': 5}}, {'f': {'fn': {}, 'size': 8}}, {'f': {'fn': {'args': {'rdi': {'obj': 'g'}}}}}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                load_types({'types': bad})
+        path = os.path.join(_dir.name, 'badtype.json')
+        for fn in ({'type': 'nope'}, {'type': 'row'}, {'type': 'f', 'frame': 8}):
+            with open(path, 'w') as f:
+                json.dump({'types': {'f': {'fn': {}}, 'row': {'size': 8}}, 'functions': {'g': fn}}, f)
+            with self.assertRaises(ValueError, msg=str(fn)):
+                load_contracts(path)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
 class BadTest(unittest.TestCase):
     def test_unsafe_code_is_rejected(self):
         contracts, funcs, callees = load(bad_elf(), 'bad.json')
@@ -1080,7 +1133,7 @@ class HistoryTest(unittest.TestCase):
                            ('h_caller_frame', 'outside the frame'), ('h_check_late', 'outside region'),
                            ('h_check_narrow', 'outside region'), ('h_data_as_code', 'jmp_ind'),
                            ('h_call_checked', 'call_ind'), ('h_call_mid', 'without a contract'),
-                           ('h_table_jump', 'jmp_ind'), ('h_no_base', 'callee contract'),
+                           ('h_table_jump', 'not a known pointer'),  # (its table is in .text: not data) ('h_no_base', 'callee contract'),
                            ('h_breaks_rbx', 'callee-saved'), ('h_opsize', 'read-only')):
             self.assertIn(text, results[name], name)
 
@@ -1375,6 +1428,8 @@ def make_run(contracts, funcs, name, rnd, small=24):
         """A fresh object of type t whose pointer fields hold what the type says: nullable chains
         end in null after a few links, a non-null field may close a cycle."""
         ty = c.types[t]
+        if ty.fn is not None:  # a function of the type: one that implements it
+            return funcs[rnd.choice(sorted(n for n, cc in contracts.items() if cc.fntype == t))].addr
         a = heap[0] + rnd.randrange(8) * 8
         heap[0] = a + ty.size + 0x1000                                  # unmapped gap after each
         data = bytearray(rnd.getrandbits(8) for _ in range(ty.size))
@@ -1537,6 +1592,9 @@ class SoundnessTest(unittest.TestCase):
         elif name == 'nth':
             ps = chain(before[7])
             self.assertEqual(rax, val(ps[before[6]]) if before[6] < len(ps) else M64)
+        # fnptr.c
+        if name == 'pick':
+            self.assertEqual(rax, (2 * before[6] if before[7] else -before[6]) & M64)
         # globals.c
         table = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
         if name == 'lookup':
@@ -1593,6 +1651,11 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('heap', tag, cmd)
+
+    def test_function_pointer_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('fnptr', tag, cmd)
 
     def test_emulator_catches_real_violations(self):
         """Sanity check of the oracle: rejected functions do go wrong when run."""

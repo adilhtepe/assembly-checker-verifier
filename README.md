@@ -64,8 +64,9 @@ state satisfying the contract:
 2. **Stack discipline.** `rsp` is always a known offset from its entry value
    and stays inside the declared frame; nothing below the red zone is used; the
    return address is never read or written.
-3. **Control-flow integrity.** Only direct jumps inside the function, direct
-   calls to functions whose contract is satisfied at the call site, and `ret`
+3. **Control-flow integrity.** Only direct jumps inside the function, calls
+   to functions whose contract is satisfied at the call site (directly, or
+   through a pointer to a function of a declared function type), and `ret`
    with `rsp` and the callee-saved registers (`rbx rbp r12–r15`) restored. A
    direct jump to another function's entry is a tail call: it is checked as a
    call followed by `ret`, and may not pass on a pointer into the frame it
@@ -104,6 +105,10 @@ A contract is what the caller promises; it is the specification you trust.
   pointers to what: `{"node": {"size": 16, "write": true, "ptrs": {"8": {"to":
   "node", "null": true}}}}`. A `ptr` region may also be an array of such
   pointers: `{"ptr": "8*rsi", "elem": {"to": "row"}}`.
+- A type may be a function type, `{"cmp": {"fn": {...a contract...}}}`, and a
+  function may implement one (`"type": "cmp"` as its whole contract). Pointers
+  to such functions are then values of type `cmp`: passed as `obj` arguments,
+  kept in pointer fields, and called.
 - `globals`: the data objects (ELF symbols) the function may use through
   their addresses, each readable, or writable with `"write": true`. Read-only
   sections (constant tables, string literals) may be read anywhere without
@@ -191,6 +196,14 @@ pointer into typed memory may be lent to a callee only if the callee cannot
 write integers over its pointer fields: as an `obj` of the same type, as an
 array of the same pointers, or as a read-only region.
 
+A call or jump through a register or memory goes to whatever the value is:
+the address of a function with a contract (taken with `lea`, or read from
+read-only data), or a pointer of a function type, which must not be null. It is
+then checked as a direct call or a tail call to that contract. A function
+type's region has size 0, so a function pointer is never read through. Within a
+block, a register moved into another is remembered as a copy until either
+changes, so testing one for null tells about the other.
+
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
@@ -220,7 +233,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 60 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 65 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -300,6 +313,14 @@ invariant stored there. By induction every reachable state is covered.
   to a callee that writes over it, plain bytes passed as an array of pointers,
   an integer passed as a record, 8 bytes read across two fields and taken for
   a pointer, and two nodes ordered by address.
+- **Function pointers.** 10 more C functions (`tests/programs/fnptr.c`:
+  callbacks passed in and applied to an array, kept in a record, chosen by a
+  test, possibly null, installed into a record) × the same 9 configurations:
+  all 90 verify and are run. `tests/programs/calls.s` adds pairs: a call
+  through an integer, through a pointer that may be null, through a reader
+  given an integer (directly, or found in a read-only slot), a function of the
+  wrong type installed into a field, and a null test of one pointer taken for
+  another, or for a register no longer a copy of it.
 - **Unsafe code is rejected.** 31 more functions (off-by-one loops, signed or 32-bit
   bounds checks, stale flags, return-address overwrite, hidden instructions
   reached by jumping into an immediate, bad calls, unrolled loops with a missing
@@ -313,14 +334,15 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. All 139 on the list do.
+least one test fail. All 145 on the list do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
 
 ## Limits
 
 - **Instruction subset.** 64-bit integer code only: no floating point or
-  vectors, no jump tables, no indirect calls. Compile with `-mgeneral-regs-only`.
+  vectors, and no jump tables (an indirect jump needs one known target, not a
+  table's worth). Compile with `-mgeneral-regs-only`.
 - **A minimum of two bounds is one of them.** `n = min(n, 32)` (a `cmov`) has
   two upper bounds, `n` and 32; an interval keeps one, preferring the relation.
 - **Pointers in memory have fixed sizes.** A pointer field leads to a record

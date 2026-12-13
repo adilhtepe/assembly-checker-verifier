@@ -124,6 +124,12 @@ def execute(ins, c, mem):
     elif m == 'call':
         push(nxt)
         return ins.target
+    elif m == 'call_ind':
+        t = get(ops[0])
+        push(nxt)
+        return t
+    elif m == 'jmp_ind':
+        return get(ops[0])
     elif m == 'ret':
         return pop()
     elif m == 'mov':
@@ -310,8 +316,11 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
     syms = Syms({REGS[i]: _sx(cpu.r[i], 8) for i in range(16)})
     bases = {r: cpu.r[REGS.index(r)] for r in contract.regions}
     bases.update({r: sec.addr for r, sec in cx.data.items()})
-    for t in contract.types:
-        objs = getattr(mem, 'objects', {}).get(t, [])
+    for t, ty in contract.types.items():
+        if ty.fn is not None:  # a pointer to a function of the type: the entry of one that implements it
+            objs = [a for a, cc in contracts.items() if cc.fntype == t]
+        else:
+            objs = getattr(mem, 'objects', {}).get(t, [])
         bases['*' + t], bases['?' + t] = objs, [0] + objs
     bases[STACK] = cpu.r[RSP]
     pc = fn.addr
@@ -325,10 +334,12 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
         npc = execute(ins, cpu, mem)
         if ins.mnem == 'ret':
             return
+        if ins.mnem == 'jmp_ind':
+            want = npc
         if want is not None and cx.outside(want):  # a tail call: the callee returns to our caller
             run_checked(funcs, contracts, want, cpu, mem, steps, points)
             return
-        if ins.mnem == 'call':
+        if ins.mnem in ('call', 'call_ind'):
             run_checked(funcs, contracts, npc, cpu, mem, steps, points)
             npc = ins.addr + ins.size
         match = [s for t, s in succ if t == want]
@@ -348,7 +359,9 @@ def run_concrete(funcs, addr, cpu, mem, limit=200000):
     """Plain execution with no abstract checking: only Mem can object."""
     pc, depth = addr, 0
     for _ in range(limit):
-        fn = next(f for f in funcs.values() if f.addr <= pc < f.addr + len(f.code))
+        fn = next((f for f in funcs.values() if f.addr <= pc < f.addr + len(f.code)), None)
+        if fn is None:
+            raise Fault('control reaches %x, outside the code' % pc)
         ins = decode(fn.code, pc - fn.addr, pc)
         pc = execute(ins, cpu, mem)
         depth += (ins.mnem == 'call') - (ins.mnem == 'ret')
