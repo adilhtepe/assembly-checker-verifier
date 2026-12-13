@@ -5,6 +5,7 @@
  "ok_abs":             {"args": {"rdi": {"int": [0, 100]}, "rsi": {"ptr": 24}}},
  "bad_abs_elsewhere":  {"args": {"rdi": {"int": [0, 1]}, "rsi": {"ptr": 8}}},
  "bad_writable_table": {"args": {"rdi": {"int": [0, 1]}, "rsi": {"ptr": 16}}, "globals": {"rw_tbl": {}}},
+ "bad_rel_writable":   {"args": {"rdi": {"int": [0, 1]}, "rsi": {"ptr": 16}}, "globals": {"rw_rel": {}}},
  "bad_bt_flags":       {"args": {"rdi": {"ptr": 64}, "rsi": {"int": [0, 1000]}, "rdx": {"int": [0, 63]}}},
  "bad_and_zero":       {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 100]}, "rdx": {"int": [0, 100]}}}
 }}

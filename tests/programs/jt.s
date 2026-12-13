@@ -103,6 +103,27 @@ END bad_writable_table
 rw_tbl: .quad 1b, 2b
 .text
 
+FN bad_rel_writable             # a table of offsets in writable memory
+    cmp rdi, 1
+    ja 9f
+    lea rdx, [rip+rw_rel]
+    movsxd rax, dword ptr [rdx+rdi*4]
+    add rax, rdx
+    jmp rax
+1:  mov rax, [rsi]
+    ret
+2:  mov rax, [rsi+8]
+    ret
+9:  xor eax, eax
+    ret
+END bad_rel_writable
+.data
+.balign 4
+.type rw_rel, @object
+.size rw_rel, 8
+rw_rel: .long 1b-rw_rel, 2b-rw_rel
+.text
+
 FN bad_bt_flags                 # i < 8 was compared, but bt replaced the flags
     cmp rsi, 8
     bt rdi, rdx

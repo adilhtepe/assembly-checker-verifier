@@ -84,9 +84,9 @@
     "semantic_hash": ""
   },
   "tests/test_mcv.py": {
-    "mtime": 1797178142.4820933,
-    "seen": 1797179552.5516539,
-    "ast_hash": "2f05920da4d4c5038bbd0eaaeb829a95",
+    "mtime": 1797180101.505353,
+    "seen": 1797180589.323213,
+    "ast_hash": "9d9e1846c5adf36442d1af2a970bd444",
     "semantic_hash": ""
   },
   "README.md": {
@@ -270,9 +270,9 @@
     "semantic_hash": ""
   },
   "tests/programs/jt.json": {
-    "mtime": 1797178142.469093,
-    "seen": 1797179552.5516224,
-    "ast_hash": "4d9de588dce1e45dc4be001efd38fc58",
+    "mtime": 1797180101.4913526,
+    "seen": 1797180589.323176,
+    "ast_hash": "bf5039eaa55898ca3437508bec452849",
     "semantic_hash": ""
   },
   "tests/programs/switch.c": {

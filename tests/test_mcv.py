@@ -573,6 +573,7 @@ class DomainTest(unittest.TestCase):
         s = lambda env: State([TOP] * 16, {}, env)
         self.assertIsNone(entails(s({'rsi': (1, 3)}), s({'mod4(rsi)': (1, 3)})))
         self.assertIsNotNone(entails(s({'rsi': (1, 4)}), s({'mod4(rsi)': (1, 3)})))  # (4 mod 4 is 0)
+        self.assertIsNotNone(entails(s({'rsi': (1, 4)}), s({'mod4(rsi)': (1, 4)})))
         self.assertIsNone(entails(s({'rsi': (5, 5)}), s({'mod4(rsi)': (1, 1)})))
         self.assertTrue(leq(P('mod4(rsi)'), P('mod16(rsi)'), {}))
         self.assertTrue(leq(P('mod4(rsi)'), P('mod16(rsi+8)'), {}))     # (the same modulo 4)
@@ -1167,6 +1168,11 @@ class PtrTest(PairTest):
         stated = [(k, r, b) for k, p in cert['points'].items() for r, b in p.get('bools', {}).items()]
         self.assertTrue(stated)
         for k, r, b in stated:
+            for odd in ([b[0], r, b[2]], [b[0], 'rsp', b[2]], ['xx', b[1], b[2]], [b[0], b[1], 3]):
+                forged = copy.deepcopy(cert)  # (the parser refuses these before anything is checked)
+                forged['points'][k]['bools'][r] = odd
+                with self.assertRaisesRegex(Reject, 'bad condition byte', msg=str(odd)):
+                    verify_function(funcs['nth'], contracts['nth'], callees, forged)
             for wrong in ([{'ne': 'e', 'e': 'ne'}.get(b[0], 'e')] + b[1:], [b[0], 'rsi', b[2]], [b[0], b[1], 4]):
                 forged = copy.deepcopy(cert)
                 forged['points'][k]['bools'][r] = wrong
@@ -1263,7 +1269,8 @@ class VecTest(PairTest):
 @unittest.skipUnless(have('gcc'), 'needs gcc')
 class TableTest(PairTest):
     """jt.s: pairs for jumps through tables of relative offsets and of addresses (and bit tests)."""
-    NEVER_FAULT = {'bad_writable_table': 'the table is as written; the point is that it might not have been'}
+    NEVER_FAULT = {'bad_writable_table': 'the table is as written; the point is that it might not have been',
+                   'bad_rel_writable': 'the same, for offsets'}
 
     def setUp(self):
         self.elf = build('jt', ['jt.s'], ['gcc'])
@@ -1272,14 +1279,15 @@ class TableTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 8)
+        self.assertEqual(len(results), 9)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
             else:
                 self.assertIsNotNone(why, '%s was accepted' % name)
         for name, text in (('bad_rel_off_by_one', 'outside the function'), ('bad_abs_elsewhere', 'outside the function'),
-                           ('bad_writable_table', 'not a pointer to a function')):
+                           ('bad_writable_table', 'not a pointer to a function'),
+                           ('bad_rel_writable', 'not a pointer to a function')):
             self.assertIn(text, results[name], name)
         self.assertTrue(any('def' not in p and len(cert['functions']['ok_rel']['points']) >= 5
                             for p in cert['functions']['ok_rel']['points'].values()))  # (a point for each case)
