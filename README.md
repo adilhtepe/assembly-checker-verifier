@@ -93,7 +93,8 @@ remainders: `mod8(rsi)` stands for `rsi mod 8`, and the expression inside may
 be any affine one, so `and rsi, -8` yields exactly `rsi - mod8(rsi)`, known to
 be a multiple of 8, and comparisons round bounds onto that residue class. Paths
 also carry a few inequality facts between symbols ("`rdx - rsi <= 0`") learned
-from comparisons and bit tests, which the comparison may use once each.
+from comparisons and bit tests; the comparison may add up two of them, so
+`i < j` and `j <= n` together prove `i < n`.
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
@@ -113,7 +114,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 26 tests in about two minutes:
+`python3 -m unittest discover -s tests` runs 28 tests in about two minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -143,8 +144,8 @@ invariant stored there. By induction every reachable state is covered.
   or inequality fact the code would need. Certificate text is parsed by a
   small recursive parser that is fuzzed with 20,000 random strings.
 
-The suite itself is checked by injecting 57 deliberate bugs into the trusted
-modules, one at a time (`python3 tests/mutants.py`): all 57 make at least one
+The suite itself is checked by injecting 60 deliberate bugs into the trusted
+modules, one at a time (`python3 tests/mutants.py`): all 60 make at least one
 test fail. Earlier versions of the suite missed some, which is why the fuzzer,
 the wishful-certificate tests, the twins and the domain unit tests exist.
 
@@ -162,10 +163,11 @@ the wishful-certificate tests, the twins and the domain unit tests exist.
   remainder loop, and fills that first align the pointer, are handled.
   Relations between two loop variables are not inferred, and loops outside the
   shapes in the test set may still be rejected although safe.
-- **Proof search is shallow by design.** The trusted comparison uses each
-  inequality fact at most once and keeps at most six per path; proofs needing
-  two facts combined are out of reach.
-- **Cost.** In Python the verifier checks about 7,000 instructions per second
+- **Proof search is shallow by design.** The trusted comparison adds up at
+  most two inequality facts (or one fact twice) and keeps at most six per
+  path; proofs needing three facts, or a fact scaled by more than two, are out
+  of reach.
+- **Cost.** In Python the verifier checks about 10,000 instructions per second
   on the test set and is roughly 2× faster than inference. Certificates are
   verbose JSON, about 11× the size of the code they cover.
 

@@ -370,6 +370,61 @@ class DomainTest(unittest.TestCase):
         self.assertIsNone(bit_test(Val(None, exact(n)), vconst(256), 8))
         self.assertIsNone(bit_test(Val('rdi', exact(n)), vconst(8), 8))
 
+    def test_two_facts_combine(self):
+        """leq may add up two facts (or use one twice), never more, and never with the wrong sign."""
+        from mcv.domain import Aff, Symbols, parse_aff, leq, add_fact
+        syms = Symbols(REGS)
+        n, i, j, k = (parse_aff(r, syms) for r in ('rsi', 'rdx', 'rcx', 'r8'))
+        base = {r: (0, 10 ** 9) for r in ('rsi', 'rdx', 'rcx', 'r8')}
+        env = add_fact(add_fact(base, i - j + 1), j - n)         # i < j, j <= n
+        self.assertTrue(leq(i + 1, n, env))
+        self.assertFalse(leq(i + 2, n, env))
+        self.assertFalse(leq(n, i, env))
+        self.assertFalse(leq(j, i, env))
+        self.assertFalse(leq(i + 1, n, add_fact(base, i - j + 1)))   # either fact alone is not enough
+        self.assertFalse(leq(i + 1, n, add_fact(base, j - n)))
+        self.assertFalse(leq(i + 1, n, add_fact(add_fact(base, i - j + 1), n - j)))   # j >= n instead
+        self.assertTrue(leq(i.scale(8) + 8, n.scale(8), env))    # after dividing by the common factor
+        self.assertFalse(leq(i.scale(8) + 9, n.scale(8), env))
+        twice = add_fact(base, i - n + 1)                        # i < n, used twice: 2i + 2 <= 2n
+        self.assertTrue(leq(i.scale(2) + 2 - j, n.scale(2) - j, twice))
+        self.assertTrue(leq(i.scale(2) + 2, n.scale(2) + j, twice))
+        self.assertFalse(leq(i.scale(2) + 3, n.scale(2) + j, twice))
+        three = add_fact(add_fact(add_fact(base, i - j + 1), j - k + 1), k - n)   # i < j < k <= n
+        self.assertTrue(leq(i + 2, k, three))
+        self.assertTrue(leq(j + 1, n, three))
+        self.assertFalse(leq(i + 2, n, three))                   # true, but would need all three
+
+    def test_leq_against_brute_force(self):
+        """Whatever leq accepts must hold for every valuation that satisfies the ranges and facts."""
+        from itertools import product
+        from mcv.domain import Aff, leq
+        rnd = random.Random(7)
+        names = ('rsi', 'rdx', 'rcx')
+        accepted = with_two = 0
+        for _ in range(8000):
+            env = {}
+            for s in names:
+                lo = rnd.randint(-3, 3)
+                env[s] = (lo, lo + rnd.randint(0, 5))
+            aff = lambda: Aff.of(rnd.randint(-4, 4), {s: rnd.randint(-2, 2) for s in names})
+            facts = tuple(aff() for _ in range(rnd.randint(0, 3)))
+            if facts:
+                env['<='] = facts
+            a, b = aff(), aff()
+            val = lambda e, v: e.c + sum(k * v[s] for s, k in e.t)
+            worlds = [v for v in (dict(zip(names, xs)) for xs in product(*(range(env[s][0], env[s][1] + 1)
+                                                                             for s in names)))
+                      if all(val(f, v) <= 0 for f in facts)]
+            if leq(a, b, env):
+                accepted += 1
+                for v in worlds:
+                    self.assertLessEqual(val(a, v), val(b, v), (a, b, env, v))
+                one = [dict(env, **{'<=': (f,)}) for f in facts] + [{s: env[s] for s in names}]
+                with_two += not any(leq(a, b, e) for e in one)
+        self.assertGreater(accepted, 600)
+        self.assertGreater(with_two, 20)                         # the two-fact path really is exercised
+
     def test_relational_hull_and_pointer_difference(self):
         from mcv.domain import Aff, Symbols, parse_aff, Val, exact, vconst, vsub, add_fact
         from mcv.semantics import hull

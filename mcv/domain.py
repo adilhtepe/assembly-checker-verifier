@@ -238,19 +238,28 @@ def residue(e, m, env):
     return r
 
 
+def _slack(d, env):
+    """An upper bound on d: every fact f is <= 0, so d <= d - f and d <= d - f - g."""
+    ub = amax(d, env)
+    facts = env.get('<=', ())
+    for i, f in enumerate(facts if ub > 0 else ()):
+        e = d - f
+        ub = min(ub, amax(e, env))
+        for g in facts[i:] if ub > 0 else ():  # two facts together (or one fact twice)
+            ub = min(ub, amax(e - g, env))
+    return ub
+
+
 def leq(a, b, env):
     """True only if a <= b for every symbol valuation allowed by env."""
     d = a - b
-    ub = amax(d, env)
-    for f in env.get('<=', ()) if ub > 0 else ():  # f <= 0, so d <= d - f
-        ub = min(ub, amax(d - f, env))
+    ub = _slack(d, env)
     if ub <= 0:
         return True
     g = gcd(d.c, *(k for _, k in d.t))
     if g > 1:  # d <= 0 exactly when d / g <= 0, and the smaller expression rounds better
-        d, ub = Aff(d.c // g, tuple((s, k // g) for s, k in d.t)), ub // g
-        for f in env.get('<=', ()):
-            ub = min(ub, amax(d - f, env))
+        d = Aff(d.c // g, tuple((s, k // g) for s, k in d.t))
+        ub = min(ub // g, _slack(d, env))
         if ub <= 0:
             return True
     mods = {derived(s)[1] for s, _ in d.t if derived(s)} | {mod for _, _, mod in _known_residues(env)}

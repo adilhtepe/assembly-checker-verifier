@@ -175,6 +175,42 @@ FN bad_differ2
 1:  ret
 END bad_differ2
 
+FN ok_chain                     # i < j and j <= n together give i < n
+    cmp rdx, rcx
+    jae 1f
+    cmp rcx, rsi
+    ja 1f
+    mov al, [rdi+rdx]
+1:  ret
+END ok_chain
+
+FN bad_chain                    # one byte further than the two comparisons allow
+    cmp rdx, rcx
+    jae 1f
+    cmp rcx, rsi
+    ja 1f
+    mov al, [rdi+rdx+1]
+1:  ret
+END bad_chain
+
+FN bad_chain2                   # i <= j and j <= n only give i <= n
+    cmp rdx, rcx
+    ja 1f
+    cmp rcx, rsi
+    ja 1f
+    mov al, [rdi+rdx]
+1:  ret
+END bad_chain2
+
+FN bad_chain3                   # the second comparison points the wrong way
+    cmp rdx, rcx
+    jae 1f
+    cmp rcx, rsi
+    jb 1f
+    mov al, [rdi+rdx]
+1:  ret
+END bad_chain3
+
 FN bad_before                   # reads just below the region
     mov rax, [rdi-8]
     ret

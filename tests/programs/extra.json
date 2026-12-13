@@ -16,6 +16,10 @@
  "ok_differ1": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
  "bad_differ1": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
  "ok_differ2": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "ok_chain": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 3]}, "rdx": {"int": [0, 3]}, "rcx": {"int": [0, 3]}}},
+ "bad_chain": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 3]}, "rdx": {"int": [0, 3]}, "rcx": {"int": [0, 3]}}},
+ "bad_chain2": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 3]}, "rdx": {"int": [0, 3]}, "rcx": {"int": [0, 3]}}},
+ "bad_chain3": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 3]}, "rdx": {"int": [0, 3]}, "rcx": {"int": [0, 3]}}},
  "bad_differ2": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
  "bad_before":     {"args": {"rdi": {"ptr": 16}}}
 }}
