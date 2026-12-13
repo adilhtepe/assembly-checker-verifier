@@ -363,7 +363,7 @@ def _accepted(fn, contract, callees, cert):
         return False
 
 
-def _propose(sym, base, body, incoming, around):
+def _propose(sym, base, body, incoming, around, spare=None):
     """A stronger invariant for a loop head: (state, {sym: defining register}) or None.
 
     Registers that change by the same constant on every path round the loop are
@@ -450,8 +450,28 @@ def _propose(sym, base, body, incoming, around):
             if rest and all(residue(x - rest[0], m, e.env) == 0 for x, e in zip(rest, entries)):
                 st.regs[r] = Val(None, iv(None, None, m, rest[0] + v.scale(d * q)))
                 break
+    # A register that no turn changes but that is not one value on the way in (a bound a cmov chose,
+    # say) is a symbol of its own, spare, defined by it, with the range and bounds every way in gives.
+    given = {sym: c}
+    if spare is not None:
+        for r in cand:
+            if r in steps or not all(s.regs[r].iv.st == 0 and s.regs[r].reg == probe.regs[r].reg and
+                                     s.regs[r].iv.lo == probe.regs[r].iv.lo for s in rets):
+                continue
+            w = Aff.of(0, {spare: 1})
+            st.regs[r] = Val(entries[0].regs[r].reg, exact(w))
+            env[spare] = (min(amin(e.regs[r].iv.lo, e.env) for e in entries), max(amax(e.regs[r].iv.lo, e.env) for e in entries))
+            b = base.regs[r].iv
+            fs = ([b.lo - w] if b.lo is not None and b.lo.t else []) + ([w - b.hi] if b.hi is not None and b.hi.t else [])
+            fs += [f for e in entries for f in (w - e.regs[r].iv.lo, e.regs[r].iv.lo - w)]  # (each way in's own value)
+            for f in sorted(set(fs), key=repr):
+                if f.t and not any(_loopy(x) for x, _ in f.t if x != spare) and \
+                        all(leq(f.subst({spare: e.regs[r].iv.lo}), Aff(0), e.env) for e in entries):
+                    env = add_fact(env, f)
+            given[spare] = r
+            break
     st.env = env
-    defs = _defs(st, {sym: c})  # symbols of enclosing loops need a definition here too
+    defs = _defs(st, given)  # symbols of enclosing loops need a definition here too
 
     # Inequalities between the loop symbol and the rest: guess them from the comparisons
     # that guard the way back to the head, keep those that hold on entry and are preserved.
@@ -547,16 +567,16 @@ def analyze(fn, contract, callees, max_rounds=2000, extra=frozenset(), bold=None
 
 def _analyze(fn, contract, callees, max_rounds, extra, bold):
     try:
-        cx = Ctx(contract, callees, strict=False, image=fn.image, bounds=(fn.addr, fn.addr + len(fn.code)))
+        cx = Ctx(contract, callees, strict=False, image=fn.image, bounds=fn.spans)
     except Violation as e:  # the contract does not fit the file: nothing to certify
         return {'points': {}}, {'error': str(e)}
-    lo, hi = fn.addr, fn.addr + len(fn.code)
+    lo, inside = fn.addr, fn.holds
     cache = {}
 
     def insn(pc):
         if pc not in cache:
             try:
-                cache[pc] = decode(fn.code, pc - lo, pc) if lo <= pc < hi else None
+                cache[pc] = fn.decode(pc) if inside(pc) else None
             except Unsupported:
                 cache[pc] = None
         return cache[pc]
@@ -568,7 +588,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
         while pc not in seen and insn(pc) is not None:
             seen.add(pc)
             i = insn(pc)
-            if i.mnem in ('jmp', 'jcc') and lo <= i.target < hi:  # (a jump out is a tail call)
+            if i.mnem in ('jmp', 'jcc') and inside(i.target):  # (a jump out is a tail call)
                 targets.add(i.target)
                 todo.append(i.target)
             if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
@@ -582,7 +602,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
             while pc not in seen and insn(pc) is not None:
                 seen.add(pc)
                 i = insn(pc)
-                if i.mnem in ('jmp', 'jcc') and lo <= i.target < hi:
+                if i.mnem in ('jmp', 'jcc') and inside(i.target):
                     targets.add(i.target)
                     todo.append(i.target)
                 if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
@@ -595,7 +615,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
         out, pc = [], p
         while insn(pc) is not None:
             i = insn(pc)
-            if i.mnem in ('jmp', 'jcc') and lo <= i.target < hi:
+            if i.mnem in ('jmp', 'jcc') and inside(i.target):
                 out.append(i.target)
             if i.mnem == 'jmp_ind':  # (a jump through a table: any target found that way, to find the loops)
                 out.extend(sorted(extra))
@@ -621,19 +641,29 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
             stack.append((q, iter(succs(q))))
 
     def flows(start, st):
-        """Run from a certified point to the end of its block: [(target, state)], and the last guard seen."""
-        out, pc, guard = [], start, ()
+        """Run from a certified point to the end of its block: [(target, state)], and the last guard seen.
+        (As the verifier does, the first cmov splits the walk in two.)"""
+        out, walks = [], [(start, st, ())]
+        cx.split = _BOLD[0]  # (the verifier always may: a hull here is weaker, so what it certifies still holds)
+        while walks:
+            pc, st, guard = walks.pop()
+            _walk(pc, st, guard, out, walks)
+        return out
+
+    def _walk(pc, st, guard, out, walks):
         while True:
             i = insn(pc)
             if i is None:
                 break
-            st2 = None
+            go = []
             for target, s in step(i, st, cx):
                 if target is None:
-                    st2 = s
+                    go.append(s)
                 else:
                     out.append((target, s, guard))
-            st = st2
+            if len(go) == 2:
+                walks.append((pc + i.size, go[1], guard))
+            st = go[0] if go else None
             if st is None:
                 break
             # Candidate loop bounds come from what the code compares against:
@@ -651,7 +681,6 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
             if pc in points:
                 out.append((pc, st, guard))
                 break
-        return out
 
     owner = []  # (loop symbol, the body of its loop)
 
@@ -699,7 +728,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
         return {'points': out}
 
     inv, rounds, done = fixpoint({})
-    found = {t for p in inv for t, _, _ in flows(p, inv[p].copy()) if lo <= t < hi and t not in points}
+    found = {t for p in inv for t, _, _ in flows(p, inv[p].copy()) if inside(t) and t not in points}
     if found and len(extra) < 64:  # targets of a jump through a table: start again, knowing them
         return _analyze(fn, contract, callees, max_rounds, frozenset(extra | found), bold)
     cert, notes = certificate(inv, {}), {'rounds': rounds, 'converged': done}
@@ -782,6 +811,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
         by a summary, and from there the walk goes once through it and on.
         """
         out, todo, n = [], [(head, st.copy(), frozenset())], 0
+        cx.split = False  # (a cmov in the body: the hull, as a summary)
         while todo:
             pc, st, seen = todo.pop()
             while True:
@@ -835,8 +865,10 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
                         for p in inv for target, s, _ in flows(p, inv[p].copy()) if target == head]
             if head == lo:  # the function starts at the loop head
                 incoming.append((None, initial_state(contract)))
+            spare = LOOP_SYMS[-1] if _BOLD[0] and n + 1 < len(LOOP_SYMS) - 1 and not (heads & body) - {head} else None
             pin = _propose(sym, inv[head], body, incoming,
-                           lambda st, body, cmps=None, head=head, free=n + 1: around(head, st, body, cmps, 0, free))
+                           lambda st, body, cmps=None, head=head, free=len(LOOP_SYMS) if spare else n + 1:
+                           around(head, st, body, cmps, 0, free), spare)  # (innermost, with a spare: nothing to settle)
             if pin:
                 owner.append((sym, body))
                 pins[head] = pin

@@ -31,9 +31,9 @@ class Violation(Exception):
 
 
 class State:
-    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot', 'table')
+    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot', 'table', 'mem')
 
-    def __init__(self, regs, stack, env, flags=None, bools=None, copies=None, quot=None, table=None):
+    def __init__(self, regs, stack, env, flags=None, bools=None, copies=None, quot=None, table=None, mem=None):
         self.regs = regs    # 16 Vals
         self.stack = stack  # entry-rsp-relative offset -> (size, Val)
         self.env = env      # symbol -> (lo, hi)
@@ -51,16 +51,22 @@ class State:
         # `offset` (exact) of a read-only section, extended as signed or not, plus the section's address
         # and `base` if base is not None (a target from a table of relative offsets). Not part of invariants.
         self.table = table or {}
+        # memory operand ('m', base, index, scale, displacement, size) -> what was last read there. The
+        # same operand names the same bytes while its registers stay, and they hold it while nothing is
+        # stored and nothing called; a comparison of it may narrow it, as it does a register (flags may
+        # name an operand in place of a register). Not part of invariants.
+        self.mem = mem or {}
 
     def copy(self):
         return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools), dict(self.copies),
-                     dict(self.quot), dict(self.table))
+                     dict(self.quot), dict(self.table), dict(self.mem))
 
 
 class Ctx:
     def __init__(self, contract, callees, strict=True, image=None, bounds=None):
         self.contract = contract
-        self.bounds = bounds             # [start, end) of the function's code, if known
+        self.bounds = bounds             # [(start, end)] of the function's code (its parts), if known
+        self.split = False               # may the next cmov split the walk in two? (the walker says)
         self.frame = contract.frame
         self.regions = dict(contract.own_regions)  # name -> (size Aff in entry symbols, writable)
         self.callees = callees           # address -> Contract
@@ -116,7 +122,7 @@ class Ctx:
 
     def outside(self, target):
         """Does a jump to target leave the function? (Then it is a tail call.)"""
-        return self.bounds is not None and not self.bounds[0] <= target < self.bounds[1]
+        return self.bounds is not None and not any(a <= target < b for a, b in self.bounds)
 
     def fail(self, msg):
         if self.strict:
@@ -180,7 +186,7 @@ def bool_fact(st, r):
     if b is None:
         return None
     cc, f = b
-    if f[5] != 'cmp' or f[1] is None or f[3] is not None or const_of(f[4]) != 0 or f[6]:
+    if f[5] != 'cmp' or not isinstance(f[1], int) or f[3] is not None or const_of(f[4]) != 0 or f[6]:
         return None
     return cc, f[0], f[1]
 
@@ -238,7 +244,8 @@ def entails(s, i, defs=None):
                 slo = shi = r
             elif 0 <= amin(d[0], s.env) and amax(d[0], s.env) < d[1]:
                 slo, shi = amin(d[0], s.env), amax(d[0], s.env)
-        if slo < lo or shi > hi:
+        x = Aff(0, ((sym, 1),))  # (beyond its own range, the facts may bound it: x <= y + 7, y <= 7)
+        if slo < lo and not leq(Aff(lo), x, s.env) or shi > hi and not leq(x, Aff(hi), s.env):
             return 'range of %s' % sym
     for r in range(16):
         if not val_entails(s.regs[r], i.regs[r], s.env):
@@ -342,6 +349,7 @@ def set_reg(st, cx, r, v):
             cx.fail('stack pointer leaves the frame or is not known exactly')
             st.stack.clear()
     st.regs[r] = v
+    forget_mem(st, r)
     st.bools.pop(r, None)
     st.copies.pop(r, None)
     st.quot.pop(r, None)
@@ -352,6 +360,30 @@ def set_reg(st, cx, r, v):
     for b, (cc, f) in list(st.bools.items()):  # (flags kept by setcc forget a register once it changes)
         if f[1] == r or f[3] == r:
             st.bools[b] = (cc, (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6]))
+
+
+def forget_mem(st, r=None):
+    """Memory may have changed (r None), or register r, which operands may use, has: what was read
+    through such operands is no longer known, and flags no longer speak of them."""
+    for k in [k for k in st.mem if r is None or r in k[1:3]]:
+        del st.mem[k]
+
+    def strip(f):
+        if f is None or not (isinstance(f[1], tuple) or isinstance(f[3], tuple)):
+            return f
+        gone = lambda x: isinstance(x, tuple) and (r is None or r in x[1:3])
+        return (f[0], None if gone(f[1]) else f[1], f[2], None if gone(f[3]) else f[3]) + f[4:]
+    st.flags = strip(st.flags)
+    for b, (cc, f) in list(st.bools.items()):
+        st.bools[b] = (cc, strip(f))
+
+
+def put(st, r, v):
+    """Narrow what register r (or memory operand r, as cached) holds to v: the same word."""
+    if isinstance(r, tuple):
+        st.mem[r] = v
+    else:
+        st.regs[r] = v
 
 
 def data_ptr(cx, addr):
@@ -495,6 +527,7 @@ def load(st, cx, a, size):
 
 
 def store(st, cx, a, size, v):
+    forget_mem(st)
     kind = access(st, cx, a, size, True)
     if kind == 'region':
         s = ptr_slot(cx, a, size, st.env)
@@ -525,7 +558,13 @@ def read(st, cx, op):
     if op[0] == 'h':  # bits 8-15 of the register
         c = const_of(st.regs[op[1]])
         return vconst((c >> 8) & 0xFF) if c is not None else Val(None, rng(0, 255))
-    return load(st, cx, ea(st, op, cx), op[5])
+    v = load(st, cx, ea(st, op, cx), op[5])
+    return st.mem.setdefault(mkey(op), v)  # (the access is checked every time; the value is the first read's)
+
+
+def mkey(op):
+    """The cache key of a memory operand: all of it, ('m', base, index, scale, displacement, size)."""
+    return op[:6]
 
 
 def write(st, cx, op, v, size):
@@ -853,9 +892,9 @@ def refine(st, cx, cc):
         ra, va, rb, vb = rb, vb, ra, va
     st.env = env
     if ra is not None:
-        st.regs[ra] = va
+        put(st, ra, va)
     if rb is not None:
-        st.regs[rb] = vb
+        put(st, rb, vb)
     st.flags = (w, ra, va, rb, vb, kind, par)
     return st
 
@@ -877,7 +916,7 @@ def null_test(st, rel, w, ra, va, rb, vb):
                 g = st.copies.get(r)
                 for q in [q for q, h in st.copies.items() if h == g and q != r] if g is not None else ():
                     st.regs[q] = new  # (a copy of the same word: as null, or as not null, as it is)
-                st.regs[r] = new
+                put(st, r, new)
             return st
     return st
 
@@ -918,9 +957,8 @@ def arg_value(st, callee, name):
     return v if kind is None else fit(v, 4, st.env) if kind == 'uint32' else sext(v, 4, st.env)
 
 
-def note_entry(st, cx, r, op, size, signed):
-    """r was just loaded from op: remember which entry (or entries) of a read-only table it holds."""
-    a = ea(st, op, cx)
+def note_entry(st, cx, r, a, size, signed):
+    """r was just loaded from address a: remember which entry (or entries) of a read-only table it holds."""
     sec = cx.data.get(a.reg)
     if sec is not None and not sec.writable and sec.data is not None and a.iv.lo is not None and a.iv.hi is not None:
         st.table[r] = (a.reg, a.iv, size, signed, None)
@@ -1037,6 +1075,7 @@ def do_call(ins, st, cx, callee=None):
             del st.stack[off]
     else:
         st.stack.clear()
+    forget_mem(st)  # (the callee may store anywhere it may)
     for r in CALLER_SAVED:
         st.regs[r] = TOP
         st.copies.pop(r, None)
@@ -1138,9 +1177,10 @@ def step(ins, st, cx):
             tail_call(ins, st, cx, callee)
         return []
     if m == 'mov':
+        src = ea(st, ops[1], cx) if ops[1][0] == 'm' else None  # (before the load may overwrite its index)
         write(st, cx, ops[0], read(st, cx, ops[1]), w)
         if ops[0][0] == 'r' and ops[1][0] == 'm' and w >= 4:
-            note_entry(st, cx, ops[0][1], ops[1], w, False)
+            note_entry(st, cx, ops[0][1], src, w, False)
         if w == 8 and ops[0][0] == 'r' and ops[1][0] == 'r' and ops[0][1] != ops[1][1]:
             st.copies[ops[0][1]] = st.copies.setdefault(ops[1][1], max(st.copies.values(), default=-1) + 1)
         return nxt
@@ -1149,14 +1189,20 @@ def step(ins, st, cx):
         return nxt
     if m in ('movzx', 'movsx', 'movsxd'):
         s = ops[1][5] if ops[1][0] == 'm' else ops[1][2]
+        src = ea(st, ops[1], cx) if ops[1][0] == 'm' else None
         v = read(st, cx, ops[1])
         write(st, cx, ops[0], fit(v, s, env) if m == 'movzx' else sext(v, s, env), w)
         if ops[0][0] == 'r' and ops[1][0] == 'm' and w == 8:
-            note_entry(st, cx, ops[0][1], ops[1], s, m != 'movzx')
+            note_entry(st, cx, ops[0][1], src, s, m != 'movzx')
         return nxt
     if m == 'cmp':
-        (a, wa), (b, wb) = narrow(read(st, cx, ops[0]), w, env), narrow(read(st, cx, ops[1]), w, env)
-        ra, rb = regof(ops[0]) if wa else None, regof(ops[1]) if wb else None
+        def operand(o):  # (bytes read from memory at the comparison's width: those bytes, as a number)
+            v = read(st, cx, o)
+            if o[0] == 'm' and o[5] == w:
+                v = st.mem[mkey(o)] = fit(v, w, env)
+            return narrow(v, w, env)
+        (a, wa), (b, wb) = operand(ops[0]), operand(ops[1])
+        ra, rb = ((mkey(o) if o[0] == 'm' else regof(o)) if whole else None for o, whole in ((ops[0], wa), (ops[1], wb)))
         st.flags = (w, None, a, None, b, 'cmp', None) if ra is not None and ra == rb else (w, ra, a, rb, b, 'cmp', None)
         return nxt
     if m == 'test':
@@ -1214,6 +1260,10 @@ def step(ins, st, cx):
                     r = Val(None, rng(amin(a.iv.lo, env) >> k, amax(a.iv.hi, env) >> k))
                     if a.iv.st == 0 and k and ops[0][0] == 'r':
                         quot = (a.iv.lo, k)
+                    d = residue(a.iv.lo, 1 << k, env) if a.iv.st == 0 and k else None
+                    if d is not None and (a.iv.lo - Aff(d)).divisible(1 << k):  # (e - d) / 2**k exactly, e = d mod 2**k
+                        e = a.iv.lo - Aff(d)
+                        r = Val(None, exact(Aff(e.c >> k, tuple((x, q >> k) for x, q in e.t))))
                 else:
                     r = Val(None, rng(0, ((1 << (8 * w)) - 1) >> k))
             elif m == 'sar' and signed_ok(a, w, env):
@@ -1281,6 +1331,16 @@ def step(ins, st, cx):
             vals.append(skipped.regs[ops[0][1]])
         if not vals:
             return []
+        if len(vals) == 2 and cx.split:
+            # The first cmov of a walk: its two outcomes go on apart, to the next certified offset (exact,
+            # where the hull below may lose a relation: the smaller of two bounds is below both).
+            cx.split = False
+            out = []
+            for s, v in ((taken, vals[0]), (skipped, vals[1])):
+                s.flags = st.flags  # (refine may have narrowed what it records; cmov leaves the flags)
+                write(s, cx, ops[0], v, w)
+                out.append((None, s))
+            return out
         r = vals[0] if len(vals) == 1 else hull(vals[0], vals[1], taken.env, skipped.env)
         write(st, cx, ops[0], r, w)
         return nxt

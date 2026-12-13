@@ -336,7 +336,7 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
     # Lenient mode: following one concrete path with constants instead of the certified
     # loop invariants can be less precise than the verifier, so a policy check that
     # cannot be proved here is not an error. Memory safety is checked concretely by Mem.
-    cx = Ctx(contract, contracts, strict=False, image=fn.image, bounds=(fn.addr, fn.addr + len(fn.code)))
+    cx = Ctx(contract, contracts, strict=False, image=fn.image, bounds=fn.spans)
     st = initial_state(contract)
     syms = Syms({REGS[i]: _sx(cpu.r[i], 8) for i in range(16)})
     bases = {r: cpu.r[REGS.index(r)] for r in list(contract.regions) + list(contract.objregions)}
@@ -353,13 +353,15 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
         bases['*' + t], bases['?' + t] = objs, [0] + objs
     bases[STACK] = cpu.r[RSP]
     pc = fn.addr
+    cx.split = True  # (as the verifier walks: the first cmov after a certified point splits)
     while True:
         steps[0] += 1
         if steps[0] > 200000:
             raise RuntimeError('step limit')
-        ins = decode(fn.code, pc - fn.addr, pc)
+        ins = fn.decode(pc)
         succ = step(ins, st, cx)
         want = ins.target if ins.mnem == 'jmp' or (ins.mnem == 'jcc' and cpu.cond(ins.cc)) else None
+        moved = ins.mnem == 'cmov' and cpu.cond(ins.cc)
         npc = execute(ins, cpu, mem)
         if ins.mnem == 'ret':
             return
@@ -372,6 +374,8 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
             run_checked(funcs, contracts, npc, cpu, mem, steps, points)
             npc = ins.addr + ins.size
         match = [s for t, s in succ if t == want]
+        if ins.mnem == 'cmov' and len(match) == 2:  # a split cmov: the outcome that happened
+            match = match[:1] if moved else match[1:]
         if not match:
             raise SoundnessBug('%r: concrete execution took a branch the abstraction calls impossible' % ins)
         st, pc = match[0], npc
@@ -382,16 +386,17 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
             _bind(inv, defs, cpu, bases, syms, 'invariant at %x' % pc)
             _covers(inv, cpu, mem, bases, syms, 'invariant at %x' % pc)
             st = inv.copy()
+            cx.split = True
 
 
 def run_concrete(funcs, addr, cpu, mem, limit=200000):
     """Plain execution with no abstract checking: only Mem can object."""
     pc, depth = addr, 0
     for _ in range(limit):
-        fn = next((f for f in funcs.values() if f.addr <= pc < f.addr + len(f.code)), None)
+        fn = next((f for f in funcs.values() if f.holds(pc)), None)
         if fn is None:
             raise Fault('control reaches %x, outside the code' % pc)
-        ins = decode(fn.code, pc - fn.addr, pc)
+        ins = fn.decode(pc)
         pc = execute(ins, cpu, mem)
         depth += (ins.mnem == 'call') - (ins.mnem == 'ret')
         if depth < 0:

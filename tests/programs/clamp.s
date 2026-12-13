@@ -1,0 +1,54 @@
+# Hand-written pairs for bounds chosen by cmov (contracts in clamp_s.json): each ok_ function is
+# safe and must verify; the bad_ one next to it must not.
+.intel_syntax noprefix
+.text
+.macro FN name
+.globl \name
+.type \name, @function
+\name:
+.endm
+.macro END name
+.size \name, .-\name
+.endm
+
+FN ok_head                      # sum of the first min(n, 32) of 32 elements
+    cmp rsi, 32
+    mov ecx, 32
+    cmovb rcx, rsi
+    xor eax, eax
+    xor edx, edx
+1:  cmp rdx, rcx
+    jae 2f
+    add rax, [rdi+rdx*8]
+    inc rdx
+    jmp 1b
+2:  ret
+END ok_head
+
+FN bad_head                     # the same, but min(n, 33): wrong only where the cmov does not move
+    cmp rsi, 32
+    mov ecx, 33
+    cmovb rcx, rsi
+    xor eax, eax
+    xor edx, edx
+1:  cmp rdx, rcx
+    jae 2f
+    add rax, [rdi+rdx*8]
+    inc rdx
+    jmp 1b
+2:  ret
+END bad_head
+
+FN bad_head_max                 # max(n, 32), the condition the wrong way round
+    cmp rsi, 32
+    mov ecx, 32
+    cmova rcx, rsi
+    xor eax, eax
+    xor edx, edx
+1:  cmp rdx, rcx
+    jae 2f
+    add rax, [rdi+rdx*8]
+    inc rdx
+    jmp 1b
+2:  ret
+END bad_head_max

@@ -1,0 +1,8 @@
+{"functions": {
+ "ok_get":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}, "rdx": {"int": [0, 2000]}}},
+ "bad_get":    {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}, "rdx": {"int": [0, 2000]}}},
+ "ok_back":    {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}},
+ "bad_back":   {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}},
+ "bad_borrow": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}, "rdx": {"int": [0, 2000]}}},
+ "bad_orphan": {"args": {"rdi": {"ptr": 8}}}
+}}

@@ -512,10 +512,21 @@ def with_lo(i, lo):
     return iv(lo, i.hi, i.st, i.an if i.st > 1 else None)
 
 
+def base_sym(reg):
+    """The symbol whose value is where region reg starts (the entry value of its register), or None."""
+    if reg is None or typed(reg) or reg.startswith('@'):
+        return None
+    return 'rsp' if reg == 'stack' else reg
+
+
 def vadd(a, b):
     if a.reg is not None and b.reg is not None:
         return TOP
-    return Val(a.reg if a.reg is not None else b.reg, iv_add(a.iv, b.iv))
+    reg, i = a.reg if a.reg is not None else b.reg, iv_add(a.iv, b.iv)
+    x = base_sym(reg)
+    if x is not None and all(e is not None and dict(e.t).get(x) == -1 for e in (i.lo, i.hi) + ((i.an,) if i.st > 1 else ())):
+        return Val(None, iv_add(i, exact(Aff.of(0, {x: 1}))))  # (base + offset with -base in it: a number)
+    return Val(reg, i)
 
 
 def vsub(a, b):
@@ -525,8 +536,8 @@ def vsub(a, b):
         return TOP
     if a.reg == b.reg:
         return Val(None, iv_add(a.iv, iv_neg(b.iv)))
-    if a.reg is None and not b.reg.startswith('@'):  # number minus pointer: the region's base is the
-        base = Aff.of(0, {'rsp' if b.reg == 'stack' else b.reg: -1})  # entry value of its register
+    if a.reg is None and base_sym(b.reg) is not None:  # number minus pointer: the region's base is the
+        base = Aff.of(0, {base_sym(b.reg): -1})          # entry value of its register
         return Val(None, iv_add(iv_add(a.iv, iv_neg(b.iv)), exact(base)))
     return TOP
 

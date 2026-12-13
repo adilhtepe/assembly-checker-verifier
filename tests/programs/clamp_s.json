@@ -1,0 +1,5 @@
+{"functions": {
+ "ok_head":      {"args": {"rdi": {"ptr": 256}, "rsi": {"int": [0, 1000]}}},
+ "bad_head":     {"args": {"rdi": {"ptr": 256}, "rsi": {"int": [0, 1000]}}},
+ "bad_head_max": {"args": {"rdi": {"ptr": 256}, "rsi": {"int": [0, 1000]}}}
+}}

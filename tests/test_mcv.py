@@ -184,12 +184,13 @@ def sse_lines(rnd, mems):
 class DecoderTest(unittest.TestCase):
     def check_elf(self, elf, must_decode):
         ref, n = objdump(elf), 0
-        for fn in load_elf(elf).values():
+        for part in (p for fn in load_elf(elf).values() for p in fn.parts):
+            base, code = part
             off = 0
-            while off < len(fn.code):
-                addr = fn.addr + off
+            while off < len(code):
+                addr = base + off
                 try:
-                    ins = decode(fn.code, off, addr)
+                    ins = decode(code, off, addr)
                 except Unsupported:
                     self.assertFalse(must_decode, 'cannot decode %s at %x' % (ref.get(addr), addr))
                     break
@@ -198,7 +199,7 @@ class DecoderTest(unittest.TestCase):
                 off += ins.size
                 n += 1
             else:
-                self.assertEqual(off, len(fn.code))
+                self.assertEqual(off, len(code))
         return n
 
     def test_compiled_programs(self):
@@ -225,6 +226,13 @@ class DecoderTest(unittest.TestCase):
             self.check_elf(build('narrow-' + tag, ['narrow.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('fields-' + tag, ['fields.c'], cmd), must_decode=True)
+        for tag, cmd in configs().items():
+            self.check_elf(build('cold-' + tag, ['cold.c'], cmd), must_decode=True)
+        self.check_elf(build('cold_s', ['cold.s'], ['gcc']), must_decode=True)
+        for tag, cmd in configs().items():
+            self.check_elf(build('clamp-' + tag, ['clamp.c'], cmd), must_decode=True)
+        self.check_elf(build('clamp_s', ['clamp.s'], ['gcc']), must_decode=True)
+        self.check_elf(build('reload_s', ['reload.s'], ['gcc']), must_decode=True)
 
     def test_generated_encodings(self):
         """Thousands of register/memory/immediate combinations, assembled by GNU as."""
@@ -944,6 +952,50 @@ class GoodTest(unittest.TestCase):
                 total += 1
         self.assertEqual(total, 9 * len(configs()))
 
+    def test_lengths_in_fields_with_vectors(self):
+        """fields.c built with SSE: the compilers vectorize the sums, by index and by pointer. Only
+        gcc's byte count is left (it counts with the low half of a pointer)."""
+        total, left = 0, {('gcc-O2', 'bcount'), ('gcc-O3', 'bcount')}
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('fields-fp-' + tag, ['fields.c'], cmd, FP_BASE), 'fields.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                if (tag, name) not in left:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                    total += 1
+        self.assertGreaterEqual(total, 79 if len(configs()) == 9 else 1)
+
+    def test_min_bounds_are_verified(self):
+        """clamp.c: loops to the smaller of two lengths, or of a length and a constant (a cmov)."""
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('clamp-' + tag, ['clamp.c'], cmd), 'clamp.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                if (tag, name) not in KNOWN_GAPS:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                    total += 1
+        self.assertGreaterEqual(total, 21 if 'clang-O3' in configs() else 12)
+
+    def test_cold_parts_are_verified(self):
+        """cold.c: paths gcc -O2 and above moves into "f.cold" symbols, which are parts of f: a loop
+        that goes on there, an error return, a store."""
+        total, split = 0, 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('cold-' + tag, ['cold.c'], cmd), 'cold.json')
+            self.assertFalse([n for n in funcs if '.cold' in n])
+            split += sum(len(f.parts) > 1 for f in funcs.values())
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                total += 1
+        self.assertEqual(total, 5 * len(configs()))
+        if 'gcc-O2' in configs():
+            self.assertGreaterEqual(split, 6)  # (gcc -O2 and -O3 split all three)
+
     def test_function_pointers_are_verified(self):
         """fnptr.c: callbacks passed in, kept in a record, chosen by a test, possibly null."""
         total = 0
@@ -980,7 +1032,7 @@ class GoodTest(unittest.TestCase):
             for name, why in results.items():
                 self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
                 total += 1
-        self.assertGreater(total, 16)
+        self.assertEqual(total, 3 * len(configs()))
 
     def test_empty_certificate_suffices_only_without_jumps(self):
         contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
@@ -1347,6 +1399,78 @@ class TableTest(PairTest):
                             for p in cert['functions']['ok_rel']['points'].values()))  # (a point for each case)
 
 
+class ReloadTest(PairTest):
+    """reload.s: pairs for a byte compared in memory and read again, as compilers do before a jump
+    table. The two reads are the same only with no store, call or change of address in between."""
+
+    def setUp(self):
+        self.elf = build('reload_s', ['reload.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'reload_s.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 7)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+                self.assertIn('outside region rsi', why, name)
+
+
+class ClampTest(PairTest):
+    """clamp.s: pairs for a bound chosen by cmov. Its two outcomes go on apart, so the one where it
+    does not move is checked too."""
+
+    def setUp(self):
+        self.elf = build('clamp_s', ['clamp.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'clamp_s.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 3)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        # the safe twin's certificate (same layout) against the unsafe one: refused where the cmov stays
+        with self.assertRaisesRegex(Reject, 'does not imply'):
+            verify_function(self.funcs['bad_head'], self.contracts['bad_head'], self.callees, cert['functions']['ok_head'])
+
+
+class ColdTest(PairTest):
+    """cold.s: pairs for code in "f.cold" symbols, which belong to f and to no other function."""
+
+    def setUp(self):
+        self.elf = build('cold_s', ['cold.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'cold_s.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        self.assertEqual({n: len(f.parts) for n, f in self.funcs.items() if len(f.parts) > 1},
+                         {'ok_get': 2, 'bad_get': 2, 'ok_back': 2, 'bad_back': 2})
+        self.assertIn('lost.cold', self.funcs)  # (no function "lost": it stays a symbol of its own)
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 6)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name in ('bad_borrow', 'bad_orphan'):
+            self.assertIn('without a contract', results[name], name)
+        self.assertTrue(any(int(k) < 0 for k in cert['functions']['ok_get']['points']) or
+                        any(int(k) >= len(self.funcs['ok_get'].code) for k in cert['functions']['ok_get']['points']))
+        forged = copy.deepcopy(cert['functions']['ok_get'])  # a point between the parts is refused
+        lo, hi = sorted(self.funcs['ok_get'].spans)
+        forged['points'][str(lo[1] - self.funcs['ok_get'].addr)] = {'regs': {}}
+        with self.assertRaisesRegex(Reject, 'outside the function'):
+            verify_function(self.funcs['ok_get'], self.contracts['ok_get'], self.callees, forged)
+
+
 class FieldTest(PairTest):
     """fields.s: pairs for buffers whose length another field of the record holds."""
 
@@ -1567,6 +1691,22 @@ class TamperTest(unittest.TestCase):
                 verify_function(funcs[name], contracts[name], callees, forged)
             self.assertIn('congruence', str(cm.exception))
 
+    def test_ranges_bounded_by_facts(self):
+        """gcc -O3's fill: after a split cmov, one way into a point knows n <= m + 7 with m <= 7 only as
+        facts. The point's range for n is implied through them; one less than that is not."""
+        if 'gcc-O3' not in configs():
+            self.skipTest('needs gcc')
+        contracts, funcs, callees = load(build('good-gcc-O3', ['good.c'], configs()['gcc-O3']), 'good.json')
+        cert = certify_all(contracts, funcs, callees)['functions']['fill']
+        verify_function(funcs['fill'], contracts['fill'], callees, cert)
+        tight = [k for k, p in cert['points'].items() if p.get('env', {}).get('rsi', [0, 0])[1] == 14]
+        self.assertTrue(tight)
+        for k in tight:
+            forged = copy.deepcopy(cert)
+            forged['points'][k]['env']['rsi'] = [forged['points'][k]['env']['rsi'][0], 13]
+            with self.assertRaises(Reject, msg=k):
+                verify_function(funcs['fill'], contracts['fill'], callees, forged)
+
     def test_loop_symbol_certificates_are_checked(self):
         """Malformed or wishful uses of loop symbols in a certificate."""
         contracts, funcs, callees = load(build('extra', ['extra.s'], ['gcc']), 'extra.json')
@@ -1678,15 +1818,16 @@ def reaches(funcs, name):
         if n in out:
             continue
         out.add(n)
-        fn, off = funcs[n], 0
-        while off < len(fn.code):
-            try:
-                i = decode(fn.code, off, fn.addr + off)
-            except Unsupported:
-                break
-            if i.mnem in ('call', 'jmp', 'jcc') and i.target in by_addr:
-                todo.append(by_addr[i.target])
-            off += i.size
+        for base, code in funcs[n].parts:
+            off = 0
+            while off < len(code):
+                try:
+                    i = decode(code, off, base + off)
+                except Unsupported:
+                    break
+                if i.mnem in ('call', 'jmp', 'jcc') and i.target in by_addr:
+                    todo.append(by_addr[i.target])
+                off += i.size
     return out
 
 
@@ -1903,6 +2044,39 @@ class SoundnessTest(unittest.TestCase):
             kind = 1 if ch in set(b'aeiou') else 2 if ch in set(b' \t\n') else 3 if ch in set(b'012345') \
                 else 4 if ch in set(b'.,;') else 0
             self.assertEqual(rax & 0xFFFFFFFF, kind)
+        elif name == 'interp':
+            x, r, sx = 0, words('rdx', 8), lambda v: (v + (1 << 63)) % (1 << 64) - (1 << 63)
+            for op in bufs['rdi'][1]:
+                if op == 0: x = sx(x + 1)
+                elif op == 1: x = sx(x * 3)
+                elif op == 2: x = sx(x - r[0])
+                elif op == 3: r[1] = x
+                elif op == 4: x ^= r[2]
+                elif op == 5: x = r[3]
+                elif op == 6: r[0] = sx(r[0] + x)
+                else: x = sx(-x)
+            self.assertEqual(rax, x & M64)
+            self.assertEqual(bytes(mem.regions[1][1]), b''.join((v & M64).to_bytes(8, 'little') for v in r))
+        # clamp.c
+        if name == 'mdot':
+            a, b = words('rdi', 8), words('rdx', 8)
+            self.assertEqual(rax, sum(x * y for x, y in zip(a, b)) & M64)
+        elif name == 'head32':
+            self.assertEqual(rax, sum(words('rdi', 8)[:min(ints['rsi'], 32)]) & M64)
+        elif name == 'copy_min':
+            n = min(ints['rsi'], ints['rcx'])
+            self.assertEqual(bytes(mem.regions[0][1])[:8 * n], bufs['rdx'][1][:8 * n])
+        # cold.c
+        sx = lambda x: x - (1 << 64) if x >> 63 else x
+        if name == 'csum':
+            self.assertEqual(rax, sum(x * 8 + 1 if x < 0 else x for x in words('rdi', 8)) & M64)
+        elif name == 'checked_get':
+            a, i = words('rdi', 8), before[2]
+            self.assertEqual(rax, (a[i] if i < len(a) else -22) & M64)
+        elif name == 'cfill':
+            v = sx(before[2])
+            self.assertEqual(bytes(mem.regions[0][1]), b''.join(((v * 7 + 1 if v < 0 else v) & M64).to_bytes(8, 'little')
+                                                                for _ in range(ints['rsi'])))
         # fields.c: rdi (and rsi) point to records whose buffers the run built
         def vec(p, at=8, width=8, scale=8, off=0, signed=True):
             n, b = mem.read(p + at, width), mem.read(p + off, 8)
@@ -1996,10 +2170,21 @@ class SoundnessTest(unittest.TestCase):
             with self.subTest(tag):
                 self.run_all('fp', tag, cmd, base=FP_BASE)
 
+    def test_min_bound_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('clamp', tag, cmd)
+
+    def test_cold_part_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('cold', tag, cmd)
+
     def test_lengths_in_fields_runs(self):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('fields', tag, cmd)
+                self.run_all('fields', 'fp-' + tag, cmd, base=FP_BASE)  # (vectorized)
 
     def test_jump_table_runs(self):
         for tag, cmd in configs().items():

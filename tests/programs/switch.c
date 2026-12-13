@@ -22,3 +22,22 @@ int classify(int c, int *counts) {
     default: counts[4]++; return 0;
     }
 }
+
+/* A switch inside a loop: the byte tested in memory, then read again as the index. */
+long interp(const unsigned char *ops, u64 n, long *regs)
+{
+    long x = 0;
+    for (u64 i = 0; i < n; i++) {
+        switch (ops[i]) {
+        case 0: x += 1; break;
+        case 1: x *= 3; break;
+        case 2: x -= regs[0]; break;
+        case 3: regs[1] = x; break;
+        case 4: x ^= regs[2]; break;
+        case 5: x = regs[3]; break;
+        case 6: regs[0] += x; break;
+        default: x = -x; break;
+        }
+    }
+    return x;
+}

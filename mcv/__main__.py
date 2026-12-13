@@ -57,15 +57,18 @@ def main(argv=None):
 
     if args.cmd == 'dis':
         fn = load_elf(args.elf)[args.function]
-        off = 0
-        while off < len(fn.code):
-            try:
-                i = decode(fn.code, off, fn.addr + off)
-            except Unsupported as e:
-                print('%6x: <%s>' % (fn.addr + off, e))
-                return 1
-            print('%6x: %s' % (i.addr, fmt(i)))
-            off += i.size
+        for n, (base, code) in enumerate(fn.parts):
+            if n:
+                print('%s.cold:' % fn.name)
+            off = 0
+            while off < len(code):
+                try:
+                    i = decode(code, off, base + off)
+                except Unsupported as e:
+                    print('%6x: <%s>' % (base + off, e))
+                    return 1
+                print('%6x: %s' % (i.addr, fmt(i)))
+                off += i.size
         return 0
 
     contracts, funcs, callees = _load(args)

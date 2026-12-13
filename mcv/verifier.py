@@ -6,7 +6,8 @@ A certificate gives an invariant (abstract state) at chosen code offsets.
 The checker starts from each invariant, executes the abstract semantics
 forward until it meets the next invariant or a terminator, and checks that
 every state flowing into an invariant implies it. Each instruction is
-executed at most once, so the cost is linear in the size of the code.
+executed at most twice (the first cmov after an invariant splits the walk
+in two), so the cost is linear in the size of the code.
 
 Soundness argument: by induction on execution steps, every reachable
 machine state at a certified offset satisfies its invariant, and every
@@ -99,12 +100,12 @@ def verify_function(fn, contract, callees, cert):
 
 
 def _verify(fn, contract, callees, cert):
-    cx = Ctx(contract, callees, strict=True, image=fn.image, bounds=(fn.addr, fn.addr + len(fn.code)))
-    lo, hi = fn.addr, fn.addr + len(fn.code)
+    cx = Ctx(contract, callees, strict=True, image=fn.image, bounds=fn.spans)
+    lo = fn.addr
     points = {}
     for key, js in cert['points'].items():
-        a = lo + int(key)
-        if not lo <= a < hi:
+        a = lo + int(key)  # (an offset from the function's address: negative in a part placed before it)
+        if not fn.holds(a):
             raise Reject('certificate point outside the function')
         points[a] = state_from_json(js, cx)
     init = initial_state(contract)
@@ -123,30 +124,39 @@ def _verify(fn, contract, callees, cert):
         if why:
             raise Reject('%x: state does not imply the invariant at %x (%s)' % (src, target, why))
 
+    # Each certified offset starts a walk. Its first cmov may split it in two: the second half falls
+    # through the instructions the first went over after the split (and on, if the first stopped
+    # early), so no instruction is run more than twice.
     seen = set()
     for start in sorted(points):
-        st, pc = points[start][0].copy(), start
-        while True:
-            if not lo <= pc < hi:
-                raise Reject('control flow leaves the function at %x' % pc)
-            if pc in seen:
-                raise Reject('overlapping instructions at %x' % pc)
-            seen.add(pc)
-            ins = decode(fn.code, pc - lo, pc)
-            try:
-                succ = step(ins, st, cx)
-            except Violation as e:
-                raise Reject('%x: %s: %s' % (pc, fmt(ins), e))
-            st = None
-            for target, s in succ:
-                if target is None:
-                    st = s
-                else:
-                    flow(s, target, pc)
-            if st is None:
-                break
-            pc += ins.size
-            if pc in points:
-                flow(st, pc, ins.addr)
-                break
+        walks, mine = [(start, points[start][0].copy())], set()
+        cx.split = True
+        while walks:
+            pc, st = walks.pop()
+            while True:
+                if not fn.holds(pc):
+                    raise Reject('control flow leaves the function at %x' % pc)
+                if pc not in mine:
+                    if pc in seen:
+                        raise Reject('overlapping instructions at %x' % pc)
+                    seen.add(pc)
+                    mine.add(pc)
+                ins = fn.decode(pc)
+                try:
+                    succ = step(ins, st, cx)
+                except Violation as e:
+                    raise Reject('%x: %s: %s' % (pc, fmt(ins), e))
+                go = [s for target, s in succ if target is None]
+                for target, s in succ:
+                    if target is not None:
+                        flow(s, target, pc)
+                if len(go) == 2:
+                    walks.append((pc + ins.size, go[1]))  # (it may go where this one goes from here)
+                st = go[0] if go else None
+                if st is None:
+                    break
+                pc += ins.size
+                if pc in points:
+                    flow(st, pc, ins.addr)
+                    break
     return len(seen)

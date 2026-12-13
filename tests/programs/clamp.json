@@ -1,0 +1,5 @@
+{"functions": {
+ "mdot": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}, "rdx": {"ptr": "8*rcx"}, "rcx": {"int": [0, 1000000]}}},
+ "head32": {"args": {"rdi": {"ptr": 256}, "rsi": {"int": [0, 1000000]}}},
+ "copy_min": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000]}, "rdx": {"ptr": "8*rcx"}, "rcx": {"int": [0, 1000000]}}}
+}}

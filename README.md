@@ -13,12 +13,12 @@ It follows the proof-carrying-code split:
 | Part | Role | Trusted? |
 |---|---|---|
 | `mcv/analyzer.py` | Infers loop invariants and writes a **certificate**. Slow, heuristic. | No |
-| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `sse.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 2,300 lines) |
+| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `sse.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 3,000 lines) |
 
 A wrong, stale or malicious certificate can only make the verifier say
 "REJECT". That is what makes checking both reliable (small trusted core, no
 heuristics in it) and cheap (no fixpoints: each instruction is executed
-abstractly at most once; the only search is a bounded one inside the
+abstractly at most twice; the only search is a bounded one inside the
 comparison of two bounds).
 
 ## Quick start
@@ -234,7 +234,10 @@ unknown, or the range of a sign mask. A floating-point comparison leaves flags
 that are not modelled, so a branch on them teaches nothing. Vector loops count
 in quotients: within a block, a register shifted right by `k` from a known
 non-negative `e` and scaled back by `2**j >= 2**k` is `2**(j-k) * (e - e mod
-2**k)`, exactly.
+2**k)`, exactly, and a right shift of a non-negative `e` whose remainder modulo
+`2**k` is known is `(e - r) / 2**k`. A pointer into a region whose offset
+contains minus the region's base symbol (`rdi + (8*rsi - 1 - rdi)`, from `not
+rdi` added to a pointer) is the number it adds up to.
 
 A jump through a table in read-only data (a `switch`) is split into one
 successor per entry: when the entry's offset is one expression in one symbol
@@ -245,6 +248,20 @@ inside the function. Within a block, a register loaded from such a table
 remembers which entry it holds. A certificate may also state, at a jump target,
 that the low byte of a register is the outcome of a register's test against
 zero, which the code there goes on to use.
+
+Within a block, a memory operand (base, index, scale, displacement and size)
+read again gives what it gave before, as long as no store, call or change to
+its registers came between; a comparison of it narrows that value as it would
+a register's. Compilers test a byte in memory and then load it again as a
+jump table's index.
+
+A `cmov` is a branch that comes back at once. The first one after a
+certified point splits the walk: the outcome where it moved and the one
+where it did not each go on, refined by the condition, to the next certified
+point, where each must imply the invariant. So `n = min(n, 32)` reaches a
+loop as `n` with `n < 32` on one side and 32 on the other, which the loop's
+invariant can state as a symbol at most both. A later `cmov` in the same walk
+gives the hull of its two values, so no instruction is run more than twice.
 
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
@@ -279,7 +296,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 82 tests in five to ten minutes:
+`python3 -m unittest discover -s tests` runs 94 tests in five to ten minutes:
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -394,11 +411,32 @@ invariant stored there. By induction every reachable state is covered.
   read-only buffer, the record lent to a callee that may write any of its
   bytes, a 32-bit length read as 64 bits, the length of a record reached
   through a pointer field grown, and a record that may be null used unchecked.
-  Built with SSE, the same file verifies 75 of 81: the 6 left are vector loops
-  that plain pointer arguments do not verify either (see Limits).
-- **Jump tables.** 2 more C functions (`tests/programs/switch.c`: a dense
-  switch, a switch on an `int` that clang `-Os` turns into bit tests) × the
-  same 9 configurations: all 18 verify and are run. `tests/programs/jt.s` adds
+  Built with SSE, the same file verifies 79 of 81, vectorized sums included,
+  and is run: the 2 left are gcc's byte count (see Limits).
+- **Bounds chosen by `cmov`.** 3 more C functions (`tests/programs/clamp.c`:
+  a product and a copy to the smaller of two lengths, a sum of at most 32
+  elements) × the same 9 configurations: 21 of 27 verify (before, none did;
+  see Limits) and are run. `tests/programs/clamp.s` adds pairs: a bound of 33
+  that is wrong only where the `cmov` does not move (also refused with the
+  safe twin's certificate), and a maximum taken for a minimum.
+- **Cold parts.** gcc at `-O2` and above moves rarely run code of `f` into a
+  separate symbol `f.cold` (or `f.cold.N`). It is loaded as a part of `f`:
+  control may pass between the parts, a certificate point may be in either
+  (at a negative offset when the cold part comes first), and anything outside
+  them is outside `f`. 3 more C functions (`tests/programs/cold.c`: a loop that
+  goes on in the cold part, an error return, a store) and their 2 cold callees
+  × the same 9 configurations: all 45 verify (before, the 6 gcc `-O2` and
+  `-O3` ones that are split were rejected) and are run. `tests/programs/cold.s`
+  adds pairs: a cold part that reads one element too far, one that jumps back
+  past the bounds check, a jump into another function's cold part, and one
+  into a cold symbol whose function does not exist.
+- **Jump tables.** 3 more C functions (`tests/programs/switch.c`: a dense
+  switch, a switch on an `int` that clang `-Os` turns into bit tests, a switch
+  inside a loop that tests the byte in memory and reads it again as the index)
+  × the same 9 configurations: all 27 verify and are run.
+  `tests/programs/reload.s` adds pairs for the second read: after a store,
+  after the address register changed, after a call to a function that stores
+  there, at a greater width, and with a store between the test and its branch. `tests/programs/jt.s` adds
   pairs: tables of offsets and of addresses, against an index not checked, one
   checked against one too many, a target in another function, a table in
   writable memory, a `bt` taken for the comparison before it, and a zero AND of
@@ -416,7 +454,7 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. All 191 on the list do.
+least one test fail. All 204 on the list do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
 
@@ -434,17 +472,15 @@ wishful-certificate tests, the twins and the domain unit tests exist.
   joins and loops, and 4 of `fp.c`'s 72 cases are rejected though safe. So is
   gcc `-O3`'s byte fill in `narrow.c`, whose tail starts at an alignment peel
   set to a different constant on each of eight paths.
-- **A switch inside a loop** gives the loop one way back per case, and the
-  analyzer then finds no bound for the loop's counter. gcc at `-O2` and above
-  also moves rarely run code into a separate `.cold` symbol, which the verifier
-  sees as another function without a contract.
-- **Vector loops over a pointer range or counting bytes** (`for (p = a; p <
-  a + n; p++)`, `n += b[i] == c` over a 32-bit count) are rejected in some
-  `-O2` and `-O3` builds with SSE, gcc's and clang's, whether the buffer is a
-  `ptr` argument or a field's (6 of `fields.c`'s 81 cases when built with SSE).
-- **A minimum of two bounds is one of them.** `n = min(n, 32)` (a `cmov`) has
-  two upper bounds, `n` and 32; an interval keeps one, preferring the relation.
-  So a loop to the smaller of two lengths is rejected.
+- **gcc's vectorized byte count** (`n += b[i] == c` over a 32-bit count, gcc
+  `-O2` and `-O3` with SSE) is rejected: its scalar tail counts with the low
+  32 bits of a pointer, which the analysis does not follow.
+- **A minimum before an unrolled loop.** A bound chosen by `cmov` (`n =
+  min(n, 32)`, the smaller of two lengths) verifies, except where clang
+  unrolls the loop by eight: it splits the minimum into `& -8` and `& 7`
+  before the paths meet, and the relations are lost there (6 of
+  `clamp.c`'s 27 cases). Only the first `cmov` after a certified point is
+  split; a later one in the same block gives the hull of its two values.
 - **A buffer's size is known only for an argument.** A record reached through
   a pointer field, an array of pointers, or an argument that may be null is
   some object of its type, and its buffer cannot be used: its length is not

@@ -33,6 +33,9 @@ KNOWN_GAPS = {
     # fp.c: clang -O3 handles the remainder first, then an unrolled loop, behind run-time checks that the
     # arrays do not overlap: the relations needed run through several joins and loops
     ('clang-O2-unroll', 'iadd'), ('clang-O2-unroll', 'bcopy16'), ('clang-O3', 'iadd'), ('clang-O3', 'bcopy16'),
+    # clamp.c: unrolled by eight, the count min(n, m) is split into min & -8 and min & 7 at a join
+    ('clang-O2-unroll', 'mdot'), ('clang-O2-unroll', 'head32'), ('clang-O2-unroll', 'copy_min'),
+    ('clang-O3', 'mdot'), ('clang-O3', 'head32'), ('clang-O3', 'copy_min'),
 }
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')

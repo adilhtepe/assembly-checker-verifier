@@ -53,13 +53,14 @@ import json
 import re
 import struct
 from .domain import parse_aff, dsym, Aff, FULL
-from .x86 import REGS
+from .x86 import REGS, decode
 
 ARG_REGS = ('rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9')
 MAX_FRAME = 1 << 20
 NARROW = {'int32': (-(1 << 31), (1 << 31) - 1), 'uint32': (0, (1 << 32) - 1)}
 
 
+COLD = re.compile(r'(.+)\.cold(\.\d+)?')
 TYPE_NAME = re.compile(r'[a-z_][a-z0-9_]{0,40}')
 MAX_TYPE = 1 << 16
 
@@ -228,9 +229,27 @@ def load_contracts(path):
 
 
 class Function:
+    """A function's code: its symbol's bytes at addr, and the parts of it the compiler moved
+    elsewhere (gcc's "f.cold"), each (address, bytes). Control may pass between the parts."""
+
     def __init__(self, name, addr, code, image=None):
         self.name, self.addr, self.code = name, addr, code
+        self.parts = [(addr, code)]
         self.image = image or Image()  # the data of the file it was loaded from
+
+    @property
+    def spans(self):
+        return [(a, a + len(c)) for a, c in self.parts]
+
+    def holds(self, pc):
+        return any(a <= pc < a + len(c) for a, c in self.parts)
+
+    def decode(self, pc):
+        """The instruction at pc, which must be in one of the parts (and lie wholly inside it)."""
+        for a, c in self.parts:
+            if a <= pc < a + len(c):
+                return decode(c, pc - a, pc)
+        raise ValueError('%x is not in %s' % (pc, self.name))
 
 
 class Section:
@@ -249,7 +268,8 @@ class Image:
 def load_elf(path):
     """Functions (STT_FUNC symbols with a size) of a linked ELF64 x86-64 file, by name.
 
-    Each carries the file's Image: its data sections, with contents, and data symbols.
+    Each carries the file's Image: its data sections, with contents, and data symbols. A symbol
+    "f.cold" (or "f.cold.N") is not a function of its own but a part of f, where it exists.
     (A relocatable file has no addresses yet: its image is empty.)
     """
     with open(path, 'rb') as f:
@@ -297,4 +317,10 @@ def load_elf(path):
                 raise ValueError('symbol outside its section')
             nm = d[stroff + name:d.index(b'\0', stroff + name)].decode()
             funcs[nm] = Function(nm, value, d[start:start + size], image)
+    # gcc puts rarely run code of f into a symbol "f.cold" (or "f.cold.N"): a part of f, not a function.
+    for nm in [n for n in funcs if COLD.fullmatch(n)]:
+        home = funcs.get(COLD.fullmatch(nm).group(1))
+        if home is not None:
+            home.parts.append((funcs[nm].addr, funcs[nm].code))
+            del funcs[nm]
     return funcs
