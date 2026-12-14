@@ -243,6 +243,19 @@ def decode(code, off, addr, end=None):
         dst = ('m', RDI, None, 1, 0, w)
         mnem, ins.w = ('stos' if b >= 0xAA else 'movs'), w
         ops = (dst, R(0, w) if b >= 0xAA else ('m', RSI, None, 1, 0, w))
+    elif b in (0xAA, 0xAB, 0xA4, 0xA5, 0xAC, 0xAD) and not rep:  # one element: stos, movs, lods
+        w = 1 if b & 1 == 0 else W
+        dst, src = ('m', RDI, None, 1, 0, w), ('m', RSI, None, 1, 0, w)
+        mnem, ins.w = {0xAA: 'stos1', 0xA4: 'movs1', 0xAC: 'lods'}[b & 0xFE], w
+        ops = {'stos1': (dst, R(0, w)), 'movs1': (dst, src), 'lods': (R(0, w), src)}[mnem]
+    elif b in (0xA6, 0xA7, 0xAE, 0xAF):  # cmps, scas: one element, or with repe or repne up to rcx of them
+        w = 1 if b & 1 == 0 else W
+        dst, src = ('m', RDI, None, 1, 0, w), ('m', RSI, None, 1, 0, w)
+        mnem, ins.w = ('cmps' if b < 0xA8 else 'scas') + ('' if rep or repne else '1'), w
+        ops = (src, dst) if b < 0xA8 else (R(0, w), dst)
+        ins.cc = 4 if rep else 5 if repne else None  # (which outcome goes on: equal, or not equal)
+        if rep and repne:
+            raise Unsupported('conflicting prefixes')
     elif b in (0xF5, 0xF8, 0xF9):
         mnem = {0xF5: 'cmc', 0xF8: 'clc', 0xF9: 'stc'}[b]
     elif b == 0xE8:
@@ -335,9 +348,9 @@ def decode(code, off, addr, end=None):
     is_sse = mnem in SSE_MNEMONICS
     if lock and not (mnem in LOCKABLE and ops[0][0] == 'm'):  # (elsewhere the prefix is an invalid opcode)
         raise Unsupported('lock prefix on %s' % mnem)
-    if repne and not is_sse:
+    if repne and not is_sse and mnem not in ('cmps', 'scas'):
         raise Unsupported('repne prefix on %s' % mnem)
-    if rep and mnem not in ('endbr64', 'ret', 'nop', 'tzcnt', 'lzcnt', 'popcnt', 'stos', 'movs') and not is_sse:
+    if rep and mnem not in ('endbr64', 'ret', 'nop', 'tzcnt', 'lzcnt', 'popcnt', 'stos', 'movs', 'cmps', 'scas') and not is_sse:
         raise Unsupported('rep prefix on %s' % mnem)
     if (seg or notrack and mnem not in ('jmp_ind', 'call_ind')) and mnem != 'nop':
         raise Unsupported('segment prefix on %s' % mnem)
@@ -392,7 +405,7 @@ def fmt(ins):
     m = ins.mnem
     if m in ('jcc', 'cmov', 'set'):
         m = {'jcc': 'j'}.get(m, m) + CC[ins.cc]
-    m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp'}.get(m, m)
+    m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp', 'stos1': 'stos', 'movs1': 'movs', 'cmps1': 'cmps', 'scas1': 'scas'}.get(m, m)
     ops = [fmt_op(o) for o in ins.ops]
     if ins.target is not None:
         ops.append('%x' % ins.target)

@@ -89,9 +89,6 @@ class Type:
             if not (isinstance(off, str) and off.isdigit() and 0 <= int(off) <= self.size - 8):
                 raise ValueError('type %s: bad field offset %r' % (name, off))
             self.ptrs[int(off)] = pointee(f, names, 'type %s' % name)
-        offs = sorted(self.ptrs)
-        if any(b - a < 8 for a, b in zip(offs, offs[1:])):
-            raise ValueError('type %s: overlapping pointer fields' % name)
         bufs = spec.get('bufs', {})
         if not isinstance(bufs, dict):
             raise ValueError('type %s: bad bufs' % name)

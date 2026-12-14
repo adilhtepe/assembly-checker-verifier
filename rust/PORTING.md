@@ -24,8 +24,11 @@ Conventions, so that the two stay comparable function by function:
   accept Unicode): Rust rejects such certificates.
 - What every function makes of the specification's types (regions `*T`, pointer slots, read-only
   fields) is built once and shared (`TypeTables`); Python builds it for each function.
-- Functions are independent, so `verify` checks them on several threads. Each thread loads the
-  files itself: interned symbols are per thread, and nothing but the certificate's text is shared.
+- Functions are independent, so `verify` checks them on several threads. The certificate and the
+  specification are parsed once and shared (plain data); interned symbols are per thread, so each
+  thread loads the program itself and builds the contracts it needs when it first needs them
+  (`Contracts`, `Callees`). Every contract is built by the thread that checks its function, so a
+  bad one is found whatever the number of threads.
   The output is in the order of the specification, whatever the number of threads.
 
 Checked by `tests/rust_diff.py`, which CI runs in full (`.github/workflows/rust.yml`):

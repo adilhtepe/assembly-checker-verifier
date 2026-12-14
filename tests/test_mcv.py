@@ -58,7 +58,7 @@ def bad_elf():
 
 # ------------------------------------------------------------------ decoder
 
-_PREFIX = {'data16', 'cs', 'ds', 'es', 'ss', 'rep', 'repz', 'notrack', 'bnd', 'lock'}
+_PREFIX = {'data16', 'cs', 'ds', 'es', 'ss', 'rep', 'repz', 'repnz', 'notrack', 'bnd', 'lock'}
 _SIZE = {'BYTE': 'byte', 'WORD': 'word', 'DWORD': 'dword', 'QWORD': 'qword', 'XMMWORD': 'xmmword'}
 
 
@@ -90,7 +90,7 @@ def canon_objdump(text):
     mnem = {'movabs': 'mov', 'sal': 'shl'}.get(mnem, mnem)
     ops = []
     for o in filter(None, (x.strip() for x in rest.split(','))):
-        if mnem in ('stos', 'movs'):  # (older binutils name the segments a string instruction always uses)
+        if mnem in ('stos', 'movs', 'lods', 'cmps', 'scas'):  # (older binutils name the segments a string instruction always uses)
             o = re.sub(r'\b[ed]s:\[', '[', o)
         m = re.match(r'(?:(\w+) PTR )?\[(.*)\]$', o)
         if m:
@@ -108,7 +108,7 @@ def canon_mine(ins):
         return ('nop',)
     if m in ('jcc', 'cmov', 'set'):
         m = {'jcc': 'j'}.get(m, m) + CC[ins.cc]
-    m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp'}.get(m, m)
+    m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp', 'stos1': 'stos', 'movs1': 'movs', 'cmps1': 'cmps', 'scas1': 'scas'}.get(m, m)
     ops = []
     for o in ins.ops:
         if o[0] in 'rhx':
@@ -127,7 +127,7 @@ def canon_mine(ins):
 
 def objdump(elf):
     """{address: canonical instruction} for every instruction objdump prints."""
-    out = subprocess.run(['objdump', '-d', '-M', 'intel', '--no-show-raw-insn', elf],
+    out = subprocess.run(['objdump', '-d', '-z', '-M', 'intel', '--no-show-raw-insn', elf],
                          check=True, capture_output=True, text=True).stdout
     insns = {}
     for line in out.splitlines():
@@ -324,7 +324,10 @@ class DecoderTest(unittest.TestCase):
             lines += ['mov %s, byte ptr [rdi]' % h, 'movzx eax, %s' % h, 'movsx edx, %s' % h, 'movzx cx, %s' % h,
                       'inc %s' % h, 'neg %s' % h, 'not %s' % h, 'shl %s, 3' % h, 'shr %s, cl' % h, 'mul %s' % h,
                       'sete %s' % h]
-        lines += ['rep stosb', 'rep stosw', 'rep stosd', 'rep stosq', 'rep movsb', 'rep movsw', 'rep movsd', 'rep movsq']
+        lines += ['rep stosb', 'rep stosw', 'rep stosd', 'rep stosq', 'rep movsb', 'rep movsw', 'rep movsd', 'rep movsq',
+                  'stosb', 'stosw', 'stosd', 'stosq', 'movsb', 'movsw', 'movsd', 'movsq', 'lodsb', 'lodsw', 'lodsd', 'lodsq']
+        for p in ('', 'repe ', 'repne '):
+            lines += [p + x for x in ('cmpsb', 'cmpsw', 'cmpsd', 'cmpsq', 'scasb', 'scasw', 'scasd', 'scasq')]
         lines += ['cmc', 'clc', 'stc', 'xchg ah, bl', 'xchg cl, dh', 'xchg byte ptr [rdi], ch']
         for cc in CC:
             lines += ['j%s f' % cc, 'j%s 1f' % cc, '.skip 300, 0x90', '1:']
@@ -352,7 +355,7 @@ class DecoderTest(unittest.TestCase):
                      b'\xc5\xf8\x10\x07', b'\xf4', b'\xcd\x80', b'\x48', b'\x48\x8b',
                      b'\x66' * 15 + b'\x90', b'\xc2\x08\x00', b'\x0f\x01\xd0', b'\x0f\xc7\x0f',
                      b'\xf0\x48\x01\xc8', b'\xf0\x48\x89\x07', b'\xf0\x48\x3b\x07', b'\xf0\x90',  # lock: add to a register, mov, cmp, nop
-                     b'\xa4', b'\x48\xab', b'\xf2\xa4', b'\xf3\xa6', b'\xf3\xae', b'\xf3\xac', b'\xfd',  # movs, stos without rep; repne; cmps, scas, lods; std
+                     b'\xf2\xa4', b'\xf2\xaa', b'\xf3\xf2\xa6', b'\xf3\xac', b'\xf2\xac', b'\xfd', b'\xf0\xa6',  # repne movs, stos; both prefixes; rep lods; std; lock cmps
                      b'\x2e\xf3\xa4', b'\x67\xf3\xa4'):                                                  # a segment or 32-bit addresses on a string
             with self.assertRaises(Unsupported, msg=code.hex()):
                 decode(code, 0, 0)
@@ -1589,7 +1592,7 @@ class BitsTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 31)
+        self.assertEqual(len(results), 33)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
@@ -1625,7 +1628,7 @@ class StringTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 28)
+        self.assertEqual(len(results), 52)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))

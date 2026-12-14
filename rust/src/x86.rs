@@ -331,6 +331,43 @@ pub fn decode(code: &[u8], off: usize, addr: u64) -> Res<Insn> {
             mnem = "movs";
             ops = vec![dst, Op::M { base: Base::Reg(RSI), idx: None, scale: 1, disp: 0, size: w }];
         }
+    } else if matches!(b, 0xAA | 0xAB | 0xA4 | 0xA5 | 0xAC | 0xAD) && !rep {
+        // one element: stos, movs, lods
+        w = if b & 1 == 0 { 1 } else { w_ };
+        let dst = Op::M { base: Base::Reg(RDI), idx: None, scale: 1, disp: 0, size: w };
+        let src = Op::M { base: Base::Reg(RSI), idx: None, scale: 1, disp: 0, size: w };
+        match b & 0xFE {
+            0xAA => {
+                mnem = "stos1";
+                ops = vec![dst, d.r(0, w)];
+            }
+            0xA4 => {
+                mnem = "movs1";
+                ops = vec![dst, src];
+            }
+            _ => {
+                mnem = "lods";
+                ops = vec![d.r(0, w), src];
+            }
+        }
+    } else if matches!(b, 0xA6 | 0xA7 | 0xAE | 0xAF) {
+        // cmps, scas: one element, or with repe or repne up to rcx of them
+        w = if b & 1 == 0 { 1 } else { w_ };
+        let dst = Op::M { base: Base::Reg(RDI), idx: None, scale: 1, disp: 0, size: w };
+        let src = Op::M { base: Base::Reg(RSI), idx: None, scale: 1, disp: 0, size: w };
+        let many = rep || repne;
+        if b < 0xA8 {
+            mnem = if many { "cmps" } else { "cmps1" };
+            ops = vec![src, dst];
+        } else {
+            mnem = if many { "scas" } else { "scas1" };
+            ops = vec![d.r(0, w), dst];
+        }
+        // (which outcome goes on: equal, or not equal)
+        cc = if rep { Some(4) } else if repne { Some(5) } else { None };
+        if rep && repne {
+            return Err("conflicting prefixes".into());
+        }
     } else if matches!(b, 0xF5 | 0xF8 | 0xF9) {
         mnem = match b {
             0xF5 => "cmc",
@@ -561,10 +598,10 @@ pub fn decode(code: &[u8], off: usize, addr: u64) -> Res<Insn> {
     if lock && !(LOCKABLE.contains(&mnem) && ops.first().map_or(false, |o| o.is_mem())) {
         return Err(format!("lock prefix on {}", mnem)); // (elsewhere the prefix is an invalid opcode)
     }
-    if repne && !sse {
+    if repne && !sse && !matches!(mnem, "cmps" | "scas") {
         return Err(format!("repne prefix on {}", mnem));
     }
-    if rep && !matches!(mnem, "endbr64" | "ret" | "nop" | "tzcnt" | "lzcnt" | "popcnt" | "stos" | "movs") && !sse {
+    if rep && !matches!(mnem, "endbr64" | "ret" | "nop" | "tzcnt" | "lzcnt" | "popcnt" | "stos" | "movs" | "cmps" | "scas") && !sse {
         return Err(format!("rep prefix on {}", mnem));
     }
     if (seg || notrack && !matches!(mnem, "jmp_ind" | "call_ind")) && mnem != "nop" {
@@ -657,6 +694,10 @@ pub fn fmt(ins: &Insn) -> String {
         "imul1" => "imul".to_string(),
         "call_ind" => "call".to_string(),
         "jmp_ind" => "jmp".to_string(),
+        "stos1" => "stos".to_string(),
+        "movs1" => "movs".to_string(),
+        "cmps1" => "cmps".to_string(),
+        "scas1" => "scas".to_string(),
         o => o.to_string(),
     };
     let mut ops: Vec<String> = ins.ops.iter().map(fmt_op).collect();

@@ -203,3 +203,165 @@ FN bad_xadd_flags               # CF is the carry of the sum
     mov rax, [rdi+rsi*8]
 1:  ret
 END bad_xadd_flags
+
+FN ok_copy1                     # two words, one at a time
+    movsq
+    movsq
+    ret
+END ok_copy1
+
+FN bad_copy1                    # a third
+    movsq
+    movsq
+    movsq
+    ret
+END bad_copy1
+
+FN ok_store1                    # a word and half a word
+    mov eax, 1
+    stosq
+    stosd
+    ret
+END ok_store1
+
+FN bad_store1                   # into eight bytes
+    mov eax, 1
+    stosq
+    stosd
+    ret
+END bad_store1
+
+FN ok_lods                      # two bytes
+    lodsb
+    lodsb
+    ret
+END ok_lods
+
+FN bad_lods                     # of one
+    lodsb
+    lodsb
+    ret
+END bad_lods
+
+FN bad_lods_idx                 # what was loaded is any byte
+    lodsb
+    movzx eax, al
+    mov rax, [rdi+rax*8]
+    ret
+END bad_lods_idx
+
+FN ok_after1                    # rdi has moved on by a word
+    movsq
+    mov qword ptr [rdi], 0
+    ret
+END ok_after1
+
+FN bad_after1
+    movsq
+    mov qword ptr [rdi+8], 0
+    ret
+END bad_after1
+
+FN ok_find                      # look for a zero among n bytes
+    mov rcx, rsi
+    xor eax, eax
+    repne scasb
+    ret
+END ok_find
+
+FN bad_find                     # among n + 1
+    lea rcx, [rsi+1]
+    xor eax, eax
+    repne scasb
+    ret
+END bad_find
+
+FN bad_find_end                 # where it stopped may be the end
+    mov rcx, rsi
+    xor eax, eax
+    repne scasb
+    mov al, [rdi]
+    ret
+END bad_find_end
+
+FN bad_find_count               # how many are left is not known to be none
+    mov rcx, rsi
+    mov al, [rdi]
+    repne scasb
+    mov rax, [rdx+rcx*8]
+    ret
+END bad_find_count
+
+FN ok_same                      # compare n bytes
+    mov rcx, rdx
+    repe cmpsb
+    ret
+END ok_same
+
+FN bad_same                     # the second buffer is one byte shorter
+    mov rcx, rdx
+    repe cmpsb
+    ret
+END bad_same
+
+FN bad_same_flags               # the flags are those of the last pair of bytes
+    cmp rdx, 8
+    mov ecx, 1
+    repe cmpsb
+    jae 1f
+    mov rax, [r8+rdx*8]
+1:  ret
+END bad_same_flags
+
+FN ok_pair                      # two words of each, one pair at a time
+    cmpsq
+    cmpsq
+    ret
+END ok_pair
+
+FN bad_pair                     # the second buffer has one
+    cmpsq
+    cmpsq
+    ret
+END bad_pair
+
+FN ok_look                      # two bytes
+    scasb
+    scasb
+    ret
+END ok_look
+
+FN bad_look                     # of one
+    scasb
+    scasb
+    ret
+END bad_look
+
+FN bad_look_flags               # CF: rax below the word in memory
+    cmp rsi, 8
+    scasq
+    jae 1f
+    mov rax, [rdx+rsi*8]
+1:  ret
+END bad_look_flags
+
+FN bad_find_neg                 # a count of -1
+    mov rcx, rsi
+    xor eax, eax
+    repne scasb
+    ret
+END bad_find_neg
+
+FN ok_find_wide                 # among n words
+    mov rcx, rsi
+    xor eax, eax
+    repne scasq
+    ret
+END ok_find_wide
+
+FN bad_find_wide                # n words in n bytes
+    mov rcx, rsi
+    xor eax, eax
+    repne scasq
+    ret
+END bad_find_wide

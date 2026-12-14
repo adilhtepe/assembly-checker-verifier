@@ -90,8 +90,7 @@ state satisfying the contract:
    leaves.
 4. **Only allowed instructions execute.** Anything outside the decoded subset
    (integer instructions and SSE/SSE2; not AVX, MMX, x87, `syscall`, segment
-   overrides, string instructions other than `rep stos` and `rep movs`, …) is
-   rejected.
+   overrides, …) is rejected.
 5. Optionally, the return value lies in a declared range.
 
 Termination and functional correctness are not proved.
@@ -495,7 +494,7 @@ where `cargo` is not installed):
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
 least one test fail (the comparison with the Rust verifier is left out of
-these runs: the Python tests alone must catch each). All 257 on the list do; a weekly GitHub Actions run
+these runs: the Python tests alone must catch each). All 270 on the list do; a weekly GitHub Actions run
 (`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
@@ -549,7 +548,7 @@ rejected, as `mcv verify` does.
   compares them: every instruction of every sample binary and 300,000 random
   byte strings through both decoders; 60,000 random documents, whole and
   damaged, through both JSON readers; every function of every sample program
-  at every compiler setting through both verifiers (1,211 functions), which
+  at every compiler setting through both verifiers (1,237 functions), which
   must give the same verdict and the same reason word for word; and thousands
   of randomly damaged certificates and specifications likewise. CI runs all of
   it on every push (`.github/workflows/rust.yml`), and the test suite runs a
@@ -565,18 +564,21 @@ rejected, as `mcv verify` does.
   and the function is rejected; a number in a certificate that does not fit is
   refused when read. A difference can only make Rust reject more.
 - **Speed.** On the program that `tools/bench.py` builds with 300 copies
-  (13,500 functions, 215,100 instructions, a 4 MB certificate), on a shared
-  48-core machine, `mcv verify` took between 65 and 105 seconds from run to run
-  and `mcv-verify` about 2 seconds on one thread and about 1 second with its
-  default of up to eight: some 40 times faster on one thread, and more with
-  several. That is about 100,000 instructions a second for each thread. On a
-  small input the difference is mostly Python's start-up. Most of what is left
-  is the comparison of expressions under the path's facts and the copying of
-  states at branches; reading the files takes about a tenth.
+  (13,500 functions, 215,100 instructions, a 4 MB certificate), on a 48-core
+  machine shared with other work, `mcv verify` took 51 seconds when the machine
+  was quiet (up to 105 when it was not), `mcv-verify` 1.5 seconds on one
+  thread and 0.4 seconds with its default threads: about 35 times faster on
+  one thread and over 100 times with sixteen. That is about 150,000
+  instructions a second for each thread. On a small input the difference is
+  mostly Python's start-up. Most of what is left is the comparison of
+  expressions under the path's facts and the copying of states at branches,
+  and, with threads, reading the certificate, which is not divided.
 - **Threads.** Functions are checked independently, so `verify` uses several
-  threads (up to eight, fewer for a small certificate; `-j` to choose). Each
-  thread reads the program and the specification itself, which bounds what
-  more threads can gain. The output does not depend on their number.
+  threads (up to sixteen, fewer for a small certificate; `-j` to choose). The
+  certificate and the specification are read once; each thread loads the
+  program itself and builds only the contracts it needs. Reading the files is
+  not divided, which bounds what more threads can gain. The output does not
+  depend on their number.
 
 `python3 tools/bench.py DIR [COPIES]` builds the large program used for the
 timings above: copies of six of the sample programs linked into one file, each
@@ -585,10 +587,13 @@ function certified.
 ## Limits
 
 - **Instruction subset.** Integer code and SSE/SSE2 (the x86-64 baseline: build
-  without `-mavx`), no x87. Of the string instructions only `rep stos` and
-  `rep movs` (the other forms, `repne` and `std` are refused); their elements
-  are checked as one access, so a fill or copy over a pointer field is
-  rejected. `lock` is accepted where the processor accepts it. `cmpxchg` leaves
+  without `-mavx`), no x87. The string instructions are accepted one element
+  at a time and with their repeat prefixes, going upwards only (`std` is
+  refused). The elements of a repeat are checked as one access, so a fill or
+  copy over a pointer field is rejected (a single `movsq` does carry a
+  pointer), and after `repe`/`repne` with `cmps` or `scas` only ranges are
+  known for `rcx` and the pointers: a search with no bound on its count
+  (`strlen` written as `repne scasb` with `rcx` = -1) is rejected. `lock` is accepted where the processor accepts it. `cmpxchg` leaves
   its operand and `rax` unknown, so a pointer field cannot be swapped with it.
   Exchanges, byte swaps, bit scans and counts
   (`bsf`, `bsr`, `tzcnt`, `lzcnt`, `popcnt`), single-bit operations and double

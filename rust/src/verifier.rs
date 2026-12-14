@@ -5,10 +5,10 @@
 //! offset or a terminator, and checks that every state flowing into an offset implies one of
 //! the invariants there. A wrong or malicious certificate can only cause rejection.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-use crate::contract::Contract;
+use crate::contract::{Callees, Contract};
 use crate::domain::*;
 use crate::elf::Function;
 use crate::json::Json;
@@ -230,7 +230,7 @@ fn state_from_json(j: &Json, cx: &Ctx, syms: &Symbols, init: &[Val]) -> Result<I
 }
 
 /// Returns the number of instructions checked, or why the function is rejected.
-pub fn verify_function(func: &Function, contract: &Rc<Contract>, callees: &HashMap<u64, Rc<Contract>>, cert: Option<&Json>) -> Verdict {
+pub fn verify_function(func: &Function, contract: &Rc<Contract>, callees: &Callees, cert: Option<&Json>) -> Verdict {
     let cx = Ctx::new(contract.clone(), callees, func.image.clone(), func.spans())?;
     let lo = func.addr as Int;
     let syms = symbols(contract);

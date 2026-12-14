@@ -129,11 +129,6 @@ fn parse_type(name: &str, spec: &Json, names: &dyn Fn(&str) -> bool) -> Res<(Typ
             ptrs.push((o, p));
         }
     }
-    let mut offs: Vec<Int> = ptrs.iter().map(|p| p.0).collect();
-    offs.sort();
-    if offs.windows(2).any(|w| w[1] - w[0] < 8) {
-        return Err(format!("type {}: overlapping pointer fields", name));
-    }
     let bufs_j = match spec.get("bufs") {
         None => &empty,
         Some(Json::Obj(p)) => p,
@@ -474,30 +469,65 @@ fn set_kv<T>(v: &mut Vec<(String, T)>, k: &str, val: T) {
     }
 }
 
-/// The contracts of a specification file, in its order.
-pub fn load_contracts(path: &str) -> Res<Vec<(String, Rc<Contract>)>> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
-    let spec = crate::json::parse(&text)?;
-    let types = load_types(&spec)?;
-    let funcs = spec.get("functions").and_then(|f| f.obj()).ok_or("no functions")?;
-    let mut out = Vec::new();
-    for (name, s) in funcs {
+/// The contracts of a specification, in its order. Each is built when first asked for: a thread
+/// that checks some of the functions builds theirs and those of what they call, not all of them.
+/// (Every contract is asked for by the thread that checks its function, so a bad one is always found.)
+pub struct Contracts<'a> {
+    spec: &'a Json,
+    types: Rc<Types>,
+    funcs: &'a Vec<(String, Json)>,
+    built: RefCell<Vec<Option<Rc<Contract>>>>,
+}
+
+impl<'a> Contracts<'a> {
+    pub fn load(spec: &'a Json) -> Res<Contracts<'a>> {
+        let types = load_types(spec)?;
+        let funcs = spec.get("functions").and_then(|f| f.obj()).ok_or("no functions")?;
+        Ok(Contracts { spec, types, funcs, built: RefCell::new(vec![None; funcs.len()]) })
+    }
+
+    pub fn len(&self) -> usize {
+        self.funcs.len()
+    }
+
+    pub fn name(&self, k: usize) -> &'a str {
+        &self.funcs[k].0
+    }
+
+    pub fn get(&self, k: usize) -> Res<Rc<Contract>> {
+        if let Some(c) = &self.built.borrow()[k] {
+            return Ok(c.clone());
+        }
+        let (name, s) = &self.funcs[k];
         let c = match s.get("type") {
             Some(ty) if s.obj().is_some() => {
                 // a function of a function type: that type's contract
                 let tn = ty.str().unwrap_or("");
-                let ok = s.obj().unwrap().len() == 1 && types.get(tn).map_or(false, |t| t.is_fn);
+                let ok = s.obj().unwrap().len() == 1 && self.types.get(tn).map_or(false, |t| t.is_fn);
                 if !ok {
                     return Err(format!("{}: bad type", name));
                 }
-                let f = spec.get("types").unwrap().get(tn).unwrap().get("fn").unwrap();
-                let mut c = Contract::new(name, f, types.clone())?;
+                let f = self.spec.get("types").unwrap().get(tn).unwrap().get("fn").unwrap();
+                let mut c = Contract::new(name, f, self.types.clone())?;
                 c.fntype = Some(tn.to_string());
                 c
             }
-            _ => Contract::new(name, s, types.clone())?,
+            _ => Contract::new(name, s, self.types.clone())?,
         };
-        out.push((name.clone(), Rc::new(c)));
+        let c = Rc::new(c);
+        self.built.borrow_mut()[k] = Some(c.clone());
+        Ok(c)
     }
-    Ok(out)
+}
+
+/// The contract of the function at an address, if the specification has one.
+pub struct Callees<'a> {
+    pub contracts: &'a Contracts<'a>,
+    pub by_addr: HashMap<u64, usize>,
+}
+
+impl<'a> Callees<'a> {
+    pub fn get(&self, addr: &u64) -> Option<Rc<Contract>> {
+        self.by_addr.get(addr).and_then(|k| self.contracts.get(*k).ok())
+    }
 }

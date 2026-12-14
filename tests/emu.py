@@ -78,7 +78,7 @@ def _sx(v, s):
 
 KEEPS_FLAGS = {'nop', 'endbr64', 'jmp', 'jcc', 'call', 'ret', 'call_ind', 'jmp_ind', 'mov', 'lea', 'movzx', 'movsx',
                'movsxd', 'push', 'pop', 'leave', 'cmov', 'set', 'cdqe', 'cwde', 'cqo', 'cdq', 'xchg', 'bswap',
-               'cmc', 'clc', 'stc', 'stos', 'movs'} | \
+               'cmc', 'clc', 'stc', 'stos', 'movs', 'stos1', 'movs1', 'lods'} | \
     (SSE_MNEMONICS - SSE_COMPARES)
 
 
@@ -155,6 +155,23 @@ def execute(ins, c, mem):
             for r in (RDI, RSI) if m == 'movs' else (RDI,):
                 c.r[r] = (c.r[r] + w) & M64
             c.r[RCX] -= 1
+    elif m in ('cmps', 'scas', 'cmps1', 'scas1'):
+        while m[-1] == '1' or c.r[RCX]:
+            a, b = get(ops[0]), get(ops[1])
+            r = (a - b) & _mask(w)
+            c.cf, c.of = a < b, bool(_sign((a ^ b) & (a ^ r), w))
+            zs(r)
+            for x in (RSI, RDI) if m[:4] == 'cmps' else (RDI,):
+                c.r[x] = (c.r[x] + w) & M64
+            if m[-1] == '1':
+                break
+            c.r[RCX] -= 1
+            if c.zf != (ins.cc == 4):  # repe goes on while equal, repne while not
+                break
+    elif m in ('stos1', 'movs1', 'lods'):
+        put(ops[0], get(ops[1]), w)
+        for r in {'stos1': (RDI,), 'movs1': (RDI, RSI), 'lods': (RSI,)}[m]:
+            c.r[r] = (c.r[r] + w) & M64
     elif m == 'cmpxchg':
         a, d = get(('r', RAX, w)), get(ops[0])
         r = (a - d) & _mask(w)  # (the flags of cmp accumulator, operand)

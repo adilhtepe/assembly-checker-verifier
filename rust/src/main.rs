@@ -68,33 +68,40 @@ fn json_lines() -> Result<(), String> {
     Ok(())
 }
 
-/// The verdicts of the functions whose place in the specification is `part` modulo `parts`:
-/// (place, name, instructions checked or the reason for rejection). Each worker loads the program
-/// and the specification itself: only the certificate, as read, is shared between threads.
-fn check_part(elf_path: &str, spec: &str, cert: &json::Json, part: usize, parts: usize) -> Result<Vec<(usize, String, Result<usize, String>)>, String> {
-    use std::collections::HashMap;
-    let contracts = contract::load_contracts(spec)?;
-    let funcs = elf::load_elf(elf_path)?;
-    let missing: Vec<&str> = contracts.iter().filter(|c| !funcs.contains_key(&c.0)).map(|c| c.0.as_str()).collect();
+/// Where each function of the specification is in the program: its address -> its place.
+fn callees<'a>(contracts: &'a contract::Contracts<'a>, funcs: &std::collections::BTreeMap<String, elf::Function>, elf_path: &str) -> Result<contract::Callees<'a>, String> {
+    let names: Vec<&str> = (0..contracts.len()).map(|k| contracts.name(k)).collect();
+    let missing: Vec<&str> = names.iter().copied().filter(|n| !funcs.contains_key(*n)).collect();
     if !missing.is_empty() {
         return Err(format!("no such function in {}: {}", elf_path, missing.join(", ")));
     }
-    let mut callees: HashMap<u64, std::rc::Rc<contract::Contract>> = HashMap::new();
-    for (n, c) in &contracts {
-        callees.insert(funcs[n].addr, c.clone());
-    }
+    let by_addr = names.iter().enumerate().map(|(k, n)| (funcs[*n].addr, k)).collect();
+    Ok(contract::Callees { contracts, by_addr })
+}
+
+/// The verdicts of the functions whose place in the specification is `part` modulo `parts`:
+/// (place, name, instructions checked or the reason for rejection). Each worker loads the program
+/// itself and builds the contracts it needs: the specification and the certificate, as read, are
+/// shared between threads.
+fn check_part(elf_path: &str, spec: &json::Json, cert: &json::Json, part: usize, parts: usize) -> Result<Vec<(usize, String, Result<usize, String>)>, String> {
+    use std::collections::HashMap;
+    let contracts = contract::Contracts::load(spec)?;
+    let funcs = elf::load_elf(elf_path)?;
+    let callees = callees(&contracts, &funcs, elf_path)?;
     let empty = Vec::new();
     let certs: HashMap<&str, &json::Json> = cert.get("functions").and_then(|f| f.obj()).unwrap_or(&empty).iter().map(|e| (e.0.as_str(), &e.1)).collect();
     let mut out = Vec::new();
-    for (k, (name, c)) in contracts.iter().enumerate() {
-        if k % parts != part {
-            continue;
-        }
-        let fc = certs.get(name.as_str()).copied();
+    for k in (part..contracts.len()).step_by(parts) {
+        let (name, c) = (contracts.name(k), contracts.get(k)?);
+        let fc = certs.get(name).copied();
         // (anything unforeseen inside the check, an integer too large among them, is a rejection)
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| verifier::verify_function(&funcs[name], c, &callees, fc)));
-        out.push((k, name.clone(), r.unwrap_or_else(|_| Err("malformed certificate (internal error)".to_string()))));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| verifier::verify_function(&funcs[name], &c, &callees, fc)));
+        out.push((k, name.to_string(), r.unwrap_or_else(|_| Err("malformed certificate (internal error)".to_string()))));
     }
+    // (the process ends when the verdicts are printed: taking all this apart first would only cost time)
+    std::mem::forget(callees);
+    std::mem::forget(contracts);
+    std::mem::forget(funcs);
     Ok(out)
 }
 
@@ -104,6 +111,8 @@ fn check_part(elf_path: &str, spec: &str, cert: &json::Json, part: usize, parts:
 fn verify(elf_path: &str, spec: &str, cert_path: &str, jobs: usize) -> Result<bool, String> {
     let text = std::fs::read_to_string(cert_path).map_err(|e| format!("{}: {}", cert_path, e))?;
     let cert = json::parse(&text)?;
+    let spec_text = std::fs::read_to_string(spec).map_err(|e| format!("{}: {}", spec, e))?;
+    let spec = &json::parse(&spec_text)?;
     let mut all: Vec<(usize, String, Result<usize, String>)> = Vec::new();
     if jobs <= 1 {
         all = check_part(elf_path, spec, &cert, 0, 1)?;
@@ -141,20 +150,18 @@ fn verify(elf_path: &str, spec: &str, cert_path: &str, jobs: usize) -> Result<bo
 
 /// Verify every function `rounds` times and report the time of the checks alone.
 fn bench(elf_path: &str, spec: &str, cert_path: &str, rounds: usize) -> Result<(), String> {
-    use std::collections::HashMap;
-    let contracts = contract::load_contracts(spec)?;
+    let spec = json::parse(&std::fs::read_to_string(spec).map_err(|e| e.to_string())?)?;
+    let contracts = contract::Contracts::load(&spec)?;
     let funcs = elf::load_elf(elf_path)?;
     let cert = json::parse(&std::fs::read_to_string(cert_path).map_err(|e| e.to_string())?)?;
-    let mut callees: HashMap<u64, std::rc::Rc<contract::Contract>> = HashMap::new();
-    for (n, c) in &contracts {
-        callees.insert(funcs[n].addr, c.clone());
-    }
+    let callees = callees(&contracts, &funcs, elf_path)?;
     let t = std::time::Instant::now();
     let (mut insns, mut ok) = (0usize, 0usize);
     for _ in 0..rounds {
-        for (name, c) in &contracts {
+        for k in 0..contracts.len() {
+            let (name, c) = (contracts.name(k), contracts.get(k)?);
             let fc = cert.get("functions").and_then(|f| f.get(name));
-            if let Ok(n) = verifier::verify_function(&funcs[name], c, &callees, fc) {
+            if let Ok(n) = verifier::verify_function(&funcs[name], &c, &callees, fc) {
                 insns += n;
                 ok += 1;
             }
@@ -187,7 +194,7 @@ fn main() {
                 std::panic::set_hook(Box::new(|_| {}));
             }
             let jobs = jobs.unwrap_or_else(|| {
-                let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+                let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
                 let size = std::fs::metadata(&args[4]).map_or(0, |m| m.len() as usize);
                 cores.min(1 + size / 100_000) // (a thread loads the files itself: not worth it for a few functions)
             });

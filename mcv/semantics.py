@@ -1386,6 +1386,37 @@ def step(ins, st, cx):
             set_reg(st, cx, r, vadd(st.regs[r], vscale(n, w)))
         set_reg(st, cx, RCX, ZERO)
         return nxt
+    if m in ('cmps', 'scas'):
+        # With repe or repne: at most rcx elements are read, as one access; how many is not followed, so
+        # afterwards rcx is some number up to what it was and the pointers have moved by some such count.
+        n = st.regs[RCX]
+        if not unsigned_ok(n, 8, env):
+            cx.fail('%s with a count that is not known to be a number in range' % m)
+            n = Val(None, iv(Aff(0), None))
+        size = n.iv.hi.scale(w) if n.iv.hi is not None else None
+        ptrs = (RSI, RDI) if m == 'cmps' else (RDI,)
+        if const_of(n) != 0:
+            for r in ptrs:
+                p = st.regs[r]
+                load(st, cx, Val(p.reg, iv(p.iv.lo, p.iv.hi + size - Aff(w) if size is not None and p.iv.hi is not None else None)), w)
+        done = Val(None, iv(Aff(0), n.iv.hi))
+        for r in ptrs:
+            set_reg(st, cx, r, vadd(st.regs[r], vscale(done, w)))
+        set_reg(st, cx, RCX, done)
+        st.flags = None
+        return nxt
+    if m in ('cmps1', 'scas1'):  # one element is compared: read, and the pointers move on
+        for o in ops:
+            read(st, cx, o)
+        for r in (RSI, RDI) if m == 'cmps1' else (RDI,):
+            set_reg(st, cx, r, vadd(st.regs[r], vconst(w)))
+        st.flags = None
+        return nxt
+    if m in ('stos1', 'movs1', 'lods'):  # one element, then the pointers move on by its size
+        write(st, cx, ops[0], read(st, cx, ops[1]), w)  # (a word moved whole keeps what it is: a pointer, say)
+        for r in {'stos1': (RDI,), 'movs1': (RDI, RSI), 'lods': (RSI,)}[m]:
+            set_reg(st, cx, r, vadd(st.regs[r], vconst(w)))
+        return nxt
     if m == 'cmpxchg':
         # The operand takes the register's value if it equals rax's, else rax takes the operand's:
         # which, is not followed. (So a pointer field cannot be swapped this way.)

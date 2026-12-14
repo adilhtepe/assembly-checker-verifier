@@ -45,6 +45,23 @@ FN bad_scan_ptr                 # a pointer and an offset: as a word it may be z
     ret
 END bad_scan_ptr
 
+FN ok_shr_exact                 # (8n + 5) >> 3 is n exactly
+    lea rax, [rsi*8+5]
+    shr rax, 3
+    mov rax, [rdi+rax*8]
+    ret
+END ok_shr_exact
+
+FN bad_shr_cong                 # (12n + 5) >> 3 for even n: the remainder is known, but the quotient is 3n/2, not n
+    test rsi, 1
+    jne 1f
+    lea rax, [rsi+rsi*2]
+    lea rax, [rax*4+5]
+    shr rax, 3
+    movzx eax, byte ptr [rdi+rax]
+1:  ret
+END bad_shr_cong
+
 FN ok_scan32                    # the highest set bit of 32: 0..31
     test esi, esi
     jz 1f

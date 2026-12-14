@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::contract::Contract;
+use crate::contract::{Callees, Contract};
 use crate::domain::*;
 use crate::elf::Image;
 use crate::sse_table::COMPARES;
@@ -154,7 +154,7 @@ pub struct Ctx<'a> {
     pub split: Cell<bool>,
     pub frame: Int,
     pub regions: Vec<(Sym, (Aff, bool))>,
-    pub callees: &'a HashMap<u64, Rc<Contract>>,
+    pub callees: &'a Callees<'a>,
     pub image: Rc<Image>,
     /// region -> index of its section in the image
     pub data: Vec<(Sym, usize)>,
@@ -169,7 +169,7 @@ pub struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(contract: Rc<Contract>, callees: &'a HashMap<u64, Rc<Contract>>, image: Rc<Image>, bounds: Vec<(u64, u64)>) -> Res<Ctx<'a>> {
+    pub fn new(contract: Rc<Contract>, callees: &'a Callees<'a>, image: Rc<Image>, bounds: Vec<(u64, u64)>) -> Res<Ctx<'a>> {
         let mut regions: Vec<(Sym, (Aff, bool))> = Vec::new();
         for (r, v) in &contract.own_regions {
             set(&mut regions, sym(r), v.clone());
@@ -687,7 +687,7 @@ fn ea(st: &State, m: &Op, cx: &Ctx) -> Val {
     };
     let fixed = matches!(base, Base::None | Base::Rip);
     if fixed && idx.is_none() && disp >= 0 {
-        if let Some(t) = cx.callees.get(&(disp as u64)).and_then(|c| c.fntype.as_ref()) {
+        if let Some(t) = cx.callees.get(&(disp as u64)).and_then(|c| c.fntype.clone()) {
             // the address of a typed function
             return Val { reg: Some(sym(&format!("*{}", t))), iv: exact(Aff::num(0)) };
         }
@@ -1696,7 +1696,7 @@ fn indirect_callee(st: &mut State, cx: &Ctx, ins: &Insn) -> Res<Rc<Contract>> {
 /// A jump to another function's entry: it returns to our caller, so it is checked as a call
 /// followed by ret. The callee's frame takes the place of ours, so no pointer into ours may go along.
 fn tail_call(ins: &Insn, st: &mut State, cx: &Ctx, callee: Option<Rc<Contract>>) -> Res<()> {
-    let callee = callee.or_else(|| ins.target.and_then(|t| if t >= 0 { cx.callees.get(&(t as u64)).cloned() } else { None }));
+    let callee = callee.or_else(|| ins.target.and_then(|t| if t >= 0 { cx.callees.get(&(t as u64)) } else { None }));
     let callee = match callee {
         None => return Err("jump out of the function to a target without a contract".into()),
         Some(c) => c,
@@ -1714,7 +1714,7 @@ fn tail_call(ins: &Insn, st: &mut State, cx: &Ctx, callee: Option<Rc<Contract>>)
 fn do_call(ins: &Insn, st: &mut State, cx: &Ctx, callee: Option<Rc<Contract>>) -> Res<()> {
     let callee = callee.or_else(|| {
         if ins.mnem == "call" {
-            ins.target.and_then(|t| if t >= 0 { cx.callees.get(&(t as u64)).cloned() } else { None })
+            ins.target.and_then(|t| if t >= 0 { cx.callees.get(&(t as u64)) } else { None })
         } else {
             None
         }
@@ -2247,6 +2247,62 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
                 set_reg(&mut st, cx, RDI, v)?;
             }
             set_reg(&mut st, cx, RCX, zero())?;
+        }
+        "cmps" | "scas" => {
+            // With repe or repne: at most rcx elements are read, as one access; how many is not
+            // followed, so afterwards rcx is some number up to what it was and the pointers have
+            // moved by some such count.
+            let n = st.regs[RCX as usize].clone();
+            if !unsigned_ok(&n, 8, &env) {
+                return Err(format!("{} with a count that is not known to be a number in range", m));
+            }
+            let size = n.iv.hi.as_ref().map(|h| h.scale(w as Int));
+            let ptrs: &[u8] = if m == "cmps" { &[RSI, RDI] } else { &[RDI] };
+            if const_of(&n) != Some(0) {
+                for r in ptrs {
+                    let p = &st.regs[*r as usize];
+                    let hi = match (&size, &p.iv.hi) {
+                        (Some(sz), Some(h)) => Some(h.add(sz).addc(-(w as Int))),
+                        _ => None,
+                    };
+                    let a = Val { reg: p.reg, iv: iv(p.iv.lo.clone(), hi, 1, None) };
+                    load(&st, cx, &a, w as Int)?;
+                }
+            }
+            let done = Val { reg: None, iv: iv(Some(Aff::num(0)), n.iv.hi.clone(), 1, None) };
+            let step = vscale(&done, w as Int);
+            for r in ptrs {
+                let v = vadd(&st.regs[*r as usize], &step);
+                set_reg(&mut st, cx, *r, v)?;
+            }
+            set_reg(&mut st, cx, RCX, done)?;
+            st.flags = None;
+        }
+        "cmps1" | "scas1" => {
+            // one element is compared: read, and the pointers move on
+            for o in ops.iter() {
+                read(&mut st, cx, o)?;
+            }
+            let ptrs: &[u8] = if m == "cmps1" { &[RSI, RDI] } else { &[RDI] };
+            for r in ptrs {
+                let v = vadd(&st.regs[*r as usize], &vconst(w as Int));
+                set_reg(&mut st, cx, *r, v)?;
+            }
+            st.flags = None;
+        }
+        "stos1" | "movs1" | "lods" => {
+            // one element, then the pointers move on by its size
+            let v = read(&mut st, cx, &ops[1])?;
+            write(&mut st, cx, &ops[0], &v, w)?; // (a word moved whole keeps what it is: a pointer, say)
+            let moved: &[u8] = match m {
+                "stos1" => &[RDI],
+                "movs1" => &[RDI, RSI],
+                _ => &[RSI],
+            };
+            for r in moved {
+                let v = vadd(&st.regs[*r as usize], &vconst(w as Int));
+                set_reg(&mut st, cx, *r, v)?;
+            }
         }
         "cmpxchg" => {
             // The operand takes the register's value if it equals rax's, else rax takes the
