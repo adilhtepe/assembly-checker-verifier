@@ -383,6 +383,13 @@ M = [
  ('sse.py', "    _avx(2, _op + 2, _m, 'mxm', 1, w=_w)", "    _avx(2, _op + 2, _m, 'mxm', 1, (8, 'x', 'x'), (16, 'y', 'y'), w=_w)"),
  ('sse.py', "            'vpblendvb'} | FMA | MASKED", "            'vpblendvb'} | FMA"),
  ('sse.py', "(0x8C, 'vpmaskmovd', 0), (0x8C, 'vpmaskmovq', 1)):", "(0x8C, 'vpmaskmovd', 0), (0x8C, 'vpmaskmovq', 1), (0x2C, 'vmaskmovps', 1)):"),
+ ('sse.py', "COMPARES |= {'ptest'} | STRINGS", "COMPARES |= {'ptest'}"),
+ ('sse.py', "    _avx(3, _op, 'v' + _m, 'xxi', 0, l1=None)", "    _avx(3, _op, 'v' + _m, 'xxi', 0)"),
+ ('sse.py', "    _avx(3, _op, 'v' + _m, 'xxi', 0, l1=None)", "    _avx(3, _op, 'v' + _m, 'xxi', 0, (8, 'x', 'x'), l1=None)"),
+ ('sse.py', "    _avx(3, _op, 'v' + _m, 'xxi', 0, l1=None)", "    _avx(3, _op, 'v' + _m, 'xxi', 1, l1=None)"),
+ ('semantics.py', "            write(st, cx, ('r', RCX, 4), Val(None, rng(0, 16)), 4)", '            pass'),
+ ('semantics.py', "            write(st, cx, ('r', RCX, 4), Val(None, rng(0, 16)), 4)", "            write(st, cx, ('r', RCX, 4), Val(None, rng(0, 15)), 4)"),
+ ('semantics.py', "        if m.endswith('stri'):  # pcmpestri", "        if m.endswith('istri'):  # pcmpestri"),
 ]
 from concurrent.futures import ThreadPoolExecutor
 

@@ -285,6 +285,48 @@ class SemanticsFuzzTest(unittest.TestCase):
     def test_x87(self):
         run_native_fuzz(self, random.Random(87), gen_x87_function, 300, 6)
 
+    @unittest.skipUnless('sse4_2' in CPU, 'needs SSE4.2')
+    def test_string_comparisons(self):
+        """pcmpestri, pcmpestrm, pcmpistri and pcmpistrm with every control byte, on strings over a few
+        letters with zeros among them and lengths from -20 to 20: the index or the mask, and the flags."""
+        rnd = random.Random(42)
+        lines, names = ['.intel_syntax noprefix', '.text'], []
+        for mnem in ('pcmpestri', 'pcmpestrm', 'pcmpistri', 'pcmpistrm'):
+            for k in range(256):
+                name = '%s_%d' % (mnem, k)
+                names.append(name)
+                lines += ['.globl %s' % name, '.type %s, @function' % name, '%s:' % name,
+                          'movdqu xmm0, [rdi]', 'movdqu xmm3, [rsi]', 'movdqu xmm1, [rsi]', 'mov eax, edx', 'mov edx, ecx', 'xor ecx, ecx',
+                          '%s %s, %s, %d' % (mnem, 'xmm3' if mnem[-1] == 'm' else 'xmm0', rnd.choice(['xmm1', 'xmmword ptr [rsi]']), k),
+                          'setb r8b', 'sete r9b', 'sets r10b', 'seto r11b', 'movzx r8d, r8b', 'movzx r9d, r9b', 'movzx r10d, r10b',
+                          'movzx r11d, r11b', 'movq rax, xmm0', 'pextrq rdx, xmm0, 1', 'lea rax, [rax+rdx*2]', 'lea rax, [rax+rcx*8]',
+                          'lea rax, [rax+r8*2]', 'lea rax, [rax+r9*4]', 'lea rax, [rax+r10*8]', 'lea r11, [r11+r11*4]',
+                          'lea rax, [rax+r11*8]', 'ret', '.size %s, .-%s' % (name, name)]
+        src, lib = os.path.join(_dir.name, 'str42.s'), os.path.join(_dir.name, 'str42.so')
+        with open(src, 'w') as f:
+            f.write('\n'.join(lines) + '\n')
+        subprocess.run(['gcc', '-shared', '-nostdlib', '-Wl,-z,noexecstack', '-o', lib, src], check=True)
+        funcs, native = load_elf(lib), ctypes.CDLL(lib)
+        by_addr = {f.addr: f for f in funcs.values()}
+        for name in names:
+            fn = getattr(native, name)
+            fn.restype, fn.argtypes = ctypes.c_uint64, [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64]
+            for _ in range(6):
+                alphabet = rnd.choice([b'ab', b'abc\0', b'az\x80\xff\0', bytes(range(256)), b'a'])
+                a, b = (bytes(rnd.choice(alphabet) for _ in range(16)) for _ in 'ab')
+                if rnd.random() < 0.4:  # the first somewhere in the second
+                    at, n = rnd.randrange(16), rnd.randrange(1, 8)
+                    b = (b[:at] + a[:n] + b[at + n:])[:16]
+                la, lb = (rnd.choice([rnd.randint(-20, 20), rnd.randint(0, 16), 16, 8, -(1 << 31), (1 << 31) - 1]) for _ in 'ab')
+                cpu, mem = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem()
+                mem.add(0x10000, a, False)
+                mem.add(0x20000, b, False)
+                mem.add(0x7fff0000, SENTINEL.to_bytes(8, 'little'), True)
+                cpu.r[RSP], cpu.r[REGS.index('rdi')], cpu.r[REGS.index('rsi')] = 0x7fff0000, 0x10000, 0x20000
+                cpu.r[REGS.index('rdx')], cpu.r[REGS.index('rcx')] = la & M64, lb & M64
+                run_concrete(by_addr, funcs[name].addr, cpu, mem)
+                self.assertEqual(cpu.r[0], fn(a, b, la, lb), '%s(%r, %r, %d, %d)' % (name, a, b, la, lb))
+
 
 def run_native_fuzz(test, rnd, gen, functions, runs):
     lines, specs = ['.intel_syntax noprefix', '.text'], {}
@@ -527,7 +569,8 @@ def gen_avx(rnd, avx2):
             esc = {1: [0x0F], 2: [0x0F, 0x38], 3: [0x0F, 0x3A]}[mp]
             imm = [rnd.randrange(256)] if form in ('xxi', 'ri', 'xri') else []
             line = '.byte ' + ','.join('0x%02x' % b for b in [int(pfx, 16)] + ([0x48] if w else []) + esc + [op] + modrm + imm)
-            return [line] + (['setb r10b', 'sete r11b'] if form == 'cmp' else [])
+            return [line] + (['setb r10b', 'sete r11b'] if form == 'cmp' else
+                             ['setb r10b', 'sete r11b', 'sets al', 'seto dl'] if 'str' in m else [])
         if form == 'xx0':
             continue  # (not a VEX form)
         if form == 'z':
@@ -554,6 +597,8 @@ def gen_avx(rnd, avx2):
         line = vex_bytes(rnd, mp, pfx, op, w, L, nds, x(), None if mem else x(), imm)
         if form == 'cmp':
             return [line, 'setb r10b', 'sete r11b']
+        if 'str' in m:  # the string comparisons: every flag they set
+            return [line, 'setb r10b', 'sete r11b', 'sets al', 'seto dl']
         return [line] + (['vmovups ymm2, [rsp-88]'] if form in ('mxi', 'mxm') and mem else [])
 
 

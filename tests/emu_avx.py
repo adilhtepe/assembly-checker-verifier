@@ -180,6 +180,35 @@ def execute(ins, c, read_rm, write_rm, mem_read, mem_write, ea):
         a, b = {'b': 1, 'w': 2, 'd': 4}[m[7]], {'w': 2, 'd': 4, 'q': 8}[m[8]]
         src = full(ops[1], nb // b * a)
         setv(d, J([sx(x, a) if m[5] == 's' else x for x in L(src, a, nb // b)], b))
+    elif m in ('vpcmpestrm', 'vpcmpestri', 'vpcmpistrm', 'vpcmpistri'):
+        k = ops[2][1] & 0xFF
+        n = 8 if k & 1 else 16
+        e = 16 // n
+        val = (lambda x: sx(x, e)) if k & 2 else (lambda x: x)
+        a, b = [val(x) for x in L(c.x[d[1]], e, n)], [val(x) for x in L(full(ops[1]), e, n)]
+        if m[5] == 'e':  # explicit lengths: the sizes of eax and edx, at most all of it
+            la, lb = (min(abs(sx(c.r[r] & 0xFFFFFFFF, 4)), n) for r in (0, 2))
+        else:  # implicit: up to the first zero
+            la, lb = (next((i for i, x in enumerate(v) if x == 0), n) for v in (a, b))
+        agg, res = k >> 2 & 3, 0
+        for j in range(n):
+            if agg == 0:  # equal any
+                bit = j < lb and any(b[j] == a[i] for i in range(la))
+            elif agg == 1:  # ranges
+                bit = j < lb and any(a[i] <= b[j] <= a[i + 1] for i in range(0, la - 1, 2))
+            elif agg == 2:  # equal each
+                bit = a[j] == b[j] if j < la and j < lb else j >= la and j >= lb
+            else:  # equal ordered: the first operand found at j of the second
+                bit = all(i >= la or (j + i < lb and a[i] == b[j + i]) for i in range(n - j))
+            res |= bit << j
+        if k & 0x10:
+            res ^= ((1 << lb) - 1) if k & 0x20 else ((1 << n) - 1)
+        if m[-1] == 'i':
+            c.r[1] = n if res == 0 else res.bit_length() - 1 if k & 0x40 else (res & -res).bit_length() - 1
+        else:
+            c.x[0] = J([(1 << (8 * e)) - 1 if res >> j & 1 else 0 for j in range(n)], e) if k & 0x40 else res
+            c.xh[0] = 0
+        c.cf, c.zf, c.sf, c.of, c.pf = res != 0, lb < n, la < n, bool(res & 1), False
     elif m == 'vptest':
         a, b = full(ops[0]), full(ops[1])
         c.zf, c.cf, c.sf, c.of, c.pf = a & b == 0, b & ~a == 0, False, False, False

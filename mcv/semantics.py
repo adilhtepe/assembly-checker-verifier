@@ -1556,6 +1556,8 @@ def sse_step(ins, st, cx):
             load(st, cx, ea(st, o, cx), o[5])
     if m in SSE_COMPARES:
         st.flags = None
+        if m.endswith('stri'):  # pcmpestri, pcmpistri: an index into 16 bytes, or 16
+            write(st, cx, ('r', RCX, 4), Val(None, rng(0, 16)), 4)
     elif dst[0] == 'm':
         store(st, cx, ea(st, dst, cx), dst[5], TOP)
     elif dst[0] == 'r':

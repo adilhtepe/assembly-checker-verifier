@@ -229,6 +229,11 @@ for _k, _order in enumerate(('132', '213', '231')):
             _avx(2, 0x90 + 16 * _k + _o, _m + _order + 'p' + 'sd'[_w], w=_w)
             if _o >= 8:
                 _avx(2, 0x91 + 16 * _k + _o, _m + _order + 's' + 'sd'[_w], l0=(4 << _w, 'x', 'x'), l1=None, w=_w)
+# SSE4.2 string comparisons: flags and an index in ecx (0 to 16) or a mask in xmm0. With a memory operand
+# all 16 bytes are read, whatever the lengths say.
+STRINGS = {'pcmpestrm', 'pcmpestri', 'pcmpistrm', 'pcmpistri'}
+for _op, _m in zip(range(0x60, 0x64), ('pcmpestrm', 'pcmpestri', 'pcmpistrm', 'pcmpistri')):
+    _avx(3, _op, 'v' + _m, 'xxi', 0, l1=None)
 # Masked moves: the elements whose mask (vvvv) has its top bit set are read or written, the others are not
 # touched. The mask is not tracked: the access is checked as all of its 16 or 32 bytes.
 for _op, _m, _w in ((0x2C, 'vmaskmovps', 0), (0x2D, 'vmaskmovpd', 0), (0x8C, 'vpmaskmovd', 0), (0x8C, 'vpmaskmovq', 1)):
@@ -247,6 +252,6 @@ VEX_ONLY = {'vzeroupper', 'vbroadcastss', 'vbroadcastsd', 'vbroadcastf128', 'vbr
             'vpblendvb'} | FMA | MASKED
 LEGACY = {k: e for k, e in AVX.items() if e[1] == 'xx0' or e[0] not in VEX_ONLY and e[3] is not None}
 LEGACY_MNEMONICS = {e[0][1:] for e in LEGACY.values()}
-COMPARES |= {'ptest'}
+COMPARES |= {'ptest'} | STRINGS
 COMPARES |= {'v' + m for m in COMPARES}
 VEX_MNEMONICS = {'v' + m for m in MNEMONICS} | {e[0] for e in AVX.values()} | {'vzeroall'}

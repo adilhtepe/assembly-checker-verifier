@@ -89,7 +89,7 @@ state satisfying the contract:
    call followed by `ret`, and may not pass on a pointer into the frame it
    leaves.
 4. **Only allowed instructions execute.** Anything outside the decoded subset
-   (integer instructions with BMI1/BMI2, x87, SSE up to SSE4.1, AVX/AVX2 and FMA; not MMX, AVX-512,
+   (integer instructions with BMI1/BMI2, x87, SSE up to SSE4.2, AVX/AVX2 and FMA; not MMX, AVX-512,
    `syscall`, segment overrides, …) is rejected.
 5. Optionally, the return value lies in a declared range.
 
@@ -278,8 +278,11 @@ the flags (`pdep`, `pext`, `mulx`, the three shifts, `rorx`) leave what is
 known from an earlier comparison. `movbe` is a move of unknown bytes and
 `crc32` gives 32 unknown bits. A masked move (`vmaskmovps`, `vmaskmovpd`,
 `vpmaskmovd`, `vpmaskmovq`) is checked as an access to all of its 16 or 32
-bytes, since the mask is the content of a vector register. Gathers, the string
-comparisons of SSE4.2 and AVX-512 are not decoded. Vector loops count
+bytes, since the mask is the content of a vector register. The string
+comparisons of SSE4.2 (`pcmpestri`, `pcmpestrm`, `pcmpistri`, `pcmpistrm`) read
+all 16 bytes of a memory operand, leave an index of at most 16 in `ecx` and
+flags that are not modelled. Gathers and AVX-512 are not decoded: a gather
+reads where a vector register says, which is not tracked. Vector loops count
 in quotients: within a block, a register shifted right by `k` from a known
 non-negative `e` and scaled back by `2**j >= 2**k` is `2**(j-k) * (e - e mod
 2**k)`, exactly, and a right shift of a non-negative `e` whose remainder modulo
@@ -354,7 +357,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 122 tests in about half an hour
+`python3 -m unittest discover -s tests` runs 123 tests in about half an hour
 (five of them compare the Python verifier with the Rust one, and are skipped
 where `cargo` is not installed):
 
@@ -524,14 +527,17 @@ where `cargo` is not installed):
   outcome does not depend on the bytes after them, that those are not written, and that only a store
   changes its operand. The sizes are also measured directly, with and without `REX.W`. 300 random functions that move values between the general registers, the red
   zone and the register stack are run that way, natively, and abstractly in lockstep.
-  `tests/programs/avx.s` adds 48 functions for AVX, AVX2 and SSE4.1: 32 bytes read or
+  `tests/programs/avx.s` adds 58 functions for AVX, AVX2, SSE4.1 and SSE4.2: 32 bytes read or
   written where 16 would fit, the three-operand forms, scalars, broadcasts,
   widening moves and shift counts (whose memory operand does not grow with the
   register), a conversion that reads 32 bytes into an XMM register, the 32
   sign bits of a YMM register taken for 16, flags after `vptest`, a general
   register read back from a vector one, a loop over 32-byte blocks checked for
-  16, a YMM register spilled over the return address, and masked loads and stores
-  whose 16 or 32 bytes are or are not all there. `tests/programs/jt.s` adds
+  16, a YMM register spilled over the return address, masked loads and stores
+  whose 16 or 32 bytes are or are not all there, and string comparisons: their 16
+  bytes, the index used with 17 slots and with 16, a branch on their flags. The
+  emulator's string comparisons are compared with the processor's for every
+  control byte. `tests/programs/jt.s` adds
   pairs: tables of offsets and of addresses, against an index not checked, one
   checked against one too many, a target in another function, a table in
   writable memory, a `bt` taken for the comparison before it, and a zero AND of
@@ -550,7 +556,7 @@ where `cargo` is not installed):
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
 least one test fail (the comparison with the Rust verifier is left out of
-these runs: the Python tests alone must catch each). All 374 on the list do; a weekly GitHub Actions run
+these runs: the Python tests alone must catch each). All 381 on the list do; a weekly GitHub Actions run
 (`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
@@ -643,7 +649,7 @@ function certified.
 ## Limits
 
 - **Instruction subset.** Integer code with BMI1/BMI2, `movbe` and `crc32`,
-  SSE up to SSE4.1, AVX/AVX2 and FMA, which is what `-march=x86-64-v3` asks
+  SSE up to SSE4.2, AVX/AVX2 and FMA, which is what `-march=x86-64-v3` asks
   for, and x87, which the compilers use for `long double`; no MMX, no AVX-512 (so not `-march=native` on a processor that has it).
   x87 is accepted as SSE is: the register stack, its control and status words are not tracked, so a value
   that passes through it is unknown afterwards. What is checked is the memory each instruction reads or

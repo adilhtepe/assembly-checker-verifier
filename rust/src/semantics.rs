@@ -2488,6 +2488,10 @@ fn sse_step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
     }
     if compare {
         st.flags = None;
+        if m.ends_with("stri") {
+            // pcmpestri, pcmpistri: an index into 16 bytes, or 16
+            write(&mut st, cx, &Op::R { i: RCX, s: 4 }, &Val { reg: None, iv: rng(0, 16) }, 4)?;
+        }
     } else if let Op::M { size, .. } = dst {
         let a = ea(&st, &dst, cx);
         store(&mut st, cx, &a, size as Int, &top())?;

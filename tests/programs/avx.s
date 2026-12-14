@@ -351,4 +351,76 @@ FN bad_maskstore_slot           # the store covers the slot the index is read ba
     mov rax, [rdi+rax*8]
     ret
 END bad_maskstore_slot
+# SSE4.2 string comparisons: 16 bytes of memory whatever the strings hold, an index of at most 16
+# in ecx, and flags of their own.
+FN ok_stri                      # no match: 16
+    pxor xmm0, xmm0
+    pcmpistri xmm0, [rdi], 0
+    mov rax, [rsi+rcx*8]
+    ret
+END ok_stri
+
+FN bad_stri                     # sixteen slots: 0 to 15
+    pxor xmm0, xmm0
+    pcmpistri xmm0, [rdi], 0
+    mov rax, [rsi+rcx*8]
+    ret
+END bad_stri
+
+FN bad_stri_mem                 # all 16 bytes are read, though the string may end before
+    pcmpistri xmm0, [rdi+8], 0
+    ret
+END bad_stri_mem
+
+FN ok_strm
+    pcmpestrm xmm0, [rdi], 0x40
+    ret
+END ok_strm
+
+FN bad_strm
+    pcmpistrm xmm0, [rdi+1], 0x40
+    ret
+END bad_strm
+
+FN bad_estri                    # ecx is no longer 0
+    pxor xmm0, xmm0
+    xor eax, eax
+    xor edx, edx
+    xor ecx, ecx
+    pcmpestri xmm0, xmm0, 0
+    mov rax, [rsi+rcx*8]
+    ret
+END bad_estri
+
+FN ok_vstri
+    vpxor xmm0, xmm0, xmm0
+    vpcmpistri xmm0, [rdi], 0
+    mov rax, [rsi+rcx*8]
+    ret
+END ok_vstri
+
+FN bad_vstri
+    vpxor xmm0, xmm0, xmm0
+    vpcmpistri xmm0, [rdi], 0
+    mov rax, [rsi+rcx*8+8]
+    ret
+END bad_vstri
+
+FN bad_stri_flags               # the branch tests the strings, not the index
+    pcmpeqd xmm0, xmm0
+    cmp rdx, 8
+    pcmpistri xmm0, xmm0, 8
+    jae 1f
+    mov rax, [rsi+rdx*8]
+1:  ret
+END bad_stri_flags
+
+FN bad_strm_flags
+    pcmpeqd xmm0, xmm0
+    cmp rdx, 8
+    vpcmpestrm xmm0, xmm0, 8
+    jae 1f
+    mov rax, [rsi+rdx*8]
+1:  ret
+END bad_strm_flags
 .section .note.GNU-stack,"",@progbits

@@ -145,12 +145,15 @@ def execute(ins, c, mem):
     if m in LEGACY_MNEMONICS:  # the VEX form with the destination as the first source; the high half stays
         d = ops[0]
         high = c.xh[d[1]] if d[0] == 'x' else None
+        high0 = c.xh[0]  # (pcmpestrm and pcmpistrm write xmm0)
         v = Insn()
         v.addr, v.size, v.w, v.cc, v.target, v.mnem = ins.addr, ins.size, ins.w, None, None, 'v' + m
         v.ops = ops[:1] + ops if LEGACY_NDS[m] else ops  # (blends by xmm0 name it last, as the VEX form does)
         emu_avx.execute(v, c, get, put, mem.read, lambda a, n, v: mem.write(a, n, v), ea)
         if high is not None:
             c.xh[d[1]] = high
+        if m in ('pcmpestrm', 'pcmpistrm'):
+            c.xh[0] = high0
         return nxt
     if m in ('nop', 'endbr64'):
         pass

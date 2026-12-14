@@ -46,5 +46,15 @@
  "ok_maskstore":    {"args": {"rdi": {"ptr": 32, "write": true}}},
  "bad_maskstore":   {"args": {"rdi": {"ptr": 32, "write": true}}},
  "bad_maskstore_ro": {"args": {"rdi": {"ptr": 16}}},
- "bad_maskstore_slot": {"args": {"rdi": {"ptr": 64}}}
+ "bad_maskstore_slot": {"args": {"rdi": {"ptr": 64}}},
+ "ok_stri": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 136}, "rdx": {"int": [0, 1000]}}},
+ "bad_stri": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 128}, "rdx": {"int": [0, 1000]}}},
+ "bad_stri_mem": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 136}, "rdx": {"int": [0, 1000]}}},
+ "ok_strm": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 136}, "rdx": {"int": [0, 1000]}}},
+ "bad_strm": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 136}, "rdx": {"int": [0, 1000]}}},
+ "bad_estri": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 128}, "rdx": {"int": [0, 1000]}}},
+ "ok_vstri": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 136}, "rdx": {"int": [0, 1000]}}},
+ "bad_vstri": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 136}, "rdx": {"int": [0, 1000]}}},
+ "bad_stri_flags": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 64}, "rdx": {"int": [0, 1000]}}},
+ "bad_strm_flags": {"args": {"rdi": {"ptr": 16}, "rsi": {"ptr": 64}, "rdx": {"int": [0, 1000]}}}
 }}

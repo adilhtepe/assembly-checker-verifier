@@ -1737,13 +1737,14 @@ class AvxTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 48)
+        self.assertEqual(len(results), 58)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
             else:
                 self.assertIsNotNone(why, '%s was accepted' % name)
-        for name, text in (('bad_maskload', 'vmaskmovps'), ('bad_maskstore', 'vmaskmovpd'), ('bad_maskstore_ro', 'read-only'),
+        for name, text in (('bad_stri_mem', 'pcmpistri'), ('bad_strm', 'pcmpistrm'), ('bad_stri', 'outside region'),
+                           ('bad_maskload', 'vmaskmovps'), ('bad_maskstore', 'vmaskmovpd'), ('bad_maskstore_ro', 'read-only'),
                            ('bad_load32', 'vmovdqu'), ('bad_store32', 'vmovups'), ('bad_test', 'outside region'),
                            ('bad_spill', 'outside the frame'), ('bad_store_ro', 'read-only'),
                            ('bad_mask32', 'outside region'), ('bad_narrow', 'vcvtpd2ps')):
@@ -1844,7 +1845,10 @@ class BitsTest(PairTest):
                      'f0 d9 00', 'f0 d9 18', '2e d9 00', 'd9', 'db 2c', 'f3 9b', '66 d9 e8',
                      # masked moves between registers, with W where it selects nothing, without VEX
                      'c4 e2 75 2c c1', 'c4 e2 75 2e c1', 'c4 e2 7d 8e c1', 'c4 e2 f5 2c 07', 'c4 e2 f5 2f 07',
-                     '66 0f 38 2c 07', '66 0f 38 2e 07', '66 0f 38 8c 07', '66 48 0f 38 8e 07'):   # a scalar FMA with L; no such FMA                                   # 0F BA /0; a missing bit number
+                     '66 0f 38 2c 07', '66 0f 38 2e 07', '66 0f 38 8c 07', '66 48 0f 38 8e 07',
+                     # string comparisons with L, with vvvv, with REX.W (64-bit lengths), without their prefix
+                     'c4 e3 7d 63 c1 00', 'c4 e3 71 63 c1 00', '66 48 0f 3a 61 c1 00', 'c4 e3 f9 61 c1 00', '0f 3a 63 c1 00',
+                     'f3 0f 3a 60 c1 00'):   # a scalar FMA with L; no such FMA                                   # 0F BA /0; a missing bit number
             with self.assertRaises(Unsupported, msg=code):
                 decode(bytes.fromhex(code.replace(' ', '')), 0, 0x1000)
         for code, text in (('48 0f ba 2f 05', 'bts qword[rdi],5'), ('0f ba f0 1f', 'btr eax,31'), ('f3 48 0f bc c1', 'tzcnt rax,rcx'),
@@ -1868,6 +1872,8 @@ class BitsTest(PairTest):
                            ('48 d9 e8', 'fld1'), ('9b', 'fwait'), ('dd 05 10 00 00 00', 'fld qword[rip:1016]'),
                            ('c4 e2 75 2c 07', 'vmaskmovps ymm0,ymm1,ymmword[rdi]'), ('c4 e2 f1 8e 07', 'vpmaskmovq xmmword[rdi],xmm1,xmm0'),
                            ('c4 e2 6d 2f 0f', 'vmaskmovpd ymmword[rdi],ymm2,ymm1'), ('c4 e2 71 8c 07', 'vpmaskmovd xmm0,xmm1,xmmword[rdi]'),
+                           ('66 0f 3a 63 c1 0c', 'pcmpistri xmm0,xmm1,12'), ('66 44 0f 3a 60 07 40', 'pcmpestrm xmm8,xmmword[rdi],64'),
+                           ('c4 e3 79 61 ca 01', 'vpcmpestri xmm1,xmm2,1'), ('c4 e3 79 62 07 00', 'vpcmpistrm xmm0,xmmword[rdi],0'),
                            ('66 0f 38 10 c1', 'pblendvb xmm0,xmm1,xmm0'), ('66 44 0f 38 14 07', 'blendvps xmm8,xmmword[rdi],xmm0'),
                            ('66 0f 38 15 ca', 'blendvpd xmm1,xmm2,xmm0')):   # the blends that select by xmm0
             self.assertEqual(fmt(decode(bytes.fromhex(code.replace(' ', '')), 0, 0x1000)), text)
