@@ -54,7 +54,19 @@ def execute(ins, c, read_rm, write_rm, mem_read, mem_write, ea):
         """f applied to the 128-bit halves of the operands."""
         return J([f(*[(v >> (128 * i)) & M128 for v in vs]) for i in range(2 if wide else 1)], 16)
 
-    if m == 'vzeroupper':
+    if m in ('vmaskmovps', 'vmaskmovpd', 'vpmaskmovd', 'vpmaskmovq'):
+        # element by element: one whose mask has its top bit clear is not read or written (it may not be there)
+        n = 8 if m[-1] in 'dq' and m != 'vpmaskmovd' else 4
+        mem = ops[0] if ops[0][0] == 'm' else ops[2]
+        mask = L(full(ops[1]), n, (32 if ops[1][0] == 'y' else 16) // n)
+        sel = [i for i, k in enumerate(mask) if k >> (8 * n - 1)]
+        if ops[0][0] == 'm':
+            src = L(full(ops[2]), n, len(mask))
+            for i in sel:
+                mem_write(ea(mem) + n * i, n, src[i])
+        else:
+            setv(d, sum(mem_read(ea(mem) + n * i, n) << (8 * n * i) for i in sel))
+    elif m == 'vzeroupper':
         c.xh = [0] * 16
     elif m == 'vzeroall':
         c.x, c.xh = [0] * 16, [0] * 16

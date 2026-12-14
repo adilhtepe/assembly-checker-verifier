@@ -48,5 +48,10 @@
  "ok_notadd": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
  "bad_notadd": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
  "ok_bytemask": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
- "bad_bytemask": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}}
+ "bad_bytemask": {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}, "rdx": {"int": [0, 1000000000]}}},
+ "ok_setbyte": {"args": {"rdi": {"ptr": 16}, "rsi": {"int": [-5, 5]}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_setbyte_other": {"args": {"rdi": {"ptr": 16}, "rsi": {"int": [-5, 5]}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_setbyte_changed": {"args": {"rdi": {"ptr": 16}, "rsi": {"int": [-5, 5]}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_setbyte_word": {"args": {"rdi": {"ptr": 16}, "rsi": {"int": [-5, 5]}, "rdx": {"int": [0, 1000000000]}}},
+ "bad_setbyte_high": {"args": {"rdi": {"ptr": 16}, "rsi": {"int": [-5, 5]}, "rdx": {"int": [0, 1000000000]}}}
 }}

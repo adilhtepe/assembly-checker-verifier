@@ -17,7 +17,7 @@ from .domain import (loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
                      derived, dsym, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
                      lo_ge, hi_le, typed, meet_reg)
-from .x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI
+from .x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, X87_MNEMONICS
 from .sse import MNEMONICS as _SSE, VEX_MNEMONICS, LEGACY_MNEMONICS, COMPARES as SSE_COMPARES
 
 SSE = _SSE | VEX_MNEMONICS | LEGACY_MNEMONICS
@@ -1204,6 +1204,8 @@ def step(ins, st, cx):
         s = ops[1][5] if ops[1][0] == 'm' else ops[1][2]
         src = ea(st, ops[1], cx) if ops[1][0] == 'm' else None
         v = read(st, cx, ops[1])
+        if ops[1][0] == 'r' and s == 1 and ops[1][1] in st.bools:
+            v = Val(None, rng(0, 1))  # (the byte a setcc wrote, the register unchanged since, whatever is above it)
         write(st, cx, ops[0], fit(v, s, env) if m == 'movzx' else sext(v, s, env), w)
         if ops[0][0] == 'r' and ops[1][0] == 'm' and w == 8:
             note_entry(st, cx, ops[0][1], src, s, m != 'movzx')
@@ -1508,8 +1510,32 @@ def step(ins, st, cx):
         return nxt
     if m in SSE:
         return sse_step(ins, st, cx)
+    if m in X87_MNEMONICS:
+        return x87_step(ins, st, cx)
     cx.fail('instruction not allowed by the policy: %s' % m)
     return []
+
+
+X87_STORES = {'fst', 'fstp', 'fist', 'fistp', 'fisttp', 'fbstp', 'fnstcw', 'fnstsw', 'fnstenv', 'fnsave'}
+X87_FLAGS = {'fcomi', 'fcomip', 'fucomi', 'fucomip'}
+
+
+def x87_step(ins, st, cx):
+    """An x87 instruction. The register stack, its control and status words are not tracked: what is
+    checked is the memory operand, at its size, read or written; fnstsw ax leaves 16 unknown bits; the
+    comparisons that set the flags leave them not modelled. (With an exception unmasked by fldcw, fldenv
+    or frstor an instruction may fault: a crash, like ud2, not an unsafe access.)"""
+    m = ins.mnem
+    for o in ins.ops:
+        if o[0] == 'm' and m in X87_STORES:
+            store(st, cx, ea(st, o, cx), o[5], TOP)
+        elif o[0] == 'm':
+            load(st, cx, ea(st, o, cx), o[5])
+        elif o[0] == 'r':  # fnstsw ax
+            write(st, cx, o, Val(None, rng(0, 0xFFFF)), 2)
+    if m in X87_FLAGS:
+        st.flags = None
+    return [(None, st)]
 
 
 MASKS = {'movmskps': 15, 'movmskpd': 3, 'pmovmskb': 0xFFFF}

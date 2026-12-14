@@ -280,34 +280,144 @@ class SemanticsFuzzTest(unittest.TestCase):
     RUNS = 8
 
     def test_native_emulator_and_abstraction_agree(self):
-        rnd = random.Random(2024)
-        lines, specs = ['.intel_syntax noprefix', '.text'], {}
-        for i in range(self.FUNCTIONS):
-            name = 'f%d' % i
-            body, specs[name] = gen_function(rnd, name)
-            lines += body
-        src, lib = os.path.join(_dir.name, 'fuzz.s'), os.path.join(_dir.name, 'fuzz.so')
-        with open(src, 'w') as f:
-            f.write('\n'.join(lines) + '\n')
-        subprocess.run(['gcc', '-shared', '-nostdlib', '-Wl,-z,noexecstack', '-o', lib, src], check=True)
-        funcs = load_elf(lib)
-        native = ctypes.CDLL(lib)
-        by_addr = {f.addr: f for f in funcs.values()}
-        steps = [0]
-        for name, spec in specs.items():
-            contract = Contract(name, spec)
-            fn = getattr(native, name)
-            fn.restype, fn.argtypes = ctypes.c_uint64, [ctypes.c_uint64] * 4
-            for _ in range(self.RUNS):
-                args = [pick(rnd, contract.ints.get(a), contract.narrow.get(a)) for a in ARGS]
-                cpu, mem = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem()
-                for a, v in zip(ARGS, args):
-                    cpu.r[REGS.index(a)] = v
-                mem.add(0x7fff0000, SENTINEL.to_bytes(8, 'little'), True)
-                cpu.r[RSP] = 0x7fff0000
-                steps[0] = 0
-                run_checked(by_addr, {funcs[name].addr: contract}, funcs[name].addr, cpu, mem, steps)
-                self.assertEqual(cpu.r[0], fn(*args), '%s%r: emulator and CPU disagree' % (name, args))
+        run_native_fuzz(self, random.Random(2024), gen_function, self.FUNCTIONS, self.RUNS)
+
+    def test_x87(self):
+        run_native_fuzz(self, random.Random(87), gen_x87_function, 300, 6)
+
+
+def run_native_fuzz(test, rnd, gen, functions, runs):
+    lines, specs = ['.intel_syntax noprefix', '.text'], {}
+    for i in range(functions):
+        name = 'f%d' % i
+        body, specs[name] = gen(rnd, name)
+        lines += body
+    src, lib = os.path.join(_dir.name, 'fuzz%d.s' % functions), os.path.join(_dir.name, 'fuzz%d.so' % functions)
+    with open(src, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    subprocess.run(['gcc', '-shared', '-nostdlib', '-Wl,-z,noexecstack', '-o', lib, src], check=True)
+    funcs = load_elf(lib)
+    native = ctypes.CDLL(lib)
+    by_addr = {f.addr: f for f in funcs.values()}
+    steps = [0]
+    for name, spec in specs.items():
+        contract = Contract(name, spec)
+        fn = getattr(native, name)
+        fn.restype, fn.argtypes = ctypes.c_uint64, [ctypes.c_uint64] * 4
+        for _ in range(runs):
+            args = [pick(rnd, contract.ints.get(a), contract.narrow.get(a)) for a in ARGS]
+            cpu, mem = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem()
+            for a, v in zip(ARGS, args):
+                cpu.r[REGS.index(a)] = v
+            mem.add(0x7fff0000 - 256, bytes(256) + SENTINEL.to_bytes(8, 'little'), True)
+            cpu.r[RSP] = 0x7fff0000
+            steps[0] = 0
+            run_checked(by_addr, {funcs[name].addr: contract}, funcs[name].addr, cpu, mem, steps)
+            test.assertEqual(cpu.r[0], fn(*args), '%s%r: emulator and CPU disagree' % (name, args))
+
+
+X87_CC = ['a', 'ae', 'b', 'be', 'e', 'ne', 'p', 'np']
+X87_CW = [0x37F, 0x77F, 0xB7F, 0xF7F, 0x27F, 0x07F, 0xE7F]  # rounding to nearest, down, up, to zero; 53 and 24 bits
+
+
+def gen_x87_function(rnd, name):
+    """x87 between the general registers and the red zone: values go in and out through memory, the flags
+    and ax take the comparisons, and integer instructions in between show what x87 leaves alone. (Nothing
+    turns the register stack without a push or a pop: fxam would then tell the sign of what an earlier
+    call left in an empty register, which fninit does not clear and the emulator does not know.)"""
+    out = ['.globl %s' % name, '.type %s, @function' % name, '%s:' % name,
+           'mov rax, rdx', 'mov r8, rsi', 'mov r9, rcx', 'mov r10, rdi', 'mov r11, rsi']
+    depth, nlabel, labels = 0, 0, []
+    r64 = lambda: rnd.choice(POOL)
+    r = lambda s: R(rnd, s)
+    ptr = {2: 'word', 4: 'dword', 8: 'qword', 10: 'tbyte'}
+    slot = lambda: rnd.choice([-16, -24, -32, -48, -20, -30])
+
+    def load(s, at):  # what a store left, into a register
+        if s == 10:
+            return ['mov %s, [rsp%d]' % (r64(), at), 'movzx %s, word ptr [rsp%d]' % (r(4), at + 8)]
+        return ['movzx %s, word ptr [rsp%d]' % (r(4), at)] if s == 2 else ['mov %s, %s ptr [rsp%d]' % (r(s), ptr[s], at)]
+
+    for _ in range(rnd.randint(6, 18)):
+        k, at = rnd.random(), slot()
+        if k < 0.22 or depth == 0:  # a value in
+            c = rnd.random()
+            if c < 0.2:
+                out.append(rnd.choice(['fld1', 'fldz', 'fldpi', 'fldl2e', 'fldl2t', 'fldlg2', 'fldln2']))
+            elif c < 0.3 and depth:
+                out.append('fld st(%d)' % rnd.randrange(depth))
+            elif c < 0.4:
+                out += ['mov [rsp%d], %s' % (at, r64()), 'mov [rsp%d], %s' % (at + 8, r64()), 'fld tbyte ptr [rsp%d]' % at]
+            else:
+                s = rnd.choice([2, 4, 8])
+                out += ['mov [rsp%d], %s' % (at, r64()),
+                        '%s %s ptr [rsp%d]' % (rnd.choice(['fild', 'fild', 'fld'] if s > 2 else ['fild']), ptr[s], at)]
+            depth += 1
+        elif k < 0.4:  # arithmetic
+            op = rnd.choice(['add', 'sub', 'subr', 'mul', 'div', 'divr'])
+            c = rnd.random()
+            if c < 0.3 and depth >= 2:
+                out.append('f%sp st(%d), st' % (op, rnd.randrange(1, depth)))
+                depth -= 1
+            elif c < 0.5:
+                i = rnd.randrange(depth)
+                out.append(rnd.choice(['f%s st, st(%d)', 'f%s st(%d), st']) % (op, i))
+            elif c < 0.7:
+                s = rnd.choice([2, 4, 4, 8])
+                out += ['mov [rsp%d], %s' % (at, r64()),
+                        '%s%s %s ptr [rsp%d]' % ('fi' if s == 2 or s == 4 and rnd.random() < 0.5 else 'f', op, ptr[s], at)]
+            else:
+                out.append(rnd.choice(['fchs', 'fabs', 'fsqrt', 'frndint', 'fsin', 'fcos', 'fxch st(%d)' % rnd.randrange(depth),
+                                       'fscale', 'fprem', 'fxtract', 'fnop', 'fwait']))
+                depth += out[-1] == 'fxtract'
+        elif k < 0.55:  # a comparison into the flags, and what reads them
+            i = rnd.randrange(depth)
+            op = rnd.choice(['fcomi', 'fucomi', 'fcomip', 'fucomip'])
+            out.append('%s st, st(%d)' % (op, i))
+            depth -= op.endswith('p')
+            if rnd.random() < 0.5:
+                out.append('set%s %s' % (rnd.choice(X87_CC), reg_name(REGS.index(r64()), 1)))
+            else:
+                nlabel += 1
+                labels.append('.L%s_%d' % (name, nlabel))
+                out += ['j%s %s' % (rnd.choice(X87_CC), labels[-1]), rnd.choice(['inc', 'not', 'neg']) + ' ' + r64()]
+            if depth >= 2 and rnd.random() < 0.4:
+                out.append('fcmov%s st, st(%d)' % (rnd.choice(['b', 'e', 'be', 'u', 'nb', 'ne', 'nbe', 'nu']), rnd.randrange(depth)))
+        elif k < 0.68:  # a comparison into the status word, and the word out
+            out.append(rnd.choice(['fcom st(%d)' % rnd.randrange(depth), 'fucom st(%d)' % rnd.randrange(depth), 'ftst', 'fxam', 'fnclex']))
+            c = rnd.random()
+            if c < 0.5:
+                out.append('fnstsw ax')
+            elif c < 0.8:
+                wide = rnd.random() < 0.4  # (into a slot that holds a register: two of its bytes change)
+                out += ['mov [rsp%d], %s' % (at, r64())] * wide + ['fnstsw word ptr [rsp%d]' % at] + load(8 if wide else 2, at)
+        elif k < 0.86:  # a value out
+            s = rnd.choice([2, 4, 8, 10])
+            op = rnd.choice(['fstp', 'fst'] if s in (4, 8) else ['fstp']) if s == 10 or s > 2 and rnd.random() < 0.4 else \
+                rnd.choice(['fistp', 'fisttp', 'fistp'] + (['fist'] if s < 8 else []))
+            if rnd.random() < 0.08:
+                s, op = 10, 'fbstp'
+            out += ['%s %s ptr [rsp%d]' % (op, ptr[s], at)] + load(s, at)
+            depth -= op not in ('fst', 'fist')
+        elif k < 0.93:  # the flags of an integer comparison, across x87
+            cc = rnd.choice(CCS)
+            out += ['cmp %s, %s' % (r64(), r64()), rnd.choice(['fld1', 'fldz']), rnd.choice(['fchs', 'fsqrt', 'fabs', 'ftst']),
+                    'fstp st(0)', 'set%s %s' % (cc, reg_name(REGS.index(r64()), 1))]
+        else:  # the control word: out, or another rounding or precision in
+            if rnd.random() < 0.4:
+                wide = rnd.random() < 0.4
+                out += ['mov [rsp%d], %s' % (at, r64())] * wide + ['fnstcw word ptr [rsp%d]' % at] + load(4 if wide else 2, at)
+            else:
+                out += ['mov word ptr [rsp%d], %d' % (at, rnd.choice(X87_CW)), 'fldcw word ptr [rsp%d]' % at]
+    out += [lab + ':' for lab in labels]
+    out += ['fninit', 'add rax, rcx', 'xor rax, rdx', 'add rax, rsi', 'xor rax, rdi', 'add rax, r8', 'xor rax, r9',
+            'add rax, r10', 'xor rax, r11', 'ret', '.size %s, .-%s' % (name, name)]
+    spec = {'args': {}}
+    for a in ARGS:
+        rg = rnd.choice(RANGES)
+        if rg is not None:
+            spec['args'][a] = {'int': list(rg)}
+    return out, spec
 
 
 # ------------------------------------------------------------------ AVX: the emulator against qemu
@@ -424,10 +534,10 @@ def gen_avx(rnd, avx2):
             return [m]
         fp = m in ('vbroadcastss', 'vbroadcastsd', 'vbroadcastf128', 'vpermilps', 'vpermilpd', 'vperm2f128',
                    'vblendps', 'vblendpd', 'vinsertf128', 'vextractf128', 'vextractps', 'vinsertps', 'vblendvps',
-                   'vblendvpd', 'vptest', 'vmovddup', 'vmovsldup', 'vmovshdup', 'vlddqu')
+                   'vblendvpd', 'vptest', 'vmovddup', 'vmovsldup', 'vmovshdup', 'vlddqu', 'vmaskmovps', 'vmaskmovpd')
         Ls = [L for L in (0, 1) if (l1 if L else l0) is not None and (avx2 or fp or L == 0)]
         if m in ('vpermps', 'vpermd', 'vpermq', 'vpermpd', 'vpsrlvd', 'vpsrlvq', 'vpsllvd', 'vpsllvq', 'vpsravd',
-                 'vpbroadcastb', 'vpbroadcastw', 'vpbroadcastd', 'vpbroadcastq', 'vpblendd') and not avx2 \
+                 'vpbroadcastb', 'vpbroadcastw', 'vpbroadcastd', 'vpbroadcastq', 'vpblendd', 'vpmaskmovd', 'vpmaskmovq') and not avx2 \
                 or m in FMA and not avx2:
             continue
         if not Ls:
@@ -435,7 +545,7 @@ def gen_avx(rnd, avx2):
         L = rnd.choice(Ls)
         if m in ('vbroadcastss', 'vbroadcastsd') and not avx2:
             mem = True  # (from a register: AVX2)
-        if form == 'xm':
+        if form in ('xm', 'mxm'):
             mem = True
         if form in ('ri', 'xri'):
             g = rnd.choice([0, 8, 9]) if form == 'ri' else rnd.choice([7, 6, 2])
@@ -444,7 +554,7 @@ def gen_avx(rnd, avx2):
         line = vex_bytes(rnd, mp, pfx, op, w, L, nds, x(), None if mem else x(), imm)
         if form == 'cmp':
             return [line, 'setb r10b', 'sete r11b']
-        return [line] + (['vmovups ymm2, [rsp-88]'] if form == 'mxi' and mem else [])
+        return [line] + (['vmovups ymm2, [rsp-88]'] if form in ('mxi', 'mxm') and mem else [])
 
 
 def gen_avx_function(rnd, name, avx2, most=14):

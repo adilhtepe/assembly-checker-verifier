@@ -38,5 +38,13 @@
  "ok_old_extract":  {"args": {"rdi": {"ptr": 16, "write": true}}},
  "bad_old_extract": {"args": {"rdi": {"ptr": 16, "write": true}}},
  "bad_old_test":    {"args": {"rdi": {"ptr": 64}, "rsi": {"int": [0, 1000]}}},
- "bad_old_reg":     {"args": {"rdi": {"ptr": 64}}}
+ "bad_old_reg":     {"args": {"rdi": {"ptr": 64}}},
+ "ok_maskload":     {"args": {"rdi": {"ptr": 32}}},
+ "bad_maskload":    {"args": {"rdi": {"ptr": 24}}},
+ "ok_maskload16":   {"args": {"rdi": {"ptr": 16}}},
+ "bad_maskload16":  {"args": {"rdi": {"ptr": 16}}},
+ "ok_maskstore":    {"args": {"rdi": {"ptr": 32, "write": true}}},
+ "bad_maskstore":   {"args": {"rdi": {"ptr": 32, "write": true}}},
+ "bad_maskstore_ro": {"args": {"rdi": {"ptr": 16}}},
+ "bad_maskstore_slot": {"args": {"rdi": {"ptr": 64}}}
 }}

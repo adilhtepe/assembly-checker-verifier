@@ -1,0 +1,12 @@
+{"functions": {
+ "ldsum":       {"args": {"rdi": {"ptr": "16*rsi"}, "rsi": {"int": [0, 1000000000]}}},
+ "ldscale":     {"args": {"rdi": {"ptr": "16*rsi", "write": true}, "rsi": {"int": [0, 1000000000]}, "rdx": {"ptr": 16}}},
+ "widen":       {"args": {"rdi": {"ptr": "16*rdx", "write": true}, "rsi": {"ptr": "8*rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "narrow":      {"args": {"rdi": {"ptr": "4*rdx", "write": true}, "rsi": {"ptr": "16*rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "mean":        {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000000]}}},
+ "round_all":   {"args": {"rdi": {"ptr": "8*rdx", "write": true}, "rsi": {"ptr": "16*rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "to_ints":     {"args": {"rdi": {"ptr": "4*rdx", "write": true}, "rsi": {"ptr": "16*rdx"}, "rdx": {"int": [0, 1000000000]}}},
+ "count_above": {"args": {"rdi": {"ptr": "16*rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"ptr": 16}}},
+ "ldmax":       {"args": {"rdi": {"ptr": "16*rsi"}, "rsi": {"int": [1, 1000000000]}}},
+ "horner":      {"args": {"rdi": {"ptr": "16*rsi"}, "rsi": {"int": [0, 1000000000]}, "rdx": {"ptr": 16}}}
+}}

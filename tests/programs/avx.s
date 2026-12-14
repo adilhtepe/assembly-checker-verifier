@@ -299,4 +299,56 @@ FN bad_old_reg                  # eax taken from a vector register is anything
     mov rax, [rdi+rax*8]
     ret
 END bad_old_reg
+# Masked moves: only the elements the mask selects are touched, but the mask is not tracked, so all
+# 16 or 32 bytes have to be there.
+FN ok_maskload                  # 32 bytes, all selected
+    vpcmpeqd ymm1, ymm1, ymm1
+    vmaskmovps ymm0, ymm1, [rdi]
+    ret
+END ok_maskload
+
+FN bad_maskload                 # 24 of them are there
+    vpcmpeqd ymm1, ymm1, ymm1
+    vmaskmovps ymm0, ymm1, [rdi]
+    ret
+END bad_maskload
+
+FN ok_maskload16
+    vpcmpeqd xmm1, xmm1, xmm1
+    vpmaskmovq xmm0, xmm1, [rdi]
+    ret
+END ok_maskload16
+
+FN bad_maskload16               # 16 bytes from 8
+    vpcmpeqd xmm1, xmm1, xmm1
+    vpmaskmovq xmm0, xmm1, [rdi+8]
+    ret
+END bad_maskload16
+
+FN ok_maskstore
+    vpcmpeqd ymm1, ymm1, ymm1
+    vmaskmovpd [rdi], ymm1, ymm0
+    ret
+END ok_maskstore
+
+FN bad_maskstore                # the last element is past the end
+    vpcmpeqd ymm1, ymm1, ymm1
+    vmaskmovpd [rdi+8], ymm1, ymm0
+    ret
+END bad_maskstore
+
+FN bad_maskstore_ro             # the memory may not be written
+    vpcmpeqd xmm1, xmm1, xmm1
+    vpmaskmovd [rdi], xmm1, xmm0
+    ret
+END bad_maskstore_ro
+
+FN bad_maskstore_slot           # the store covers the slot the index is read back from
+    mov qword ptr [rsp-8], 3
+    vpcmpeqd ymm1, ymm1, ymm1
+    vpmaskmovq [rsp-32], ymm1, ymm1
+    mov rax, [rsp-8]
+    mov rax, [rdi+rax*8]
+    ret
+END bad_maskstore_slot
 .section .note.GNU-stack,"",@progbits

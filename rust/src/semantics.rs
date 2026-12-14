@@ -11,7 +11,7 @@ use crate::contract::{Callees, Contract};
 use crate::domain::*;
 use crate::elf::Image;
 use crate::sse_table::COMPARES;
-use crate::x86::{is_sse, Base, Insn, Op, RAX, RBP, RCX, RDI, RDX, REGS, RSI, RSP};
+use crate::x86::{is_sse, is_x87, Base, Insn, Op, RAX, RBP, RCX, RDI, RDX, REGS, RSI, RSP};
 
 pub const CALLEE_SAVED: [u8; 6] = [3, 5, 12, 13, 14, 15];
 pub const CALLER_SAVED: [u8; 9] = [0, 1, 2, 6, 7, 8, 9, 10, 11];
@@ -946,7 +946,7 @@ fn read(st: &mut State, cx: &Ctx, op: &Op) -> Res<Val> {
             st.mem.push((*op, v.clone()));
             Ok(v)
         }
-        Op::X(_) | Op::Y(_) => Ok(top()),
+        Op::X(_) | Op::Y(_) | Op::T(_) => Ok(top()),
     }
 }
 
@@ -1926,7 +1926,12 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
                 _ => 1,
             };
             let src = if ops[1].is_mem() { Some(ea(&st, &ops[1], cx)) } else { None };
-            let v = read(&mut st, cx, &ops[1])?;
+            let mut v = read(&mut st, cx, &ops[1])?;
+            if let Op::R { i, s: 1 } = ops[1] {
+                if get(&st.bools, &i).is_some() {
+                    v = Val { reg: None, iv: rng(0, 1) }; // (the byte a setcc wrote, the register unchanged since, whatever is above it)
+                }
+            }
             let r = if m == "movzx" { fit(&v, s, &env) } else { sext(&v, s, &env) };
             write(&mut st, cx, &ops[0], &r, w)?;
             if let (Some(d), Some(src), 8) = (rb(&ops[0]), &src, w) {
@@ -2433,7 +2438,35 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
             st.flags = None;
         }
         _ if is_sse(m) => return sse_step(ins, st, cx),
+        _ if is_x87(m) => return x87_step(ins, st, cx),
         _ => return Err(format!("instruction not allowed by the policy: {}", m)),
+    }
+    Ok(vec![(None, st)])
+}
+
+/// An x87 instruction. The register stack, its control and status words are not tracked: what is
+/// checked is the memory operand, at its size, read or written; fnstsw ax leaves 16 unknown bits; the
+/// comparisons that set the flags leave them not modelled. (With an exception unmasked by fldcw, fldenv
+/// or frstor an instruction may fault: a crash, like ud2, not an unsafe access.)
+fn x87_step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
+    let m = ins.mnem;
+    let stores = matches!(m, "fst" | "fstp" | "fist" | "fistp" | "fisttp" | "fbstp" | "fnstcw" | "fnstsw" | "fnstenv" | "fnsave");
+    for o in &ins.ops {
+        match *o {
+            Op::M { size, .. } => {
+                let a = ea(&st, o, cx);
+                if stores {
+                    store(&mut st, cx, &a, size as Int, &top())?;
+                } else {
+                    load(&st, cx, &a, size as Int)?;
+                }
+            }
+            Op::R { .. } => write(&mut st, cx, o, &Val { reg: None, iv: rng(0, 0xFFFF) }, 2)?, // fnstsw ax
+            _ => {}
+        }
+    }
+    if matches!(m, "fcomi" | "fcomip" | "fucomi" | "fucomip") {
+        st.flags = None;
     }
     Ok(vec![(None, st)])
 }

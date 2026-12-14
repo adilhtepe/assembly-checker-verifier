@@ -18,6 +18,7 @@ import copy
 import struct
 import json
 import os
+import platform
 import random
 import re
 import subprocess
@@ -59,7 +60,7 @@ def bad_elf():
 # ------------------------------------------------------------------ decoder
 
 _PREFIX = {'data16', 'cs', 'ds', 'es', 'ss', 'rep', 'repz', 'repnz', 'notrack', 'bnd', 'lock'}
-_SIZE = {'BYTE': 'byte', 'WORD': 'word', 'DWORD': 'dword', 'QWORD': 'qword', 'XMMWORD': 'xmmword', 'YMMWORD': 'ymmword'}
+_SIZE = {'BYTE': 'byte', 'WORD': 'word', 'DWORD': 'dword', 'QWORD': 'qword', 'XMMWORD': 'xmmword', 'YMMWORD': 'ymmword', 'TBYTE': 'tbyte'}
 
 
 def _canon_mem(size, expr):
@@ -85,7 +86,7 @@ def canon_objdump(text):
     while words[0] in _PREFIX:
         words.pop(0)
     mnem, rest = words[0], ' '.join(words[1:])
-    if 'nop' in mnem or (mnem == 'xchg' and rest == 'ax,ax'):
+    if mnem.startswith('nop') or (mnem == 'xchg' and rest == 'ax,ax'):
         return ('nop',)
     mnem = {'movabs': 'mov', 'sal': 'shl'}.get(mnem, mnem)
     ops = []
@@ -111,12 +112,12 @@ def canon_mine(ins):  # (objdump prints no size for the operand of vlddqu)
     m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp', 'stos1': 'stos', 'movs1': 'movs', 'cmps1': 'cmps', 'scas1': 'scas'}.get(m, m)
     ops = []
     for o in ins.ops:
-        if o[0] in 'rhxy':
+        if o[0] in 'rhxyt':
             ops.append(fmt_op(o))
         elif o[0] == 'i':
             ops.append(o[1] & ((1 << (8 * ins.w)) - 1))
         else:
-            size = '' if ins.mnem in ('lea', 'vlddqu', 'lddqu') else {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 16: 'xmmword', 32: 'ymmword'}[o[5]]
+            size = '' if ins.mnem in ('lea', 'vlddqu', 'lddqu') else {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 10: 'tbyte', 16: 'xmmword', 28: '', 32: 'ymmword', 108: ''}[o[5]]
             base = o[1] if o[1] in (None, 'rip') else REGS[o[1]]
             ops.append(('m', size, base, REGS[o[2]] if o[2] is not None else None, o[3],
                         0 if o[1] == 'rip' else o[4] & M64))
@@ -167,7 +168,7 @@ def avx_lines(rnd):
                 continue
             imm = lambda: [rnd.randrange(256)] if form in ('xxi', 'mxi', 'ri', 'xri') else \
                 [rnd.randrange(16) << 4] if form == 'xx4' else []
-            emit(mp, pfx, op, w, L, nds, ([0xC1, 0xFA] if form != 'xm' else []) + [0x07, 0x44, 0x8E], imm)
+            emit(mp, pfx, op, w, L, nds, ([0xC1, 0xFA] if form not in ('xm', 'mxm') else []) + [0x07, 0x44, 0x8E], imm)
     # SSE3, SSSE3 and SSE4.1 without VEX
     from mcv.sse import LEGACY
     for (mp, pfx, op, w), (m, form, nds, l0, l1) in sorted(LEGACY.items()):
@@ -209,6 +210,21 @@ def bmi_lines(rnd):
             out += ['movbe %s, %s' % (r(), m), 'movbe %s, %s' % (m, r()),
                     'crc32 %s, %s' % (r(), rnd.choice(['al', 'cl', 'sil', 'r9b', 'spl'] + ['byte ptr ' + x for x in mems]))]
     return out + ['crc32 eax, ah', 'crc32 ecx, bh']
+
+
+def x87_lines():
+    """Every x87 opcode with every second byte, as raw bytes: between registers, and with [rax], [rsi+8],
+    [rsp+8], [rip+0x100] and [r13+0x1000]. (Not what objdump names differently: the ones nothing accepts.)"""
+    from mcv.x86 import X87_MEM, X87_ROW, X87_ONE
+    out = []
+    for op in range(0xD8, 0xE0):
+        for k in range(8):
+            if X87_MEM[op][k]:
+                for modrm, tail, rex in ((0, [], []), (0x46, [8], []), (0x44, [0x24, 8], []), (5, [0, 1, 0, 0], []),
+                                         (0x85, [0, 0x10, 0, 0], [0x41]), (0x04, [0x88], [0x43])):
+                    out.append('.byte ' + ','.join('0x%02x' % b for b in rex + [op, modrm | k << 3] + tail))
+        out += ['.byte 0x%02x,0x%02x' % (op, m2) for m2 in range(0xC0, 0x100) if (op, m2) in X87_ONE or X87_ROW[op][m2 >> 3 & 7]]
+    return out + ['.byte 0x9b', 'nop']
 
 
 def sse_lines(rnd, mems):
@@ -296,6 +312,7 @@ class DecoderTest(unittest.TestCase):
             self.check_elf(build('switch-' + tag, ['switch.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('fp-' + tag, ['fp.c'], cmd, FP_BASE), must_decode=True)
+            self.check_elf(build('ld-' + tag, ['ld.c'], cmd, FP_BASE), must_decode=True)
         for tag, cmd in configs().items():
             self.check_elf(build('fnptr-' + tag, ['fnptr.c'], cmd), must_decode=True)
         for tag, cmd in configs().items():
@@ -412,7 +429,7 @@ class DecoderTest(unittest.TestCase):
                   'endbr64', 'push 5', 'push 0x12345', 'nop', 'nop dword ptr [rax+rax]',
                   'lea rax, [rip+f]', 'mov eax, dword ptr [rip+f]', 'test al, 1', 'test eax, 0x100',
                   '.size f, .-f']
-        lines[-1:-1] = sse_lines(rnd, mems) + avx_lines(rnd) + bmi_lines(rnd)  # (inside f: before its .size)
+        lines[-1:-1] = sse_lines(rnd, mems) + avx_lines(rnd) + bmi_lines(rnd) + x87_lines()  # (inside f: before its .size)
         src = os.path.join(_dir.name, 'enc.s')
         with open(src, 'w') as f:
             f.write('\n'.join(lines) + '\n')
@@ -1158,6 +1175,20 @@ class GoodTest(unittest.TestCase):
                     total += 1
         self.assertGreater(total, 60)
 
+    def test_long_double_is_verified(self):
+        """ld.c: long double, which the compilers do with x87: loads and stores of 10 bytes, integers in
+        and out through the stack, the control word changed to truncate, comparisons into the flags."""
+        total = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('ld-' + tag, ['ld.c'], cmd, FP_BASE), 'ld.json')
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+            results = verify_all(contracts, funcs, callees, cert, out=None)
+            for name, why in results.items():
+                if (tag, name) not in KNOWN_GAPS:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+                    total += 1
+        self.assertGreater(total, 70)
+
     def test_jump_tables_are_verified(self):
         """switch.c: switch statements the compilers turn into jump tables (or bit tests)."""
         total = 0
@@ -1632,11 +1663,72 @@ class BmiTest(PairTest):
                            ('bad_flags', 'region'), ('bad_andn', 'region')):
             self.assertIn(text, results[name], name)
 
+@unittest.skipUnless(have('gcc') and platform.machine() == 'x86_64', 'needs gcc on an x86-64 host (the emulator runs x87 on it)')
+class X87Test(PairTest):
+    """x87.s: pairs for every x87 instruction with a memory operand, and what the rest leave alone."""
+    NEVER_FAULT = {'bad_redzone': 'the test stack goes further down'}
+
+    def setUp(self):
+        self.elf = build('x87', ['x87.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'x87.json')
+        self.NEVER_FAULT = dict(X87Test.NEVER_FAULT, **{n: 'the test gives the function memory it can write'
+                                                        for n in self.contracts if n.endswith('_ro')})
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 156)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+            if name.endswith('_ro'):
+                self.assertIn('read-only', why, name)
+        for name, text in (('bad_fld10', 'fld'), ('bad_fnsave108', 'fnsave'), ('bad_fldenv', 'fldenv'), ('bad_sw', 'region'),
+                           ('bad_flags_fcomip', 'region'), ('bad_slot', 'rdi'), ('bad_redzone', 'stack')):
+            self.assertIn(text, results[name], name)
+
+    def test_sizes_on_this_processor(self):
+        """Each instruction with a memory operand, run on the processor with and without REX.W (which the
+        decoder ignores): a store writes exactly the bytes the decoder says, and what a load leaves in
+        the x87 state does not depend on the bytes after them."""
+        import ctypes
+        import mmap
+        import emu_x87
+        from mcv.x86 import X87_MEM
+        code = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+        base = ctypes.addressof(ctypes.c_char.from_buffer(code))
+
+        def run(insn, data, fill):  # fninit; fld1; the instruction on [rdi]; fnsave [rsi]; ret
+            body = bytes.fromhex('dbe3d9e8') + insn + bytes.fromhex('dd36c3')
+            code[0:len(body)] = body
+            buf, state = ctypes.create_string_buffer(data + bytes([fill]) * 64, len(data) + 64), ctypes.create_string_buffer(108)
+            ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(base)(ctypes.addressof(buf), ctypes.addressof(state))
+            return buf.raw, state.raw[:12] + state.raw[28:]  # (without the addresses of the instruction and its operand)
+        n = 0
+        for op, row in X87_MEM.items():
+            for k, e in enumerate(row):
+                for rex in (b'', b'\x48') if e else ():
+                    mnem, size = e
+                    insn = rex + bytes([op, k << 3 | 7])
+                    if mnem in emu_x87.STORES:
+                        a, b = run(insn, bytes(size), 0)[0], run(insn, b'\xff' * size, 0xFF)[0]
+                        self.assertEqual(max(i + 1 for i in range(size + 64) if a[i] != 0 or b[i] != 0xFF), size, insn.hex())
+                    else:
+                        data = (emu_x87.INIT + bytes(range(1, 109)))[:size] if size > 10 or mnem == 'fldcw' else bytes(range(1, size + 1))
+                        a, b = run(insn, data, 0), run(insn, data, 0xFF)
+                        self.assertEqual(a[1], b[1], insn.hex())
+                        self.assertEqual((a[0][:size], b[0][:size]), (data, data), insn.hex())
+                    n += 1
+        self.assertEqual(n, 2 * 60)
+
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
 class AvxTest(PairTest):
     """avx.s: pairs for AVX and AVX2 (VEX encodings, ymm registers), and for SSSE3 and SSE4.1 without VEX."""
-    NEVER_FAULT = {'bad_store_ro': 'the test gives the function memory it can write'}
+    NEVER_FAULT = {'bad_store_ro': 'the test gives the function memory it can write',
+                   'bad_maskstore_ro': 'the test gives the function memory it can write'}
 
     def setUp(self):
         self.elf = build('avx', ['avx.s'], ['gcc'])
@@ -1645,13 +1737,14 @@ class AvxTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 40)
+        self.assertEqual(len(results), 48)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
             else:
                 self.assertIsNotNone(why, '%s was accepted' % name)
-        for name, text in (('bad_load32', 'vmovdqu'), ('bad_store32', 'vmovups'), ('bad_test', 'outside region'),
+        for name, text in (('bad_maskload', 'vmaskmovps'), ('bad_maskstore', 'vmaskmovpd'), ('bad_maskstore_ro', 'read-only'),
+                           ('bad_load32', 'vmovdqu'), ('bad_store32', 'vmovups'), ('bad_test', 'outside region'),
                            ('bad_spill', 'outside the frame'), ('bad_store_ro', 'read-only'),
                            ('bad_mask32', 'outside region'), ('bad_narrow', 'vcvtpd2ps')):
             self.assertIn(text, results[name], name)
@@ -1742,7 +1835,16 @@ class BitsTest(PairTest):
                      'c4 e3 73 f0 c1 05', 'c4 e3 7f f0 c1 05', 'c4 e2 72 f6 c1',   # rorx with vvvv, with L; mulx with F3
                      '0f 38 f0 c1', '0f 38 f1 c1', '66 0f 38 f0 07', 'f3 0f 38 f0 07',   # movbe between registers, 16-bit, F3
                      '66 f2 0f 38 f1 07', 'f0 0f 38 f1 07',   # 16-bit crc32; lock movbe
-                     'c4 e2 75 99 c2', 'c4 e2 71 95 c2', '66 0f 38 98 c1'):   # a scalar FMA with L; no such FMA                                   # 0F BA /0; a missing bit number
+                     'c4 e2 75 99 c2', 'c4 e2 71 95 c2', '66 0f 38 98 c1',
+                     # x87: forms that are not there (D9 /1, DB /4 and /6, DD /5; d9 d1, d9 e2, d9 ef, da e8, db e0,
+                     # dc d0, dd c8, de d0, de d8, df c0, df e1, df f8); a prefix that would change the size
+                     # of the environment, or is not allowed; cut short
+                     'd9 08', 'db 20', 'db 30', 'dd 28', 'd9 d1', 'd9 e2', 'd9 ef', 'da e8', 'db e0', 'dc d0',
+                     'dd c8', 'de d0', 'de d8', 'df c0', 'df e1', 'df f8', '66 d9 00', '66 dd 30', 'f3 d9 c0', 'f2 d9 c0',
+                     'f0 d9 00', 'f0 d9 18', '2e d9 00', 'd9', 'db 2c', 'f3 9b', '66 d9 e8',
+                     # masked moves between registers, with W where it selects nothing, without VEX
+                     'c4 e2 75 2c c1', 'c4 e2 75 2e c1', 'c4 e2 7d 8e c1', 'c4 e2 f5 2c 07', 'c4 e2 f5 2f 07',
+                     '66 0f 38 2c 07', '66 0f 38 2e 07', '66 0f 38 8c 07', '66 48 0f 38 8e 07'):   # a scalar FMA with L; no such FMA                                   # 0F BA /0; a missing bit number
             with self.assertRaises(Unsupported, msg=code):
                 decode(bytes.fromhex(code.replace(' ', '')), 0, 0x1000)
         for code, text in (('48 0f ba 2f 05', 'bts qword[rdi],5'), ('0f ba f0 1f', 'btr eax,31'), ('f3 48 0f bc c1', 'tzcnt rax,rcx'),
@@ -1755,6 +1857,17 @@ class BitsTest(PairTest):
                            ('f2 0f 38 f0 c4', 'crc32 eax,ah'), ('f2 48 0f 38 f1 07', 'crc32 rax,qword[rdi]'),
                            ('c4 e2 f1 b9 07', 'vfmadd231sd xmm0,xmm1,qword[rdi]'),
                            ('c4 e2 75 a6 c2', 'vfmaddsub213ps ymm0,ymm1,ymm2'),
+                           ('d9 07', 'fld dword[rdi]'), ('dd 07', 'fld qword[rdi]'), ('db 2f', 'fld tbyte[rdi]'),
+                           ('db 7c 24 f0', 'fstp tbyte[rsp-16]'), ('df 2f', 'fild qword[rdi]'), ('df 3f', 'fistp qword[rdi]'),
+                           ('dd 0f', 'fisttp qword[rdi]'), ('d9 2f', 'fldcw word[rdi]'), ('d9 3f', 'fnstcw word[rdi]'),
+                           ('dd 3f', 'fnstsw word[rdi]'), ('df e0', 'fnstsw ax'), ('d9 37', 'fnstenv x87env[rdi]'),
+                           ('dd 27', 'frstor x87state[rdi]'), ('41 d8 04 24', 'fadd dword[r12]'), ('de 07', 'fiadd word[rdi]'),
+                           ('d8 c1', 'fadd st,st(1)'), ('dc c1', 'fadd st(1),st'), ('dc e1', 'fsubr st(1),st'),
+                           ('de e9', 'fsubp st(1),st'), ('de f1', 'fdivrp st(1),st'), ('db e9', 'fucomi st,st(1)'),
+                           ('df f2', 'fcomip st,st(2)'), ('da d3', 'fcmovbe st,st(3)'), ('d9 cf', 'fxch st(7)'),
+                           ('48 d9 e8', 'fld1'), ('9b', 'fwait'), ('dd 05 10 00 00 00', 'fld qword[rip:1016]'),
+                           ('c4 e2 75 2c 07', 'vmaskmovps ymm0,ymm1,ymmword[rdi]'), ('c4 e2 f1 8e 07', 'vpmaskmovq xmmword[rdi],xmm1,xmm0'),
+                           ('c4 e2 6d 2f 0f', 'vmaskmovpd ymmword[rdi],ymm2,ymm1'), ('c4 e2 71 8c 07', 'vpmaskmovd xmm0,xmm1,xmmword[rdi]'),
                            ('66 0f 38 10 c1', 'pblendvb xmm0,xmm1,xmm0'), ('66 44 0f 38 14 07', 'blendvps xmm8,xmmword[rdi],xmm0'),
                            ('66 0f 38 15 ca', 'blendvpd xmm1,xmm2,xmm0')):   # the blends that select by xmm0
             self.assertEqual(fmt(decode(bytes.fromhex(code.replace(' ', '')), 0, 0x1000)), text)
@@ -2582,6 +2695,12 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('fp', tag, cmd, base=FP_BASE)
+
+    @unittest.skipUnless(platform.machine() == 'x86_64', 'the emulator runs x87 on the processor')
+    def test_long_double_runs(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('ld', tag, cmd, runs=12, base=FP_BASE)
 
     def test_avx2_runs(self):
         """The programs with loops built for AVX2: what verifies (not everything does: see the README)

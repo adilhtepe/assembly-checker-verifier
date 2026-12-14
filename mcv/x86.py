@@ -24,6 +24,32 @@ BITS = ['bt', 'bts', 'btr', 'btc']
 BMI = {(2, '', 0xF2): 'andn', (2, '', 0xF3): None, (2, '', 0xF5): 'bzhi', (2, '', 0xF7): 'bextr',
        (2, 'F2', 0xF5): 'pdep', (2, 'F3', 0xF5): 'pext', (2, 'F2', 0xF6): 'mulx', (2, 'F3', 0xF7): 'sarx',
        (2, '66', 0xF7): 'shlx', (2, 'F2', 0xF7): 'shrx', (3, 'F2', 0xF0): 'rorx'}
+# x87, by opcode D8 to DF. With a memory operand: by the reg field, (mnemonic, bytes). Between registers:
+# by the second byte, (mnemonic, operands) where 'i' is st(i), 's' st, 'a' ax; or by the row of eight it is in.
+_FA = ['fadd', 'fmul', 'fcom', 'fcomp', 'fsub', 'fsubr', 'fdiv', 'fdivr']
+X87_MEM = {0xD8: [(m, 4) for m in _FA], 0xDC: [(m, 8) for m in _FA],
+           0xDA: [('fi' + m[1:], 4) for m in _FA], 0xDE: [('fi' + m[1:], 2) for m in _FA],
+           0xD9: [('fld', 4), None, ('fst', 4), ('fstp', 4), ('fldenv', 28), ('fldcw', 2), ('fnstenv', 28), ('fnstcw', 2)],
+           0xDB: [('fild', 4), ('fisttp', 4), ('fist', 4), ('fistp', 4), None, ('fld', 10), None, ('fstp', 10)],
+           0xDD: [('fld', 8), ('fisttp', 8), ('fst', 8), ('fstp', 8), ('frstor', 108), None, ('fnsave', 108), ('fnstsw', 2)],
+           0xDF: [('fild', 2), ('fisttp', 2), ('fist', 2), ('fistp', 2), ('fbld', 10), ('fild', 8), ('fbstp', 10), ('fistp', 8)]}
+X87_ROW = {0xD8: [(m, 'i' if m.startswith('fcom') else 'si') for m in _FA],
+           0xD9: [('fld', 'i'), ('fxch', 'i')] + [None] * 6,
+           0xDA: [('fcmovb', 'si'), ('fcmove', 'si'), ('fcmovbe', 'si'), ('fcmovu', 'si')] + [None] * 4,
+           0xDB: [('fcmovnb', 'si'), ('fcmovne', 'si'), ('fcmovnbe', 'si'), ('fcmovnu', 'si'), None, ('fucomi', 'si'), ('fcomi', 'si'), None],
+           0xDC: [('fadd', 'is'), ('fmul', 'is'), None, None, ('fsubr', 'is'), ('fsub', 'is'), ('fdivr', 'is'), ('fdiv', 'is')],
+           0xDD: [('ffree', 'i'), None, ('fst', 'i'), ('fstp', 'i'), ('fucom', 'i'), ('fucomp', 'i'), None, None],
+           0xDE: [('faddp', 'is'), ('fmulp', 'is'), None, None, ('fsubrp', 'is'), ('fsubp', 'is'), ('fdivrp', 'is'), ('fdivp', 'is')],
+           0xDF: [None] * 5 + [('fucomip', 'si'), ('fcomip', 'si'), None]}
+X87_ONE = {(0xD9, 0xD0 + k): (m, '') for k, m in {
+    0: 'fnop', 0x10: 'fchs', 0x11: 'fabs', 0x14: 'ftst', 0x15: 'fxam', 0x18: 'fld1', 0x19: 'fldl2t', 0x1A: 'fldl2e',
+    0x1B: 'fldpi', 0x1C: 'fldlg2', 0x1D: 'fldln2', 0x1E: 'fldz', 0x20: 'f2xm1', 0x21: 'fyl2x', 0x22: 'fptan',
+    0x23: 'fpatan', 0x24: 'fxtract', 0x25: 'fprem1', 0x26: 'fdecstp', 0x27: 'fincstp', 0x28: 'fprem', 0x29: 'fyl2xp1',
+    0x2A: 'fsqrt', 0x2B: 'fsincos', 0x2C: 'frndint', 0x2D: 'fscale', 0x2E: 'fsin', 0x2F: 'fcos'}.items()}
+X87_ONE.update({(0xDA, 0xE9): ('fucompp', ''), (0xDB, 0xE2): ('fnclex', ''), (0xDB, 0xE3): ('fninit', ''),
+                (0xDE, 0xD9): ('fcompp', ''), (0xDF, 0xE0): ('fnstsw', 'a')})
+X87_MNEMONICS = ({e[0] for t in (X87_MEM, X87_ROW) for row in t.values() for e in row if e}
+                 | {e[0] for e in X87_ONE.values()} | {'fwait'})
 LOCKABLE = {'add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'inc', 'dec', 'neg', 'not', 'xchg', 'bts', 'btr', 'btc',
             'cmpxchg', 'xadd'}
 MAXLEN = 15
@@ -256,7 +282,7 @@ def decode(code, off, addr, end=None):
         else:
             _, rm, reg = modrm(16)
             if rm[0] == 'r':
-                if form == 'xm' or mp == 1 and (pfx, op) in SSE_MEM_ONLY:
+                if form in ('xm', 'mxm') or mp == 1 and (pfx, op) in SSE_MEM_ONLY:
                     raise Unsupported('%s between registers' % mnem)
                 if mp == 1 and op in (0x12, 0x16):
                     mnem = {'vmovlps': 'vmovhlps', 'vmovhps': 'vmovlhps'}.get(mnem, mnem)
@@ -268,6 +294,8 @@ def decode(code, off, addr, end=None):
             extra = ((dk, v),) if nds else ()
             if form == 'mx':
                 ops = (K(rm, dk, size),) + ((('x', v),) if nds else ()) + ((sk, reg),)
+            elif form == 'mxm':
+                ops = (K(rm, dk, size), (sk, v), (sk, reg))
             elif form == 'mxi':
                 ops = (K(rm, dk, size), (sk, reg), ('i', imm(1)))
             elif form == 'ri':
@@ -341,6 +369,23 @@ def decode(code, off, addr, end=None):
         mnem, ops = 'lea', (R(reg, W), rm)
     elif b == 0x90 and not rex & 1:
         mnem = 'nop'
+    elif 0xD8 <= b <= 0xDF:  # x87
+        if p66:  # (it would halve fldenv, fnstenv, frstor and fnsave)
+            raise Unsupported('operand-size prefix on an x87 instruction')
+        if p < end and code[p] >= 0xC0:
+            m2 = u8()
+            e = X87_ONE.get((b, m2)) or X87_ROW[b][m2 >> 3 & 7]
+            if e is None:
+                raise Unsupported('opcode %02x %02x' % (b, m2))
+            mnem = e[0]
+            ops = tuple({'i': ('t', m2 & 7), 's': ('t', None), 'a': ('r', RAX, 2)}[k] for k in e[1])
+        else:
+            k, rm, _ = modrm(0)
+            if X87_MEM[b][k] is None:
+                raise Unsupported('opcode %02x /%d' % (b, k))
+            mnem, ops = X87_MEM[b][k][0], (rm[:5] + (X87_MEM[b][k][1],),)
+    elif b == 0x9B:
+        mnem = 'fwait'
     elif b in (0xC4, 0xC5):
         mnem, ops, ins.w = vex(b)
     elif 0x90 <= b <= 0x97:  # xchg r, rax (90 with REX.B is xchg r8, rax, not nop)
@@ -505,7 +550,8 @@ def decode(code, off, addr, end=None):
 
 
 _R8 = ['al', 'cl', 'dl', 'bl', 'spl', 'bpl', 'sil', 'dil']
-_SZ = {0: '', 1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 16: 'xmmword', 32: 'ymmword'}
+_SZ = {0: '', 1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 10: 'tbyte', 16: 'xmmword', 28: 'x87env', 32: 'ymmword',
+       108: 'x87state'}
 
 
 def reg_name(i, s):
@@ -527,6 +573,8 @@ def fmt_op(o):
         return 'ymm%d' % o[1]
     if o[0] == 'h':
         return 'acdb'[o[1]] + 'h'
+    if o[0] == 't':
+        return 'st' if o[1] is None else 'st(%d)' % o[1]
     if o[0] == 'i':
         return str(o[1])
     _, base, idx, scale, disp, size = o

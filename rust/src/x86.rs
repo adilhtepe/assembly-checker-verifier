@@ -41,6 +41,8 @@ pub enum Op {
     X(u8),
     /// ymm register
     Y(u8),
+    /// x87 register: st(i), or st
+    T(Option<u8>),
 }
 
 impl Op {
@@ -150,6 +152,83 @@ fn x(o: Op) -> Op {
     match o {
         Op::R { i, .. } => Op::X(i),
         o => o,
+    }
+}
+
+const FA: [&str; 8] = ["fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr"];
+const FI: [&str; 8] = ["fiadd", "fimul", "ficom", "ficomp", "fisub", "fisubr", "fidiv", "fidivr"];
+/// Every x87 mnemonic (sorted).
+pub const X87: [&str; 87] = [
+    "f2xm1", "fabs", "fadd", "faddp", "fbld", "fbstp", "fchs", "fcmovb", "fcmovbe", "fcmove", "fcmovnb",
+    "fcmovnbe", "fcmovne", "fcmovnu", "fcmovu", "fcom", "fcomi", "fcomip", "fcomp", "fcompp", "fcos",
+    "fdecstp", "fdiv", "fdivp", "fdivr", "fdivrp", "ffree", "fiadd", "ficom", "ficomp", "fidiv", "fidivr",
+    "fild", "fimul", "fincstp", "fist", "fistp", "fisttp", "fisub", "fisubr", "fld", "fld1", "fldcw",
+    "fldenv", "fldl2e", "fldl2t", "fldlg2", "fldln2", "fldpi", "fldz", "fmul", "fmulp", "fnclex", "fninit",
+    "fnop", "fnsave", "fnstcw", "fnstenv", "fnstsw", "fpatan", "fprem", "fprem1", "fptan", "frndint",
+    "frstor", "fscale", "fsin", "fsincos", "fsqrt", "fst", "fstp", "fsub", "fsubp", "fsubr", "fsubrp", "ftst",
+    "fucom", "fucomi", "fucomip", "fucomp", "fucompp", "fwait", "fxam", "fxch", "fxtract", "fyl2x", "fyl2xp1",
+];
+
+pub fn is_x87(mnem: &str) -> bool {
+    X87.binary_search(&mnem).is_ok()
+}
+
+/// x87 with a memory operand, by opcode D8 to DF and reg field: (mnemonic, bytes).
+fn x87_mem(b: u8, k: usize) -> Option<(&'static str, u8)> {
+    let t: [Option<(&'static str, u8)>; 8] = match b {
+        0xD8 => return Some((FA[k], 4)),
+        0xDC => return Some((FA[k], 8)),
+        0xDA => return Some((FI[k], 4)),
+        0xDE => return Some((FI[k], 2)),
+        0xD9 => [Some(("fld", 4)), None, Some(("fst", 4)), Some(("fstp", 4)), Some(("fldenv", 28)), Some(("fldcw", 2)),
+                 Some(("fnstenv", 28)), Some(("fnstcw", 2))],
+        0xDB => [Some(("fild", 4)), Some(("fisttp", 4)), Some(("fist", 4)), Some(("fistp", 4)), None, Some(("fld", 10)), None,
+                 Some(("fstp", 10))],
+        0xDD => [Some(("fld", 8)), Some(("fisttp", 8)), Some(("fst", 8)), Some(("fstp", 8)), Some(("frstor", 108)), None,
+                 Some(("fnsave", 108)), Some(("fnstsw", 2))],
+        _ => [Some(("fild", 2)), Some(("fisttp", 2)), Some(("fist", 2)), Some(("fistp", 2)), Some(("fbld", 10)), Some(("fild", 8)),
+              Some(("fbstp", 10)), Some(("fistp", 8))],
+    };
+    t[k]
+}
+
+/// x87 between registers, by opcode and second byte: (mnemonic, operands) where 'i' is st(i), 's' st, 'a' ax.
+fn x87_reg(b: u8, m2: u8) -> Option<(&'static str, &'static str)> {
+    let one = |m: &'static str| Some((m, ""));
+    match (b, m2) {
+        (0xD9, 0xD0) => return one("fnop"),
+        (0xD9, 0xE0..=0xFF) => {
+            const T: [&str; 32] = ["fchs", "fabs", "", "", "ftst", "fxam", "", "", "fld1", "fldl2t", "fldl2e", "fldpi", "fldlg2",
+                                   "fldln2", "fldz", "", "f2xm1", "fyl2x", "fptan", "fpatan", "fxtract", "fprem1", "fdecstp",
+                                   "fincstp", "fprem", "fyl2xp1", "fsqrt", "fsincos", "frndint", "fscale", "fsin", "fcos"];
+            let m = T[(m2 - 0xE0) as usize];
+            return if m.is_empty() { None } else { one(m) };
+        }
+        (0xDA, 0xE9) => return one("fucompp"),
+        (0xDB, 0xE2) => return one("fnclex"),
+        (0xDB, 0xE3) => return one("fninit"),
+        (0xDE, 0xD9) => return one("fcompp"),
+        (0xDF, 0xE0) => return Some(("fnstsw", "a")),
+        _ => {}
+    }
+    let k = ((m2 >> 3) & 7) as usize;
+    let e = |m: &'static str, f: &'static str| Some((m, f));
+    match (b, k) {
+        (0xD8, 2) | (0xD8, 3) => e(FA[k], "i"),
+        (0xD8, _) => e(FA[k], "si"),
+        (0xD9, 0) => e("fld", "i"),
+        (0xD9, 1) => e("fxch", "i"),
+        (0xDA, 0..=3) => e(["fcmovb", "fcmove", "fcmovbe", "fcmovu"][k], "si"),
+        (0xDB, 0..=3) => e(["fcmovnb", "fcmovne", "fcmovnbe", "fcmovnu"][k], "si"),
+        (0xDB, 5) => e("fucomi", "si"),
+        (0xDB, 6) => e("fcomi", "si"),
+        (0xDC, 0) | (0xDC, 1) | (0xDC, 4..=7) => e(["fadd", "fmul", "", "", "fsubr", "fsub", "fdivr", "fdiv"][k], "is"),
+        (0xDD, 0) => e("ffree", "i"),
+        (0xDD, 2..=5) => e(["fst", "fstp", "fucom", "fucomp"][k - 2], "i"),
+        (0xDE, 0) | (0xDE, 1) | (0xDE, 4..=7) => e(["faddp", "fmulp", "", "", "fsubrp", "fsubp", "fdivrp", "fdivp"][k], "is"),
+        (0xDF, 5) => e("fucomip", "si"),
+        (0xDF, 6) => e("fcomip", "si"),
+        _ => None,
     }
 }
 
@@ -324,7 +403,7 @@ fn vec(d: &mut Dec, mp: u8, pfx: u8, op: u8, w: u8, l: u8, v: u8, legacy: bool) 
     } else {
         let (_, rm, reg) = d.modrm(16)?;
         if rm.is_reg() {
-            if form == "xm" || mp == 1 && MEM_ONLY.contains(&(pfx, op)) {
+            if form == "xm" || form == "mxm" || mp == 1 && MEM_ONLY.contains(&(pfx, op)) {
                 return Err(format!("{} between registers", mnem));
             }
             if mp == 1 && (op == 0x12 || op == 0x16) {
@@ -354,6 +433,7 @@ fn vec(d: &mut Dec, mp: u8, pfx: u8, op: u8, w: u8, l: u8, v: u8, legacy: bool) 
                 }
                 o.push(vreg(sk, reg));
             }
+            "mxm" => o = vec![kind(rm, dk, size, g), vreg(sk, v), vreg(sk, reg)],
             "mxi" => o = vec![kind(rm, dk, size, g), vreg(sk, reg), Op::I(d.imm(1)?)],
             "ri" => o = vec![kind(rm, b'r', size, g), Op::X(reg), Op::I(d.imm(1)?)],
             "xri" => {
@@ -511,6 +591,38 @@ pub fn decode(code: &[u8], off: usize, addr: u64) -> Res<Insn> {
         ops = vec![d.r(reg, w_), rm];
     } else if b == 0x90 && rex & 1 == 0 {
         mnem = "nop";
+    } else if (0xD8..=0xDF).contains(&b) {
+        // x87
+        if p66 {
+            return Err("operand-size prefix on an x87 instruction".into()); // (it would halve fldenv, fnstenv, frstor and fnsave)
+        }
+        if d.p < d.end && d.code[d.p] >= 0xC0 {
+            let m2 = d.u8()?;
+            let Some((m, form)) = x87_reg(b, m2) else {
+                return Err(format!("opcode {:02x} {:02x}", b, m2));
+            };
+            mnem = m;
+            ops = form
+                .chars()
+                .map(|c| match c {
+                    'i' => Op::T(Some(m2 & 7)),
+                    's' => Op::T(None),
+                    _ => Op::R { i: RAX, s: 2 },
+                })
+                .collect();
+        } else {
+            let (k, rm, _) = d.modrm(0)?;
+            let Some((m, size)) = x87_mem(b, k as usize) else {
+                return Err(format!("opcode {:02x} /{}", b, k));
+            };
+            mnem = m;
+            ops = vec![match rm {
+                Op::M { base, idx, scale, disp, .. } => Op::M { base, idx, scale, disp, size },
+                o => o,
+            }];
+        }
+    } else if b == 0x9B {
+        mnem = "fwait";
     } else if b == 0xC4 || b == 0xC5 {
         if p66 || rep || repne || lock || rex != 0 {
             return Err("prefix before VEX".into()); // (an invalid opcode)
@@ -929,8 +1041,11 @@ fn sz(size: u8) -> &'static str {
         2 => "word",
         4 => "dword",
         8 => "qword",
+        10 => "tbyte",
         16 => "xmmword",
+        28 => "x87env",
         32 => "ymmword",
+        108 => "x87state",
         _ => "",
     }
 }
@@ -940,6 +1055,8 @@ pub fn fmt_op(o: &Op) -> String {
         Op::R { i, s } => reg_name(i, s),
         Op::X(i) => format!("xmm{}", i),
         Op::Y(i) => format!("ymm{}", i),
+        Op::T(None) => "st".to_string(),
+        Op::T(Some(i)) => format!("st({})", i),
         Op::H { i } => format!("{}h", ["a", "c", "d", "b"][i as usize]),
         Op::I(v) => v.to_string(),
         Op::M { base, idx, scale, disp, size } => {

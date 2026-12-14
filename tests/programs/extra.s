@@ -563,3 +563,46 @@ FN bad_bytemask                 # the byte comes from another register
     mov qword ptr [rdi+rcx*8], 0
 9:  ret
 END bad_bytemask
+
+FN ok_setbyte                   # the byte setcc wrote is 0 or 1, whatever the rest of rax holds
+    test rsi, rsi
+    sets al
+    movzx eax, al
+    mov rax, [rdi+rax*8]
+    ret
+END ok_setbyte
+
+FN bad_setbyte_other            # another register's byte
+    test rsi, rsi
+    sets al
+    movzx eax, dl
+    mov rax, [rdi+rax*8]
+    ret
+END bad_setbyte_other
+
+FN bad_setbyte_changed          # 2 or 3 by now
+    test rsi, rsi
+    sets al
+    add al, 2
+    movzx eax, al
+    mov rax, [rdi+rax*8]
+    ret
+END bad_setbyte_changed
+
+FN bad_setbyte_word             # the byte above it comes along
+    mov eax, 0x100
+    test rsi, rsi
+    sets al
+    movzx eax, ax
+    mov rax, [rdi+rax*8]
+    ret
+END bad_setbyte_word
+
+FN bad_setbyte_high             # the byte above it, alone
+    mov eax, 0x700
+    test rsi, rsi
+    sets al
+    movzx eax, ah
+    mov rax, [rdi+rax*8]
+    ret
+END bad_setbyte_high

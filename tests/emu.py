@@ -8,12 +8,13 @@ the memory the contract grants.
 from math import gcd
 from mcv.domain import derived, srange, Aff, Val, LOOP_SYMS
 from mcv.semantics import Ctx, initial_state, step, STACK, bool_fact
-from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, decode, Insn
+from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, decode, Insn, X87_MNEMONICS
 from mcv.sse import MNEMONICS as SSE_MNEMONICS, VEX_MNEMONICS, COMPARES as SSE_COMPARES, LEGACY, LEGACY_MNEMONICS
 
 LEGACY_NDS = {e[0][1:]: e[2] for e in LEGACY.values()}
 import emu_sse
 import emu_avx
+import emu_x87
 
 M64 = (1 << 64) - 1
 SENTINEL = 0xDEAD0000
@@ -84,7 +85,7 @@ KEEPS_FLAGS = {'nop', 'endbr64', 'jmp', 'jcc', 'call', 'ret', 'call_ind', 'jmp_i
                'movsxd', 'push', 'pop', 'leave', 'cmov', 'set', 'cdqe', 'cwde', 'cqo', 'cdq', 'xchg', 'bswap',
                'cmc', 'clc', 'stc', 'stos', 'movs', 'stos1', 'movs1', 'lods', 'pdep', 'pext', 'mulx', 'sarx', 'shlx',
                'shrx', 'rorx', 'movbe', 'crc32'} | \
-    ((SSE_MNEMONICS | VEX_MNEMONICS | LEGACY_MNEMONICS) - SSE_COMPARES)
+    ((SSE_MNEMONICS | VEX_MNEMONICS | LEGACY_MNEMONICS) - SSE_COMPARES) | (X87_MNEMONICS - emu_x87.FLAGS)
 
 
 def execute(ins, c, mem):
@@ -132,6 +133,9 @@ def execute(ins, c, mem):
 
     if m not in KEEPS_FLAGS:
         c.pf = None  # (the interpreter does not compute parity for integer results)
+    if m in X87_MNEMONICS:
+        emu_x87.execute(ins, c, mem.read, lambda a, n, v: mem.write(a, n, v), ea)
+        return nxt
     if m in SSE_MNEMONICS:
         emu_sse.execute(ins, c, get, put, mem.read, lambda a, n, v: mem.write(a, n, v), ea)
         return nxt

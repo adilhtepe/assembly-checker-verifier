@@ -148,6 +148,7 @@ for (_pfx, _op), (_m, _form, _size) in TABLE.items():
 #   mxi  x/m <- xmm, imm8 (a store)      ri   r/m (GPR) <- xmm, imm8
 #   xri  xmm <- [vvvv,] r/m (GPR), imm8  xx4  xmm <- vvvv, xmm/m, xmm named by an imm8
 #   xx0  xmm <- xmm/m, by xmm0 (not a VEX form)
+#   mxm  memory <- xmm, by the mask in vvvv (memory only)
 # For ri and xri the size is that of the memory operand; the register is 32 bits, 64 with W.
 AVX = {}
 
@@ -228,6 +229,12 @@ for _k, _order in enumerate(('132', '213', '231')):
             _avx(2, 0x90 + 16 * _k + _o, _m + _order + 'p' + 'sd'[_w], w=_w)
             if _o >= 8:
                 _avx(2, 0x91 + 16 * _k + _o, _m + _order + 's' + 'sd'[_w], l0=(4 << _w, 'x', 'x'), l1=None, w=_w)
+# Masked moves: the elements whose mask (vvvv) has its top bit set are read or written, the others are not
+# touched. The mask is not tracked: the access is checked as all of its 16 or 32 bytes.
+for _op, _m, _w in ((0x2C, 'vmaskmovps', 0), (0x2D, 'vmaskmovpd', 0), (0x8C, 'vpmaskmovd', 0), (0x8C, 'vpmaskmovq', 1)):
+    _avx(2, _op, _m, 'xm', 1, w=_w)
+    _avx(2, _op + 2, _m, 'mxm', 1, w=_w)
+MASKED = {'vmaskmovps', 'vmaskmovpd', 'vpmaskmovd', 'vpmaskmovq'}
 FMA = {e[0] for e in AVX.values() if e[0].startswith(('vfm', 'vfnm'))}
 
 # (The shifts by an immediate, SHIFTS, take vvvv as the destination, at either L.)
@@ -237,7 +244,7 @@ VEX_ONLY = {'vzeroupper', 'vbroadcastss', 'vbroadcastsd', 'vbroadcastf128', 'vbr
             'vpbroadcastw', 'vpbroadcastd', 'vpbroadcastq', 'vpermps', 'vpermd', 'vpsrlvd', 'vpsrlvq', 'vpsllvd',
             'vpsllvq', 'vpsravd', 'vpermq', 'vpermpd', 'vpermilps', 'vpermilpd', 'vperm2f128', 'vperm2i128',
             'vpblendd', 'vinsertf128', 'vinserti128', 'vextractf128', 'vextracti128', 'vblendvps', 'vblendvpd',
-            'vpblendvb'} | FMA
+            'vpblendvb'} | FMA | MASKED
 LEGACY = {k: e for k, e in AVX.items() if e[1] == 'xx0' or e[0] not in VEX_ONLY and e[3] is not None}
 LEGACY_MNEMONICS = {e[0][1:] for e in LEGACY.values()}
 COMPARES |= {'ptest'}
