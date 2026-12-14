@@ -157,7 +157,7 @@ M = [
  ('semantics.py', '        store(st, cx, ea(st, dst, cx), dst[5], TOP)', '        store(st, cx, ea(st, dst, cx), 8, TOP)'),
  ('semantics.py', '    if m in SSE_COMPARES:\n        st.flags = None', '    if m in SSE_COMPARES:\n        pass'),
  ('semantics.py', "MASKS = {'movmskps': 15,", "MASKS = {'movmskps': 3,"),
- ('semantics.py', '        write(st, cx, dst, Val(None, rng(0, MASKS[m])) if m in MASKS else TOP, dst[2])', '        pass'),
+ ('semantics.py', '        write(st, cx, dst, Val(None, rng(0, k)) if k else TOP, dst[2])', '        pass'),
  ('semantics.py', '    if q is not None and k % (1 << q[1]) == 0:', '    if q is not None:'),
  ('semantics.py', '            st.quot[ops[0][1]] = quot', '            pass'),
  ('semantics.py', '    st.copies.pop(r, None)\n    st.quot.pop(r, None)\n', '    st.copies.pop(r, None)\n'),
@@ -166,8 +166,8 @@ M = [
  ('sse.py', "_add(0x11, 'mx', {'': ('movups', 16), '66': ('movupd', 16), 'F3': ('movss', 4), 'F2': ('movsd', 8)})", "_add(0x11, 'mx', {'': ('movups', 16), '66': ('movupd', 16), 'F3': ('movss', 4), 'F2': ('movsd', 4)})"),
  ('x86.py', "        if p66 + rep + repne > 1:\n            raise Unsupported('conflicting SSE prefixes')", "        if False:\n            raise Unsupported('conflicting SSE prefixes')"),
  ('x86.py', "        X = lambda o: ('x', o[1]) if o[0] == 'r' else o", "        X = lambda o: ('x', o[1] & 7) if o[0] == 'r' else o"),
- ('x86.py', "    if repne and not is_sse and mnem not in ('cmps', 'scas'):\n        raise Unsupported('repne prefix on %s' % mnem)", "    if False:\n        raise Unsupported('repne prefix on %s' % mnem)"),
- ('x86.py', '            if k >= len(SSE_PREDICATES):', '            if k >= 256:'),
+ ('x86.py', "    if repne and not is_sse and mnem not in ('cmps', 'scas', 'crc32'):\n        raise Unsupported('repne prefix on %s' % mnem)", "    if False:\n        raise Unsupported('repne prefix on %s' % mnem)"),
+ ('x86.py', '\n            if k >= len(SSE_PREDICATES):', '\n            if k >= 256:'),
  ('verifier.py', '            else init[i] for i, n in enumerate(REGS)]', '            else init[i] if i != 3 else TOP for i, n in enumerate(REGS)]'),
  ('domain.py', '        return Val(j[0], exact(parse_aff(j[1], symbols)))', '        return Val(j[0], exact(parse_aff(j[1], symbols) + 1))'),
  ('domain.py', '    if not d.t:  # (a number: what follows would come to this)\n        return d.c <= 0', '    if not d.t:  # (a number: what follows would come to this)\n        return d.c <= 1'),
@@ -291,7 +291,7 @@ M = [
  ('x86.py', "                if k >= len(SSE_PREDICATES):\n                    raise Unsupported('%s predicate %d' % (mnem, k))\n                mnem, ops = 'vcmp'", "                if k >= 256:\n                    raise Unsupported('%s predicate %d' % (mnem, k))\n                mnem, ops = 'vcmp'"),
  ('x86.py', "            mnem, sz = 'v' + mnem, (l1 if L else (size, 'r' if form == 'rxr' else 'x', 'x'))", "            mnem, sz = 'v' + mnem, (size, 'r' if form == 'rxr' else 'x', 'x')"),
  ('x86.py', '            sz = l1 if L else l0\n', '            sz = l0 or l1\n'),
- ('x86.py', "            return o[:5] + (size,)\n\n        if mp == 1 and pfx == '66'", "            return o\n\n        if mp == 1 and pfx == '66'"),
+ ('x86.py', "            return o[:5] + (size,)\n\n        if legacy:", "            return o\n\n        if legacy:"),
  ('semantics.py', "        k = k and (k if ops[1][0] == 'x' else (k + 1) ** 2 - 1)", '        k = k and k'),
  ('semantics.py', "        k = MASKS.get(m[1:] if m[0] == 'v' else m)  # (a ymm register has twice the sign bits)", '        k = MASKS.get(m[1:])  # (a ymm register has twice the sign bits)'),
  ('sse.py', "    yy = (32, 'y', 'y')", "    yy = (16, 'y', 'y')"),
@@ -300,11 +300,11 @@ M = [
  ('sse.py', "_avx(3, 0x19, 'vextractf128', 'mxi', 0, None, (16, 'x', 'y'))\n_avx(3, 0x39, 'vextracti128', 'mxi', 0, None, (16, 'x', 'y'))", "_avx(3, 0x19, 'vextractf128', 'mxi', 0, None, (16, 'x', 'y'))\n_avx(3, 0x39, 'vextracti128', 'mxi', 0, None, (8, 'x', 'y'))"),
  ('sse.py', "_avx(3, 0x16, 'vpextrd', 'ri', 0, (4, 'r', 'x'), None)", "_avx(3, 0x16, 'vpextrd', 'ri', 0, (1, 'r', 'x'), None)"),
  ('sse.py', "    _avx(2, _op, 'vpbroadcast' + _m, 'xx', 0, (_s, 'x', 'x'), (_s, 'y', 'x'))", "    _avx(2, _op, 'vpbroadcast' + _m, 'xx', 0, (_s, 'x', 'x'), (1, 'y', 'x'))"),
- ('sse.py', "COMPARES |= {'v' + m for m in COMPARES} | {'vptest'}", "COMPARES |= {'v' + m for m in COMPARES}"),
+ ('sse.py', "COMPARES |= {'v' + m for m in COMPARES}", "COMPARES |= {'v' + m for m in COMPARES if m != 'ptest'}"),
  ('x86.py', '            if (mp, pfx, op, w) not in LEGACY:\n                raise Unsupported(name)', '            if (mp, pfx, op, w) not in AVX:\n                raise Unsupported(name)'),
  ('x86.py', '                mnem, nds = mnem[1:], 0', '                mnem = mnem[1:]'),
  ('x86.py', '        if (pfx, op) not in SSE and (1, pfx, op, rex >> 3 & 1) in LEGACY:\n            return vec(1, pfx, op, rex >> 3 & 1, 0, 0, True)', '        if (pfx, op) not in SSE and (1, pfx, op, 0) in LEGACY:\n            return vec(1, pfx, op, 0, 0, 0, True)'),
- ('x86.py', '            return vec(2 if op == 0x38 else 3, pfx, u8(), rex >> 3 & 1, 0, 0, True)', '            return vec(2 if op == 0x38 else 3, pfx, u8(), 0, 0, 0, True)'),
+ ('x86.py', '            return vec(2 if op == 0x38 else 3, pfx, op2, rex >> 3 & 1, 0, 0, True)', '            return vec(2 if op == 0x38 else 3, pfx, op2, 0, 0, 0, True)'),
  ('sse.py', "COMPARES |= {'ptest'}", 'COMPARES |= set()'),
  ('sse.py', "LEGACY = {k: e for k, e in AVX.items() if e[1] == 'xx0' or e[0] not in VEX_ONLY and e[3] is not None}", "LEGACY = {k: e for k, e in AVX.items() if e[1] == 'xx0' or e[3] is not None}"),
  ('sse.py', "LEGACY = {k: e for k, e in AVX.items() if e[1] == 'xx0' or e[0] not in VEX_ONLY and e[3] is not None}", "LEGACY = {k: e for k, e in AVX.items() if e[0] not in VEX_ONLY and e[3] is not None}"),
@@ -357,6 +357,9 @@ if pick and '/' in pick:  # a shard: every K-th from the I-th
     jobs = [j for j in enumerate(M) if j[0] % k == i]
 else:  # optional: only these
     jobs = [j for j in enumerate(M) if pick is None or str(j[0]) in pick.split(',')]
+stale = [n for n, (f, a, b) in jobs if open(os.path.join(src, 'mcv', f)).read().count(a) != 1]
+if stale:  # (found now, not hours into the run)
+    sys.exit('the text to change is not there exactly once: M' + ', M'.join(map(str, stale)))
 with ThreadPoolExecutor(max_workers=max(1, min(16, (os.cpu_count() or 2) // 2))) as ex:
     results = list(ex.map(run, jobs))
 for n, f, fails in results:

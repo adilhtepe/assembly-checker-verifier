@@ -241,5 +241,5 @@ VEX_ONLY = {'vzeroupper', 'vbroadcastss', 'vbroadcastsd', 'vbroadcastf128', 'vbr
 LEGACY = {k: e for k, e in AVX.items() if e[1] == 'xx0' or e[0] not in VEX_ONLY and e[3] is not None}
 LEGACY_MNEMONICS = {e[0][1:] for e in LEGACY.values()}
 COMPARES |= {'ptest'}
-COMPARES |= {'v' + m for m in COMPARES} | {'vptest'}
+COMPARES |= {'v' + m for m in COMPARES}
 VEX_MNEMONICS = {'v' + m for m in MNEMONICS} | {e[0] for e in AVX.values()} | {'vzeroall'}
