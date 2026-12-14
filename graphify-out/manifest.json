@@ -12,8 +12,8 @@
     "semantic_hash": ""
   },
   "mcv/analyzer.py": {
-    "mtime": 1797205457.4918652,
-    "seen": 1797206930.9919283,
+    "mtime": 1797235400.3335855,
+    "seen": 1797240406.2575595,
     "ast_hash": "93039c9dcb68583211c5c405f8e3e7cd",
     "semantic_hash": ""
   },
@@ -30,9 +30,9 @@
     "semantic_hash": ""
   },
   "mcv/semantics.py": {
-    "mtime": 1797222248.3568077,
-    "seen": 1797222396.5610263,
-    "ast_hash": "61979b77003b13343716fd68308f65c1",
+    "mtime": 1797251981.8066044,
+    "seen": 1797254841.2297144,
+    "ast_hash": "76f27d325438da1594d2c55c1bf713e5",
     "semantic_hash": ""
   },
   "mcv/verifier.py": {
@@ -42,9 +42,9 @@
     "semantic_hash": ""
   },
   "mcv/x86.py": {
-    "mtime": 1797222248.3558075,
-    "seen": 1797222396.561035,
-    "ast_hash": "485ec28e65548a100dd82d314f85409f",
+    "mtime": 1797251960.9700541,
+    "seen": 1797254841.229724,
+    "ast_hash": "6f713230c84686e8f849da44fb181377",
     "semantic_hash": ""
   },
   "tests/common.py": {
@@ -54,9 +54,9 @@
     "semantic_hash": ""
   },
   "tests/emu.py": {
-    "mtime": 1797222248.3568077,
-    "seen": 1797222396.5610685,
-    "ast_hash": "cf8b18da851df77e349ca667b5c42663",
+    "mtime": 1797252024.6397355,
+    "seen": 1797254841.2297611,
+    "ast_hash": "f6fc8444e4461b48d5e42013fb39099b",
     "semantic_hash": ""
   },
   "tests/programs/bad.c": {
@@ -84,27 +84,27 @@
     "semantic_hash": ""
   },
   "tests/test_mcv.py": {
-    "mtime": 1797222366.2078407,
-    "seen": 1797222396.5611854,
-    "ast_hash": "07eda61aa9ed76c454e6efb90815d70f",
+    "mtime": 1797254637.7463086,
+    "seen": 1797254841.229897,
+    "ast_hash": "7377c06289eb58f2cdb4ee5dc99cbcf8",
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1797222366.2628422,
-    "seen": 1797222396.5611928,
-    "ast_hash": "8b9ed041075a944227b479ab4d2ecac3",
+    "mtime": 1797254637.7473085,
+    "seen": 1797254841.2299051,
+    "ast_hash": "fd1d5d8f2c291340193655c922a9e92e",
     "semantic_hash": ""
   },
   "tests/mutants.py": {
-    "mtime": 1797222381.4152322,
-    "seen": 1797222396.5610738,
-    "ast_hash": "921746e6cfe4af832378ad9b637db68b",
+    "mtime": 1797252955.8762226,
+    "seen": 1797254841.2297692,
+    "ast_hash": "509ec45ad7ccccedd909fe89648bf9fd",
     "semantic_hash": ""
   },
   "tests/test_fuzz.py": {
-    "mtime": 1797209308.206729,
-    "seen": 1797209593.1857765,
-    "ast_hash": "325791769453cd75f476a12a5e329a2d",
+    "mtime": 1797252024.6407354,
+    "seen": 1797254841.2298946,
+    "ast_hash": "e884638e031f14809e53674b394d0717",
     "semantic_hash": ""
   },
   "tests/programs/extra.json": {
@@ -222,9 +222,9 @@
     "semantic_hash": ""
   },
   "mcv/sse.py": {
-    "mtime": 1797174343.4484708,
-    "seen": 1797175419.722131,
-    "ast_hash": "b6df7d3ec2bce6a715f8b3e1cb65b0d7",
+    "mtime": 1797251900.2574508,
+    "seen": 1797254841.229718,
+    "ast_hash": "e7f0e18f9c11a79c0d6b7a11a8ae5bb6",
     "semantic_hash": ""
   },
   "tests/emu_sse.py": {
@@ -408,15 +408,15 @@
     "semantic_hash": ""
   },
   "rust/src/semantics.rs": {
-    "mtime": 1797222289.595869,
-    "seen": 1797222396.561056,
-    "ast_hash": "71928dcee83c1d82e4fa435b45aaefe4",
+    "mtime": 1797252614.4703112,
+    "seen": 1797254841.2297475,
+    "ast_hash": "299f385de2e264598b6f76316ee61b8d",
     "semantic_hash": ""
   },
   "rust/src/sse_table.rs": {
-    "mtime": 1797205828.1928306,
-    "seen": 1797206930.9920077,
-    "ast_hash": "914990168bdf19cedc62358ba2b5b13d",
+    "mtime": 1797252586.736579,
+    "seen": 1797254841.22975,
+    "ast_hash": "525d7456a022c132cfbd9d01899c39f9",
     "semantic_hash": ""
   },
   "rust/src/verifier.rs": {
@@ -426,9 +426,9 @@
     "semantic_hash": ""
   },
   "rust/src/x86.rs": {
-    "mtime": 1797222289.595869,
-    "seen": 1797222396.5610638,
-    "ast_hash": "d4fa1a401d180270be033dbd57856b44",
+    "mtime": 1797252614.4693112,
+    "seen": 1797254841.2297559,
+    "ast_hash": "071528abad1667509248b12807bd303c",
     "semantic_hash": ""
   },
   "tests/programs/bits.json": {
@@ -438,9 +438,9 @@
     "semantic_hash": ""
   },
   "tests/rust_diff.py": {
-    "mtime": 1797209423.2146835,
-    "seen": 1797209593.1857743,
-    "ast_hash": "2d80185ed4ee8a55d698e01fccd445d3",
+    "mtime": 1797252764.1342306,
+    "seen": 1797254841.229892,
+    "ast_hash": "dbaa5e21e9549fd6d14346622f5e11be",
     "semantic_hash": ""
   },
   "tools/bench.py": {
@@ -450,9 +450,9 @@
     "semantic_hash": ""
   },
   "tools/gen_sse.py": {
-    "mtime": 1797202269.9906688,
-    "seen": 1797206930.992284,
-    "ast_hash": "01fc9481bf70ca95b0ca182857933122",
+    "mtime": 1797241279.5048032,
+    "seen": 1797249574.8401723,
+    "ast_hash": "d6bd97f9be2f9067c6f828a4ca5d63a9",
     "semantic_hash": ""
   },
   "rust/PORTING.md": {
@@ -465,6 +465,24 @@
     "mtime": 1797222366.2068408,
     "seen": 1797222396.56117,
     "ast_hash": "bd267ad08250a631bae167a3f4245fe4",
+    "semantic_hash": ""
+  },
+  "tests/emu_avx.py": {
+    "mtime": 1797252054.0635123,
+    "seen": 1797254841.2297633,
+    "ast_hash": "a18201c29ea3ecca58bd8b3e875996c6",
+    "semantic_hash": ""
+  },
+  "tests/programs/avx.json": {
+    "mtime": 1797241364.3149981,
+    "seen": 1797249574.840058,
+    "ast_hash": "d12ce8d8fffbfb9cedc73c64c7e29fb3",
+    "semantic_hash": ""
+  },
+  "tests/programs/bmi.json": {
+    "mtime": 1797254637.7453086,
+    "seen": 1797254841.2297835,
+    "ast_hash": "b032b31d81301d878c2d9bc974f91d6e",
     "semantic_hash": ""
   }
 }

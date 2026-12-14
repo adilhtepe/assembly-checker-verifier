@@ -59,7 +59,7 @@ def bad_elf():
 # ------------------------------------------------------------------ decoder
 
 _PREFIX = {'data16', 'cs', 'ds', 'es', 'ss', 'rep', 'repz', 'repnz', 'notrack', 'bnd', 'lock'}
-_SIZE = {'BYTE': 'byte', 'WORD': 'word', 'DWORD': 'dword', 'QWORD': 'qword', 'XMMWORD': 'xmmword'}
+_SIZE = {'BYTE': 'byte', 'WORD': 'word', 'DWORD': 'dword', 'QWORD': 'qword', 'XMMWORD': 'xmmword', 'YMMWORD': 'ymmword'}
 
 
 def _canon_mem(size, expr):
@@ -102,7 +102,7 @@ def canon_objdump(text):
     return (mnem,) + tuple(ops)
 
 
-def canon_mine(ins):
+def canon_mine(ins):  # (objdump prints no size for the operand of vlddqu)
     m = ins.mnem
     if m in ('nop',):
         return ('nop',)
@@ -111,18 +111,73 @@ def canon_mine(ins):
     m = {'imul1': 'imul', 'call_ind': 'call', 'jmp_ind': 'jmp', 'stos1': 'stos', 'movs1': 'movs', 'cmps1': 'cmps', 'scas1': 'scas'}.get(m, m)
     ops = []
     for o in ins.ops:
-        if o[0] in 'rhx':
+        if o[0] in 'rhxy':
             ops.append(fmt_op(o))
         elif o[0] == 'i':
             ops.append(o[1] & ((1 << (8 * ins.w)) - 1))
         else:
-            size = '' if ins.mnem == 'lea' else {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 16: 'xmmword'}[o[5]]
+            size = '' if ins.mnem in ('lea', 'vlddqu', 'lddqu') else {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 16: 'xmmword', 32: 'ymmword'}[o[5]]
             base = o[1] if o[1] in (None, 'rip') else REGS[o[1]]
             ops.append(('m', size, base, REGS[o[2]] if o[2] is not None else None, o[3],
                         0 if o[1] == 'rip' else o[4] & M64))
     if ins.target is not None:
         ops.append(ins.target)
     return (m,) + tuple(ops)
+
+
+def avx_lines(rnd):
+    """Every VEX form the decoder accepts, as raw bytes (so that objdump names each one): with the
+    two-byte prefix where it can say the same, and the three-byte one with high registers."""
+    from mcv.sse import TABLE, SHIFTS, MEM_ONLY, VEX, AVX
+    pp = {'': 0, '66': 1, 'F3': 2, 'F2': 3}
+    out = []
+
+    def emit(mp, pfx, op, w, L, nds, modrms, imm):
+        for modrm in modrms:
+            tail = {0x44: [0x24, 0x08], 0x8E: [0x00, 0x10, 0x00, 0x00]}.get(modrm, [])  # [rsp+8], [rsi+0x1000]
+            for v in ([0, 3, 9, 15] if nds else [0]):
+                last = (~v & 15) << 3 | L << 2 | pp[pfx]
+                heads = [[0xC4, rxb << 5 | mp, w << 7 | last] for rxb in (7, 3, 6, 5, 0)]
+                if mp == 1 and not w:
+                    heads += [[0xC5, 0x80 | last], [0xC5, last]]
+                for head in heads:
+                    out.append('.byte ' + ','.join('0x%02x' % b for b in head + [op, modrm] + tail + imm()))
+
+    for (pfx, op), (m, form, size) in sorted(TABLE.items()):
+        nds, l1 = VEX[(pfx, op)]
+        for L in (0, 1) if l1 else (0,):
+            regs = [0xC1, 0xFA] if (pfx, op) not in MEM_ONLY else []
+            mems = [0x07, 0x44, 0x8E] if form != 'rxr' else []
+            imm = lambda: [rnd.randrange(256)] if form == 'xxi' else [rnd.randrange(8)] if form == 'cmpi' else []
+            for w in (0, 1) if form in ('xr', 'mr', 'rx') else (0,):
+                if nds == 2:
+                    emit(1, pfx, op, w, L, 1, regs, imm)
+                    emit(1, pfx, op, w, L, 0, mems, imm)
+                else:
+                    emit(1, pfx, op, w, L, nds, regs + mems, imm)
+    for (op, k) in sorted(SHIFTS):
+        for L in (0, 1):
+            emit(1, '66', op, 0, L, 1, [0xC0 | k << 3 | 3], lambda: [rnd.randrange(256)])
+    for (mp, pfx, op, w), (m, form, nds, l0, l1) in sorted(AVX.items()):
+        for L in (0, 1):
+            if (l1 if L else l0) is None or form == 'xx0':  # (xx0: not a VEX form)
+                continue
+            if form == 'z':
+                out.append('.byte 0xc5,0x%02x,0x77' % (0xF8 | L << 2))
+                continue
+            imm = lambda: [rnd.randrange(256)] if form in ('xxi', 'mxi', 'ri', 'xri') else \
+                [rnd.randrange(16) << 4] if form == 'xx4' else []
+            emit(mp, pfx, op, w, L, nds, ([0xC1, 0xFA] if form != 'xm' else []) + [0x07, 0x44, 0x8E], imm)
+    # SSE3, SSSE3 and SSE4.1 without VEX
+    from mcv.sse import LEGACY
+    for (mp, pfx, op, w), (m, form, nds, l0, l1) in sorted(LEGACY.items()):
+        for rex in ([0x48], [0x4D]) if w else ([], [0x41], [0x44]):
+            for modrm in ([0xC1, 0xFA] if form != 'xm' else []) + [0x07, 0x44, 0x8E]:
+                tail = {0x44: [0x24, 0x08], 0x8E: [0x00, 0x10, 0x00, 0x00]}.get(modrm, [])
+                imm = [rnd.randrange(256)] if form in ('xxi', 'ri', 'xri') else []
+                esc = {1: [0x0F], 2: [0x0F, 0x38], 3: [0x0F, 0x3A]}[mp]
+                out.append('.byte ' + ','.join('0x%02x' % b for b in [int(pfx, 16)] + rex + esc + [op, modrm] + tail + imm))
+    return out
 
 
 def objdump(elf):
@@ -135,6 +190,25 @@ def objdump(elf):
         if m and '(bad)' not in m.group(2):
             insns[int(m.group(1), 16)] = m.group(2)
     return insns
+
+
+def bmi_lines(rnd):
+    """BMI1, BMI2, movbe and crc32, between registers and with memory, at both widths."""
+    out = []
+    mems = ['[rdi]', '[rsp+8]', '[rbp+r12*4-64]', '[rip+0x100]', '[r13]', '[rax+rcx*8+0x1000]']
+    for regs, ptr in ((['eax', 'ecx', 'ebx', 'esi', 'r8d', 'r13d', 'r15d', 'esp', 'ebp'], 'dword ptr '),
+                      (['rax', 'rcx', 'rbx', 'rdi', 'r9', 'r12', 'r14', 'rsp', 'rbp'], 'qword ptr ')):
+        r = lambda: rnd.choice(regs)
+        for _ in range(12):
+            for rm in (r(), ptr + rnd.choice(mems)):
+                out += ['%s %s, %s, %s' % (m, r(), r(), rm) for m in ('andn', 'pdep', 'pext', 'mulx')]
+                out += ['%s %s, %s, %s' % (m, r(), rm, r()) for m in ('bzhi', 'bextr', 'sarx', 'shlx', 'shrx')]
+                out += ['%s %s, %s' % (m, r(), rm) for m in ('blsr', 'blsmsk', 'blsi')]
+                out += ['rorx %s, %s, %d' % (r(), rm, rnd.randrange(256)), 'crc32 %s, %s' % (r(), rm)]
+            m = ptr + rnd.choice(mems)
+            out += ['movbe %s, %s' % (r(), m), 'movbe %s, %s' % (m, r()),
+                    'crc32 %s, %s' % (r(), rnd.choice(['al', 'cl', 'sil', 'r9b', 'spl'] + ['byte ptr ' + x for x in mems]))]
+    return out + ['crc32 eax, ah', 'crc32 ecx, bh']
 
 
 def sse_lines(rnd, mems):
@@ -338,7 +412,7 @@ class DecoderTest(unittest.TestCase):
                   'endbr64', 'push 5', 'push 0x12345', 'nop', 'nop dword ptr [rax+rax]',
                   'lea rax, [rip+f]', 'mov eax, dword ptr [rip+f]', 'test al, 1', 'test eax, 0x100',
                   '.size f, .-f']
-        lines[-1:-1] = sse_lines(rnd, mems)  # (inside f: before its .size)
+        lines[-1:-1] = sse_lines(rnd, mems) + avx_lines(rnd) + bmi_lines(rnd)  # (inside f: before its .size)
         src = os.path.join(_dir.name, 'enc.s')
         with open(src, 'w') as f:
             f.write('\n'.join(lines) + '\n')
@@ -349,14 +423,21 @@ class DecoderTest(unittest.TestCase):
 
     def test_rejects_outside_subset(self):
         for code in (b'\x0f\x05', b'\x64\x48\x8b\x04\x25\0\0\0\0', b'\x67\x8b\x07',
-                     b'\x0f\x6f\x07', b'\x66\x0f\x38\x00\xc1', b'\x66\xf2\x0f\x58\xc1', b'\x0f\x13\xc1',
+                     b'\x0f\x6f\x07', b'\x66\x0f\x38\x18\xc1', b'\x0f\x38\x00\xc1', b'\x66\x48\x0f\x38\x00\xc1', b'\x66\x0f\x3a\x4c\xc1\x00', b'\x66\xf2\x0f\x58\xc1', b'\x0f\x13\xc1',
                      b'\x66\x0f\xd7\x07', b'\xf2\x48\x01\x07', b'\x0f\x77', b'\x48\x0f\x10\xc1',
                      b'\x66\x0f\xc2\xc1\x08', b'\x48\x0f\xa3\x07', b'\x48\x0f\xba\x07\x05', b'\x3e\x48\x8b\x07',
-                     b'\xc5\xf8\x10\x07', b'\xf4', b'\xcd\x80', b'\x48', b'\x48\x8b',
+                     b'\xc5\xf9\x77', b'\xf4', b'\xcd\x80', b'\x48', b'\x48\x8b',
                      b'\x66' * 15 + b'\x90', b'\xc2\x08\x00', b'\x0f\x01\xd0', b'\x0f\xc7\x0f',
                      b'\xf0\x48\x01\xc8', b'\xf0\x48\x89\x07', b'\xf0\x48\x3b\x07', b'\xf0\x90',  # lock: add to a register, mov, cmp, nop
                      b'\xf2\xa4', b'\xf2\xaa', b'\xf3\xf2\xa6', b'\xf3\xac', b'\xf2\xac', b'\xfd', b'\xf0\xa6',  # repne movs, stos; both prefixes; rep lods; std; lock cmps
-                     b'\x2e\xf3\xa4', b'\x67\xf3\xa4'):                                                  # a segment or 32-bit addresses on a string
+                     b'\x2e\xf3\xa4', b'\x67\xf3\xa4',
+                     # VEX: after another prefix; vvvv where it names nothing; a scalar or a shift with what it
+                     # cannot have (L, W, a predicate above 7, low bits in a register byte); a form that is
+                     # memory only between registers, and the other way round; W on a move; a map that is not there
+                     b'\x66\xc5\xf8\x10\x07', b'\x48\xc5\xf8\x10\x07', b'\xf0\xc5\xf8\x10\x07', b'\xc5\xf0\x10\x07',
+                     b'\xc5\xf6\x58\xc1', b'\xc4\xe1\xf1\x71\xd0\x05', b'\xc5\xf0\xc2\xc1\x08',
+                     b'\xc4\xe3\x71\x4c\xc2\x31', b'\xc4\xe2\x7d\x5a\xc1', b'\xc5\xf8\x13\xc1', b'\xc5\xf8\x50\x07', b'\xc4\xe2\x71\x10\xc2',
+                     b'\xc4\xe1\xf8\x10\x07', b'\xc4\xe4\x78\x10\x07', b'\xc5\xf8\x71\xd0\x05'):                                                  # a segment or 32-bit addresses on a string
             with self.assertRaises(Unsupported, msg=code.hex()):
                 decode(code, 0, 0)
 
@@ -1529,6 +1610,54 @@ class VecTest(PairTest):
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
+class BmiTest(PairTest):
+    """bmi.s: pairs for BMI1, BMI2, movbe, crc32 and FMA."""
+    NEVER_FAULT = {'bad_movbe_ro': 'the test gives the function memory it can write'}
+
+    def setUp(self):
+        self.elf = build('bmi', ['bmi.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'bmi.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 43)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name, text in (('bad_movbe_load', 'movbe'), ('bad_movbe_ro', 'read-only'), ('bad_crc', 'crc32'),
+                           ('bad_mulx', 'mulx'), ('bad_fma32', 'vfmadd231ps'), ('bad_fma_ss', 'vfnmsub213ss'),
+                           ('bad_flags', 'region'), ('bad_andn', 'region')):
+            self.assertIn(text, results[name], name)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class AvxTest(PairTest):
+    """avx.s: pairs for AVX and AVX2 (VEX encodings, ymm registers), and for SSSE3 and SSE4.1 without VEX."""
+    NEVER_FAULT = {'bad_store_ro': 'the test gives the function memory it can write'}
+
+    def setUp(self):
+        self.elf = build('avx', ['avx.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'avx.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 40)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name, text in (('bad_load32', 'vmovdqu'), ('bad_store32', 'vmovups'), ('bad_test', 'outside region'),
+                           ('bad_spill', 'outside the frame'), ('bad_store_ro', 'read-only'),
+                           ('bad_mask32', 'outside region'), ('bad_narrow', 'vcvtpd2ps')):
+            self.assertIn(text, results[name], name)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
 class TableTest(PairTest):
     """jt.s: pairs for jumps through tables of relative offsets and of addresses (and bit tests)."""
     NEVER_FAULT = {'bad_writable_table': 'the table is as written; the point is that it might not have been',
@@ -1608,12 +1737,26 @@ class BitsTest(PairTest):
         for code in ('48 0f a3 07', '48 0f ab 07', '48 0f b3 07', '48 0f bb 07',   # bt, bts, btr, btc [rdi], rax
                      '66 0f ab c8', '66 0f a4 c8 03', '66 0f c8', '66 0f bc c1',   # 16-bit bts, shld, bswap, bsf
                      '66 f3 0f b8 c1', 'f2 0f bc c1', 'f2 48 0f b8 c1', '48 0f b8 c1',  # prefixes that mean something else, or none
-                     '0f ba 07 05', '0f ba c8'):                                   # 0F BA /0; a missing bit number
+                     '0f ba 07 05', '0f ba c8', 'f2 48 0f 12 c1',
+                     'c4 e2 74 f2 c2', 'c4 e2 74 f3 ca', 'c4 e2 70 f3 c2', 'c4 e2 70 f3 e2',   # andn, blsr with L; group 17 /0, /4
+                     'c4 e3 73 f0 c1 05', 'c4 e3 7f f0 c1 05', 'c4 e2 72 f6 c1',   # rorx with vvvv, with L; mulx with F3
+                     '0f 38 f0 c1', '0f 38 f1 c1', '66 0f 38 f0 07', 'f3 0f 38 f0 07',   # movbe between registers, 16-bit, F3
+                     '66 f2 0f 38 f1 07', 'f0 0f 38 f1 07',   # 16-bit crc32; lock movbe
+                     'c4 e2 75 99 c2', 'c4 e2 71 95 c2', '66 0f 38 98 c1'):   # a scalar FMA with L; no such FMA                                   # 0F BA /0; a missing bit number
             with self.assertRaises(Unsupported, msg=code):
                 decode(bytes.fromhex(code.replace(' ', '')), 0, 0x1000)
         for code, text in (('48 0f ba 2f 05', 'bts qword[rdi],5'), ('0f ba f0 1f', 'btr eax,31'), ('f3 48 0f bc c1', 'tzcnt rax,rcx'),
                            ('f3 0f bd c1', 'lzcnt eax,ecx'), ('f3 4c 0f b8 07', 'popcnt r8,qword[rdi]'), ('41 90', 'xchg r8d,eax'),
-                           ('90', 'nop'), ('48 91', 'xchg rcx,rax'), ('86 e1', 'xchg cl,ah'), ('49 0f cf', 'bswap r15')):
+                           ('90', 'nop'), ('48 91', 'xchg rcx,rax'), ('86 e1', 'xchg cl,ah'), ('49 0f cf', 'bswap r15'),
+                           ('c4 e2 f0 f2 07', 'andn rax,rcx,qword[rdi]'), ('c4 c2 78 f3 d9', 'blsi eax,r9d'),
+                           ('c4 e3 fb f0 c1 c8', 'rorx rax,rcx,200'), ('c4 e2 e3 f6 c2', 'mulx rax,rbx,rdx'),
+                           ('c4 e2 e8 f5 c1', 'bzhi rax,rcx,rdx'), ('c4 e2 6b f7 c1', 'shrx eax,ecx,edx'),
+                           ('48 0f 38 f0 07', 'movbe rax,qword[rdi]'), ('0f 38 f1 07', 'movbe dword[rdi],eax'),
+                           ('f2 0f 38 f0 c4', 'crc32 eax,ah'), ('f2 48 0f 38 f1 07', 'crc32 rax,qword[rdi]'),
+                           ('c4 e2 f1 b9 07', 'vfmadd231sd xmm0,xmm1,qword[rdi]'),
+                           ('c4 e2 75 a6 c2', 'vfmaddsub213ps ymm0,ymm1,ymm2'),
+                           ('66 0f 38 10 c1', 'pblendvb xmm0,xmm1,xmm0'), ('66 44 0f 38 14 07', 'blendvps xmm8,xmmword[rdi],xmm0'),
+                           ('66 0f 38 15 ca', 'blendvpd xmm1,xmm2,xmm0')):   # the blends that select by xmm0
             self.assertEqual(fmt(decode(bytes.fromhex(code.replace(' ', '')), 0, 0x1000)), text)
 
 
@@ -2181,6 +2324,7 @@ class SoundnessTest(unittest.TestCase):
         by_addr = {f.addr: f for f in funcs.values()}
         points = parsed(cert, contracts, funcs, callees)
         rnd = random.Random(11)
+        self.verified = getattr(self, 'verified', 0) + sum(why is None for why in results.values())
         for name, why in results.items():
             if why is not None:
                 continue
@@ -2438,6 +2582,17 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('fp', tag, cmd, base=FP_BASE)
+
+    def test_avx2_runs(self):
+        """The programs with loops built for AVX2: what verifies (not everything does: see the README)
+        runs in the emulator like the rest, and computes what the C source says."""
+        tags = [t for t in ('gcc-O2', 'gcc-O3', 'clang-O2', 'clang-O3') if t in configs()]
+        for tag in tags:
+            for prog in ('fp', 'fields', 'narrow', 'good', 'nest'):
+                with self.subTest(tag + ' ' + prog):
+                    self.run_all(prog, 'avx2-' + tag, configs()[tag] + ['-mavx2'], runs=12, base=FP_BASE)
+        if len(tags) == 4:
+            self.assertGreaterEqual(self.verified, 150)  # (169 with gcc 15 and clang 21)
 
     def test_min_bound_runs(self):
         for tag, cmd in configs().items():

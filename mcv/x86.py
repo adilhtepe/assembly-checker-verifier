@@ -11,7 +11,7 @@ Operands are tuples:
                                           None, or 'rip' (disp then absolute)
   ('x', index)                            xmm register (SSE: see sse.py)
 """
-from .sse import TABLE as SSE, SHIFTS as SSE_SHIFTS, MEM_ONLY as SSE_MEM_ONLY, MNEMONICS as SSE_MNEMONICS, \
+from .sse import VEX as SSE_VEX, AVX, VEX_MNEMONICS, LEGACY, LEGACY_MNEMONICS, TABLE as SSE, SHIFTS as SSE_SHIFTS, MEM_ONLY as SSE_MEM_ONLY, MNEMONICS as SSE_MNEMONICS, \
     PREDICATES as SSE_PREDICATES
 REGS = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi'] + ['r%d' % i for i in range(8, 16)]
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = range(8)
@@ -20,6 +20,10 @@ ALU = ['add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'cmp']
 SHIFT = {0: 'rol', 1: 'ror', 4: 'shl', 5: 'shr', 7: 'sar'}
 GRP3 = {2: 'not', 3: 'neg', 4: 'mul', 5: 'imul1', 6: 'div', 7: 'idiv'}
 BITS = ['bt', 'bts', 'btr', 'btc']
+# BMI1 and BMI2, by (map, prefix, opcode) after VEX (None: a group, by the reg field)
+BMI = {(2, '', 0xF2): 'andn', (2, '', 0xF3): None, (2, '', 0xF5): 'bzhi', (2, '', 0xF7): 'bextr',
+       (2, 'F2', 0xF5): 'pdep', (2, 'F3', 0xF5): 'pext', (2, 'F2', 0xF6): 'mulx', (2, 'F3', 0xF7): 'sarx',
+       (2, '66', 0xF7): 'shlx', (2, 'F2', 0xF7): 'shrx', (3, 'F2', 0xF0): 'rorx'}
 LOCKABLE = {'add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'inc', 'dec', 'neg', 'not', 'xchg', 'bts', 'btr', 'btc',
             'cmpxchg', 'xadd'}
 MAXLEN = 15
@@ -114,6 +118,19 @@ def decode(code, off, addr, end=None):
         if p66 + rep + repne > 1:
             raise Unsupported('conflicting SSE prefixes')
         pfx = '66' if p66 else 'F3' if rep else 'F2' if repne else ''
+        if op in (0x38, 0x3A):
+            op2 = u8()
+            if op == 0x38 and op2 in (0xF0, 0xF1) and pfx in ('', 'F2'):
+                g = 8 if rex & 8 else 4
+                _, rm, reg = modrm(1 if pfx and op2 == 0xF0 else g)
+                if pfx:  # crc32 of a byte, or of 4 or 8: into 32 bits
+                    return 'crc32', (R(reg, g), rm), g
+                if rm[0] != 'm':
+                    raise Unsupported('movbe between registers')
+                return 'movbe', ((R(reg, g), rm) if op2 == 0xF0 else (rm, R(reg, g))), g
+            return vec(2 if op == 0x38 else 3, pfx, op2, rex >> 3 & 1, 0, 0, True)
+        if (pfx, op) not in SSE and (1, pfx, op, rex >> 3 & 1) in LEGACY:
+            return vec(1, pfx, op, rex >> 3 & 1, 0, 0, True)
         g = 8 if rex & 8 else 4  # a general register operand: REX.W, never 66
         X = lambda o: ('x', o[1]) if o[0] == 'r' else o
         if not (pfx, op) in SSE and not (pfx == '66' and op in (0x71, 0x72, 0x73)):
@@ -156,6 +173,124 @@ def decode(code, off, addr, end=None):
                 raise Unsupported('%s predicate %d' % (mnem, k))
             return 'cmp' + SSE_PREDICATES[k] + mnem[-2:], (('x', reg), X(rm)), W
         return mnem, (('x', reg), X(rm)), W  # xx, cmp
+
+    def vex(b):
+        """An instruction with a VEX prefix (C5: two bytes, C4: three): as sse()."""
+        nonlocal xb, xx, xr
+        if p66 or rep or repne or lock or rex:
+            raise Unsupported('prefix before VEX')  # (an invalid opcode)
+        b1 = u8()
+        if b == 0xC5:
+            mp, w, b2 = 1, 0, b1
+            xr = (~b1 >> 4) & 8
+        else:
+            mp, b2 = b1 & 31, u8()
+            xr, xx, xb, w = (~b1 >> 4) & 8, (~b1 >> 3) & 8, (~b1 >> 2) & 8, b2 >> 7
+        pfx, op, L, v = ('', '66', 'F3', 'F2')[b2 & 3], u8(), (b2 >> 2) & 1, (~b2 >> 3) & 15
+        if (mp, pfx, op) in BMI:
+            return bmi(BMI[(mp, pfx, op)], 8 if w else 4, L, v)
+        return vec(mp, pfx, op, w, L, v, False)
+
+    def bmi(mnem, g, L, v):
+        """A BMI1 or BMI2 instruction, on general registers of 4 or 8 bytes: VEX.vvvv names one of them."""
+        if L:
+            raise Unsupported('%s with VEX.L = 1' % (mnem or 'vex group 17'))
+        k, rm, reg = modrm(g)
+        if mnem is None:  # group 17: the destination is vvvv
+            if k not in (1, 2, 3):
+                raise Unsupported('vex group 17 /%d' % k)
+            return ('blsr', 'blsmsk', 'blsi')[k - 1], (R(v, g), rm), g
+        if mnem == 'rorx':
+            if v:
+                raise Unsupported('rorx with VEX.vvvv')
+            return mnem, (R(reg, g), rm, ('i', imm(1) & 0xFF)), g
+        if mnem in ('andn', 'pdep', 'pext', 'mulx'):
+            return mnem, (R(reg, g), R(v, g), rm), g
+        return mnem, (R(reg, g), rm, R(v, g)), g  # bzhi, bextr, sarx, shlx, shrx
+
+    def vec(mp, pfx, op, w, L, v, legacy):
+        """The instruction of map mp (1: 0F, 2: 0F 38, 3: 0F 3A) after a VEX prefix, or, if legacy, one
+        of SSE3, SSSE3 or SSE4.1 after its mandatory prefix: the same entry without the extra register."""
+        g = 8 if w else 4
+        name = 'opcode %s%d.%s.%02x' % ('' if legacy else 'vex.', mp, pfx.lower(), op)
+
+        def K(o, kind, size):
+            if o[0] == 'r':
+                return ('r', o[1], g) if kind == 'r' else (kind, o[1])
+            return o[:5] + (size,)
+
+        if legacy:
+            if (mp, pfx, op, w) not in LEGACY:
+                raise Unsupported(name)
+        elif mp == 1 and pfx == '66' and op in (0x71, 0x72, 0x73):
+            k, rm, _ = modrm(16)
+            if w or rm[0] != 'r' or (op, k) not in SSE_SHIFTS:
+                raise Unsupported('%s /%d' % (name, k))
+            return 'v' + SSE_SHIFTS[(op, k)], (('xy'[L], v), ('xy'[L], rm[1]), ('i', imm(1))), 1
+        if (mp, pfx, op, w) in AVX:
+            mnem, form, nds, l0, l1 = AVX[(mp, pfx, op, w)]
+            sz = l1 if L else l0
+            if legacy:
+                mnem, nds = mnem[1:], 0
+            elif form == 'xx0':
+                raise Unsupported(name)
+        elif mp == 1 and (pfx, op) in SSE and (not w or SSE[(pfx, op)][1] in ('xr', 'mr', 'rx')):
+            mnem, form, size = SSE[(pfx, op)]
+            nds, l1 = SSE_VEX[(pfx, op)]
+            mnem, sz = 'v' + mnem, (l1 if L else (size, 'r' if form == 'rxr' else 'x', 'x'))
+        else:
+            raise Unsupported(name)
+        if sz is None:
+            raise Unsupported('%s with VEX.L = %d' % (name, L))
+        size, dk, sk = sz
+        if form == 'z':
+            mnem, ops = ('vzeroall' if L else mnem), ()
+        elif form in ('xr', 'mr'):
+            _, rm, reg = modrm(g)
+            if op in (0x6E, 0x7E) and g == 8:
+                mnem = 'vmovq'
+            ops = (('x', reg),) + ((('x', v),) if nds else ()) + (rm,) if form == 'xr' else (rm, ('x', reg))
+        elif form == 'rx':
+            _, rm, reg = modrm(size)
+            ops = (('r', reg, g), K(rm, 'x', size))
+        else:
+            _, rm, reg = modrm(16)
+            if rm[0] == 'r':
+                if form == 'xm' or mp == 1 and (pfx, op) in SSE_MEM_ONLY:
+                    raise Unsupported('%s between registers' % mnem)
+                if mp == 1 and op in (0x12, 0x16):
+                    mnem = {'vmovlps': 'vmovhlps', 'vmovhps': 'vmovlhps'}.get(mnem, mnem)
+            elif form == 'rxr':
+                raise Unsupported('%s with a memory operand' % mnem)
+            if nds == 2:
+                nds = int(rm[0] == 'r')
+            src, dst = K(rm, sk, size), (('r', reg, 4) if dk == 'r' else (dk, reg))
+            extra = ((dk, v),) if nds else ()
+            if form == 'mx':
+                ops = (K(rm, dk, size),) + ((('x', v),) if nds else ()) + ((sk, reg),)
+            elif form == 'mxi':
+                ops = (K(rm, dk, size), (sk, reg), ('i', imm(1)))
+            elif form == 'ri':
+                ops = (K(rm, 'r', size), ('x', reg), ('i', imm(1)))
+            elif form == 'xri':
+                ops = (dst,) + extra + (K(rm, 'r', size), ('i', imm(1)))
+            elif form == 'xxi':
+                ops = (dst,) + extra + (src, ('i', imm(1)))
+            elif form == 'xx4':
+                k = imm(1) & 0xFF
+                if k & 15:
+                    raise Unsupported('%s with low bits in its register byte' % mnem)
+                ops = (dst,) + extra + (src, (dk, k >> 4))
+            elif form == 'cmpi':
+                k = imm(1) & 0xFF
+                if k >= len(SSE_PREDICATES):
+                    raise Unsupported('%s predicate %d' % (mnem, k))
+                mnem, ops = 'vcmp' + SSE_PREDICATES[k] + mnem[-2:], (dst,) + extra + (src,)
+            else:  # xx, xm, rxr, cmp, xx0
+                ops = (dst,) + extra + (src,) + ((('x', 0),) if form == 'xx0' else ())
+        if not nds and v:
+            raise Unsupported('%s with VEX.vvvv' % mnem)  # (an invalid opcode)
+        return mnem, ops, (1 if ops and ops[-1][0] == 'i' else g)
 
     ins = Insn()
     ins.addr, ins.cc, ins.target, ins.w = addr, None, None, W
@@ -206,6 +341,8 @@ def decode(code, off, addr, end=None):
         mnem, ops = 'lea', (R(reg, W), rm)
     elif b == 0x90 and not rex & 1:
         mnem = 'nop'
+    elif b in (0xC4, 0xC5):
+        mnem, ops, ins.w = vex(b)
     elif 0x90 <= b <= 0x97:  # xchg r, rax (90 with REX.B is xchg r8, rax, not nop)
         mnem, ops = 'xchg', (R((b & 7) | xb, W), R(0, W))
     elif b == 0x98 and W >= 4:
@@ -345,10 +482,10 @@ def decode(code, off, addr, end=None):
     else:
         raise Unsupported('opcode %02x' % b)
 
-    is_sse = mnem in SSE_MNEMONICS
+    is_sse = mnem in SSE_MNEMONICS or mnem in VEX_MNEMONICS or mnem in LEGACY_MNEMONICS
     if lock and not (mnem in LOCKABLE and ops[0][0] == 'm'):  # (elsewhere the prefix is an invalid opcode)
         raise Unsupported('lock prefix on %s' % mnem)
-    if repne and not is_sse and mnem not in ('cmps', 'scas'):
+    if repne and not is_sse and mnem not in ('cmps', 'scas', 'crc32'):
         raise Unsupported('repne prefix on %s' % mnem)
     if rep and mnem not in ('endbr64', 'ret', 'nop', 'tzcnt', 'lzcnt', 'popcnt', 'stos', 'movs', 'cmps', 'scas') and not is_sse:
         raise Unsupported('rep prefix on %s' % mnem)
@@ -368,7 +505,7 @@ def decode(code, off, addr, end=None):
 
 
 _R8 = ['al', 'cl', 'dl', 'bl', 'spl', 'bpl', 'sil', 'dil']
-_SZ = {0: '', 1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 16: 'xmmword'}
+_SZ = {0: '', 1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 16: 'xmmword', 32: 'ymmword'}
 
 
 def reg_name(i, s):
@@ -386,6 +523,8 @@ def fmt_op(o):
         return reg_name(o[1], o[2])
     if o[0] == 'x':
         return 'xmm%d' % o[1]
+    if o[0] == 'y':
+        return 'ymm%d' % o[1]
     if o[0] == 'h':
         return 'acdb'[o[1]] + 'h'
     if o[0] == 'i':

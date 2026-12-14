@@ -18,7 +18,9 @@ from .domain import (loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL,
                      derived, dsym, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
                      lo_ge, hi_le, typed, meet_reg)
 from .x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI
-from .sse import MNEMONICS as SSE, COMPARES as SSE_COMPARES
+from .sse import MNEMONICS as _SSE, VEX_MNEMONICS, LEGACY_MNEMONICS, COMPARES as SSE_COMPARES
+
+SSE = _SSE | VEX_MNEMONICS | LEGACY_MNEMONICS
 
 CALLEE_SAVED = (3, 5, 12, 13, 14, 15)
 CALLER_SAVED = (0, 1, 2, 6, 7, 8, 9, 10, 11)
@@ -1440,6 +1442,31 @@ def step(ins, st, cx):
             write(st, cx, ops[0], r, w)  # (of one register with itself: the sum)
         st.flags = None
         return nxt
+    if m in ('andn', 'blsr', 'blsi', 'blsmsk', 'bzhi', 'bextr', 'pdep', 'pext', 'shrx', 'sarx', 'shlx', 'rorx'):
+        vals = {i: read(st, cx, o) for i, o in enumerate(ops) if i and o[0] != 'i'}
+        # Bits taken out of an operand, or put where its bits are, give no more than it, if it is not negative:
+        # the second source of andn, pdep and pext (their mask), the first of the others.
+        a = vals[2 if m in ('andn', 'pdep', 'pext') else 1]
+        r = TOP
+        if m not in ('blsmsk', 'sarx', 'shlx', 'rorx') and unsigned_ok(a, w, env):
+            r = Val(None, rng(0, amax(a.iv.hi, env)))
+        write(st, cx, ops[0], fit(r, w, env), w)
+        if m in ('andn', 'blsr', 'blsi', 'blsmsk', 'bzhi', 'bextr'):
+            st.flags = None  # (the others leave the flags)
+        return nxt
+    if m == 'mulx':  # rdx times the operand: the low half, then the high one (which stays, of one register)
+        read(st, cx, ops[2])
+        write(st, cx, ops[1], fit(TOP, w, env), w)
+        write(st, cx, ops[0], fit(TOP, w, env), w)
+        return nxt
+    if m == 'movbe':  # a move with the bytes reversed: any value of the width
+        read(st, cx, ops[1])
+        write(st, cx, ops[0], fit(TOP, w, env), w)
+        return nxt
+    if m == 'crc32':  # 32 bits, whatever the width
+        read(st, cx, ops[1])
+        write(st, cx, ops[0], Val(None, rng(0, (1 << 32) - 1)), w)
+        return nxt
     if m == 'bswap':  # the same bytes in another order: any value of the width; the flags stay
         write(st, cx, ops[0], fit(TOP, w, env), w)
         return nxt
@@ -1495,6 +1522,8 @@ def sse_step(ins, st, cx):
     access to an address that is not aligned faults before touching memory, like ud2: that is
     a crash, not an unsafe access, and is not ruled out.)"""
     m, ops = ins.mnem, ins.ops
+    if not ops:  # vzeroupper, vzeroall
+        return [(None, st)]
     dst = ops[0]
     for o in ops[1:] if m not in SSE_COMPARES else ops:
         if o[0] == 'm':
@@ -1504,5 +1533,7 @@ def sse_step(ins, st, cx):
     elif dst[0] == 'm':
         store(st, cx, ea(st, dst, cx), dst[5], TOP)
     elif dst[0] == 'r':
-        write(st, cx, dst, Val(None, rng(0, MASKS[m])) if m in MASKS else TOP, dst[2])
+        k = MASKS.get(m[1:] if m[0] == 'v' else m)  # (a ymm register has twice the sign bits)
+        k = k and (k if ops[1][0] == 'x' else (k + 1) ** 2 - 1)
+        write(st, cx, dst, Val(None, rng(0, k)) if k else TOP, dst[2])
     return [(None, st)]

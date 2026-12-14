@@ -946,7 +946,7 @@ fn read(st: &mut State, cx: &Ctx, op: &Op) -> Res<Val> {
             st.mem.push((*op, v.clone()));
             Ok(v)
         }
-        Op::X(_) => Ok(top()),
+        Op::X(_) | Op::Y(_) => Ok(top()),
     }
 }
 
@@ -2335,6 +2335,47 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
             }
             st.flags = None;
         }
+        "andn" | "blsr" | "blsi" | "blsmsk" | "bzhi" | "bextr" | "pdep" | "pext" | "shrx" | "sarx" | "shlx" | "rorx" => {
+            // Bits taken out of an operand, or put where its bits are, give no more than it, if it is
+            // not negative: the second source of andn, pdep and pext (their mask), the first of the others.
+            let which = if matches!(m, "andn" | "pdep" | "pext") { 2 } else { 1 };
+            let mut a = top();
+            for (i, o) in ops.iter().enumerate() {
+                if i != 0 && !matches!(o, Op::I(_)) {
+                    let v = read(&mut st, cx, o)?;
+                    if i == which {
+                        a = v;
+                    }
+                }
+            }
+            let mut r = top();
+            if !matches!(m, "blsmsk" | "sarx" | "shlx" | "rorx") && unsigned_ok(&a, w, &env) {
+                r = Val { reg: None, iv: rng(0, amax(a.iv.hi.as_ref().unwrap(), &env)) };
+            }
+            let v = fit(&r, w, &env);
+            write(&mut st, cx, &ops[0], &v, w)?;
+            if matches!(m, "andn" | "blsr" | "blsi" | "blsmsk" | "bzhi" | "bextr") {
+                st.flags = None; // (the others leave the flags)
+            }
+        }
+        "mulx" => {
+            // rdx times the operand: the low half, then the high one (which stays, of one register)
+            read(&mut st, cx, &ops[2])?;
+            let v = fit(&top(), w, &env);
+            write(&mut st, cx, &ops[1], &v, w)?;
+            write(&mut st, cx, &ops[0], &v, w)?;
+        }
+        "movbe" => {
+            // a move with the bytes reversed: any value of the width
+            read(&mut st, cx, &ops[1])?;
+            let v = fit(&top(), w, &env);
+            write(&mut st, cx, &ops[0], &v, w)?;
+        }
+        "crc32" => {
+            // 32 bits, whatever the width
+            read(&mut st, cx, &ops[1])?;
+            write(&mut st, cx, &ops[0], &Val { reg: None, iv: rng(0, (1 << 32) - 1) }, w)?;
+        }
         "bswap" => {
             // the same bytes in another order: any value of the width; the flags stay
             let v = fit(&top(), w, &env);
@@ -2402,6 +2443,9 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
 /// sign mask); a floating-point comparison leaves flags that are not modelled.
 fn sse_step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
     let (m, ops) = (ins.mnem, &ins.ops);
+    if ops.is_empty() {
+        return Ok(vec![(None, st)]); // vzeroupper, vzeroall
+    }
     let compare = COMPARES.contains(&m);
     let dst = ops[0];
     for o in if compare { &ops[..] } else { &ops[1..] } {
@@ -2415,12 +2459,15 @@ fn sse_step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
         let a = ea(&st, &dst, cx);
         store(&mut st, cx, &a, size as Int, &top())?;
     } else if let Op::R { s, .. } = dst {
-        let v = match m {
-            "movmskps" => Val { reg: None, iv: rng(0, 15) },
-            "movmskpd" => Val { reg: None, iv: rng(0, 3) },
-            "pmovmskb" => Val { reg: None, iv: rng(0, 0xFFFF) },
-            _ => top(),
+        let k: Int = match m.strip_prefix('v').unwrap_or(m) {
+            "movmskps" => 15,
+            "movmskpd" => 3,
+            "pmovmskb" => 0xFFFF,
+            _ => 0,
         };
+        // (a ymm register has twice the sign bits)
+        let k = if matches!(ops[1], Op::X(_)) { k } else { (k + 1) * (k + 1) - 1 };
+        let v = if k != 0 { Val { reg: None, iv: rng(0, k) } } else { top() };
         write(&mut st, cx, &dst, &v, s)?;
     }
     Ok(vec![(None, st)])

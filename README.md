@@ -89,8 +89,8 @@ state satisfying the contract:
    call followed by `ret`, and may not pass on a pointer into the frame it
    leaves.
 4. **Only allowed instructions execute.** Anything outside the decoded subset
-   (integer instructions and SSE/SSE2; not AVX, MMX, x87, `syscall`, segment
-   overrides, …) is rejected.
+   (integer instructions with BMI1/BMI2, SSE up to SSE4.1, AVX/AVX2 and FMA; not MMX, x87, AVX-512,
+   `syscall`, segment overrides, …) is rejected.
 5. Optionally, the return value lies in a declared range.
 
 Termination and functional correctness are not proved.
@@ -254,7 +254,30 @@ and opcode to mnemonic, operand form and memory size. Their XMM registers are
 not tracked: what the semantics checks is each memory operand, at its size (4,
 8 or 16 bytes), and a general register an SSE instruction writes becomes
 unknown, or the range of a sign mask. A floating-point comparison leaves flags
-that are not modelled, so a branch on them teaches nothing. Vector loops count
+that are not modelled, so a branch on them teaches nothing.
+
+AVX and AVX2 are the same table read through a VEX prefix (`C5` or `C4`): the
+entry of the opcode, with one more source register for most, and `L` choosing
+XMM or YMM, which doubles the memory operand of a packed instruction to 32
+bytes but not that of a shift count, a scalar or a broadcast. A second table
+holds what the `0F 38` and `0F 3A` maps add (byte shuffles, blends, widening
+moves, broadcasts, permutations, 128-bit inserts and extracts, variable
+shifts, `vptest`, `vzeroupper`). Whatever the processor would refuse is
+refused: another prefix before the VEX one, `vvvv` where it names no register,
+`L` or `W` set where they select nothing, a memory-only form between
+registers. The entries of that table that also exist without VEX (SSE3,
+SSSE3, SSE4.1: `pshufb`, `pmovzxbd`, `ptest`, `roundsd`, …) are decoded in
+that form too, with two operands and 16 bytes at most, and so are the three
+blends that select by `xmm0` (`pblendvb`, `blendvps`, `blendvpd`), which have
+no VEX form of their own. The FMA instructions are entries of the same table
+(the scalar ones read 4 or 8 bytes). BMI1 and BMI2 (`andn`, `blsr`, `bzhi`,
+`pext`, `mulx`, `shlx`, `rorx`, …) work on general registers: where bits are
+taken out of an operand that is not negative, or put where its bits are, the
+result is at most that operand, and otherwise it is unknown; those that leave
+the flags (`pdep`, `pext`, `mulx`, the three shifts, `rorx`) leave what is
+known from an earlier comparison. `movbe` is a move of unknown bytes and
+`crc32` gives 32 unknown bits. Gathers,
+masked moves, the string comparisons of SSE4.2 and AVX-512 are not decoded. Vector loops count
 in quotients: within a block, a register shifted right by `k` from a known
 non-negative `e` and scaled back by `2**j >= 2**k` is `2**(j-k) * (e - e mod
 2**k)`, exactly, and a right shift of a non-negative `e` whose remainder modulo
@@ -329,14 +352,17 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 109 tests in about twenty minutes
+`python3 -m unittest discover -s tests` runs 116 tests in about half an hour
 (five of them compare the Python verifier with the Rust one, and are skipped
 where `cargo` is not installed):
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
   objdump, every SSE form among them, both as written by GNU as and as raw
-  bytes for each table entry, so that objdump and not the table names them; 20,000 random byte strings must decode or be refused without
+  bytes for each table entry, so that objdump and not the table names them,
+  and some 40,000 VEX encodings (every entry at each `L`, with the two-byte and
+  the three-byte prefix, high registers and each kind of memory operand), and
+  the entries that exist without VEX in that form; 20,000 random byte strings must decode or be refused without
   crashing.
 - **Semantics vs the real CPU** (`tests/test_fuzz.py`). 400 random
   register-only functions, some with 32-bit arguments whose upper half is
@@ -346,6 +372,11 @@ where `cargo` is not installed):
   lockstep. The interpreter must agree with
   the CPU, every concrete register must lie inside its abstract value at every
   instruction, and no branch the abstraction calls impossible may be taken.
+  For AVX the interpreter (`tests/emu_avx.py`) is compared with a processor
+  on random functions built from every form of the tables, with VEX and without: with this
+  machine's for AVX, and with qemu's (`qemu-x86_64 -cpu max`) for AVX2, with
+  no NaN among the inputs there, since qemu does not choose between two NaN
+  operands as processors do.
 - **Safe code is accepted.** 11 C functions × 9 compiler configurations
   (gcc at `-O1`, `-O2`, `-Os`, `-O3`; clang at `-O1`, `-O2`, `-Os`, `-O3`,
   with and without loop unrolling): all 99 certify and verify. Each verified function is also run in the
@@ -475,7 +506,18 @@ where `cargo` is not installed):
   × the same 9 configurations: all 27 verify and are run.
   `tests/programs/reload.s` adds pairs for the second read: after a store,
   after the address register changed, after a call to a function that stores
-  there, at a greater width, and with a store between the test and its branch. `tests/programs/jt.s` adds
+  there, at a greater width, and with a store between the test and its branch.
+  `tests/programs/bmi.s` adds 43 functions for BMI1, BMI2, `movbe`, `crc32` and FMA:
+  an index bounded by a mask next to one that is not, a branch on the flags a
+  BMI instruction left or replaced, and memory operands of each size. The
+  emulator's versions of these instructions are compared with qemu's.
+  `tests/programs/avx.s` adds 40 functions for AVX, AVX2 and SSE4.1: 32 bytes read or
+  written where 16 would fit, the three-operand forms, scalars, broadcasts,
+  widening moves and shift counts (whose memory operand does not grow with the
+  register), a conversion that reads 32 bytes into an XMM register, the 32
+  sign bits of a YMM register taken for 16, flags after `vptest`, a general
+  register read back from a vector one, a loop over 32-byte blocks checked for
+  16, and a YMM register spilled over the return address. `tests/programs/jt.s` adds
   pairs: tables of offsets and of addresses, against an index not checked, one
   checked against one too many, a target in another function, a table in
   writable memory, a `bt` taken for the comparison before it, and a zero AND of
@@ -494,7 +536,7 @@ where `cargo` is not installed):
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
 least one test fail (the comparison with the Rust verifier is left out of
-these runs: the Python tests alone must catch each). All 270 on the list do; a weekly GitHub Actions run
+these runs: the Python tests alone must catch each). All 323 on the list do; a weekly GitHub Actions run
 (`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
@@ -586,8 +628,9 @@ function certified.
 
 ## Limits
 
-- **Instruction subset.** Integer code and SSE/SSE2 (the x86-64 baseline: build
-  without `-mavx`), no x87. The string instructions are accepted one element
+- **Instruction subset.** Integer code with BMI1/BMI2, `movbe` and `crc32`,
+  SSE up to SSE4.1, AVX/AVX2 and FMA, which is what `-march=x86-64-v3` asks
+  for; no x87, no AVX-512 (so not `-march=native` on a processor that has it). The string instructions are accepted one element
   at a time and with their repeat prefixes, going upwards only (`std` is
   refused). The elements of a repeat are checked as one access, so a fill or
   copy over a pointer field is rejected (a single `movsq` does carry a
@@ -610,6 +653,18 @@ function certified.
   that the arrays do not overlap) is rejected though safe: 2 of `fp.c`'s 72
   cases. So is gcc `-O3`'s byte fill in `narrow.c`, whose tail starts at an
   alignment peel set to a different constant on each of eight paths.
+- **Loops vectorized for AVX2 less often than for SSE2.** Of the 504
+  functions of six test programs built with their loops vectorized at the nine
+  compiler settings, 484 verify with SSE2, 483 with `-march=x86-64-v2` (no
+  instruction of those builds is refused) and about 450 with `-mavx2` or
+  `-march=x86-64-v3`. clang
+  `-Os` finishes its loops with masked loads and stores (`vpmaskmov`,
+  `vmaskmov`), which are refused: a masked access touches only the elements
+  its mask selects, and the mask is the content of a vector register, which is
+  not tracked. The rest are remainders the analyzer does not follow: after
+  blocks of 32 bytes, unrolled four times by clang, a tail of up to 31
+  elements is itself vectorized or unrolled. What does verify is run in the
+  interpreter like everything else.
 - **gcc `-O2`'s vectorized byte count** (`n += b[i] == c` over a 32-bit
   count, with SSE) is rejected: its scalar tail counts with the low 32 bits of
   a pointer, which the analysis does not follow.
@@ -652,7 +707,7 @@ function certified.
 ```
 mcv/domain.py      abstract values, entailment, branch constraints      trusted
 mcv/x86.py         instruction decoder (fail-closed)                    trusted
-mcv/sse.py         the SSE/SSE2 instructions the decoder accepts        trusted
+mcv/sse.py         the SSE and AVX instructions the decoder accepts     trusted
 mcv/semantics.py   abstract transfer function and the safety policy     trusted
 mcv/verifier.py    linear certificate checker                           trusted
 mcv/contract.py    contract parsing, ELF loading                        trusted

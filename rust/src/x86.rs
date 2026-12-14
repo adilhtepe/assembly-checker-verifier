@@ -3,7 +3,7 @@
 //! A port of mcv/x86.py, kept line for line where it can be: any byte sequence outside the
 //! subset is an error, which the verifier turns into a rejection.
 
-use crate::sse_table::{MEM_ONLY, MNEMONICS, PREDICATES, SHIFTS, TABLE};
+use crate::sse_table::{AVX, LEGACY_MNEMONICS, MEM_ONLY, MNEMONICS, VEX_ONLY, PREDICATES, SHIFTS, TABLE, VEX, VEX_MNEMONICS, VEX_SHIFTS};
 
 pub const REGS: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
@@ -39,6 +39,8 @@ pub enum Op {
     M { base: Base, idx: Option<u8>, scale: u8, disp: i64, size: u8 },
     /// xmm register
     X(u8),
+    /// ymm register
+    Y(u8),
 }
 
 impl Op {
@@ -152,7 +154,252 @@ fn x(o: Op) -> Op {
 }
 
 pub fn is_sse(mnem: &str) -> bool {
-    MNEMONICS.binary_search(&mnem).is_ok()
+    MNEMONICS.binary_search(&mnem).is_ok() || VEX_MNEMONICS.binary_search(&mnem).is_ok() || LEGACY_MNEMONICS.binary_search(&mnem).is_ok()
+}
+
+/// An operand of a VEX instruction: a register of the kind given, or memory of the size given.
+fn kind(o: Op, k: u8, size: u8, g: u8) -> Op {
+    match o {
+        Op::R { i, .. } => match k {
+            b'r' => Op::R { i, s: g },
+            b'y' => Op::Y(i),
+            _ => Op::X(i),
+        },
+        Op::M { base, idx, scale, disp, .. } => Op::M { base, idx, scale, disp, size },
+        o => o,
+    }
+}
+
+fn vreg(k: u8, i: u8) -> Op {
+    if k == b'y' {
+        Op::Y(i)
+    } else {
+        Op::X(i)
+    }
+}
+
+/// An instruction with a VEX prefix (C5: two bytes, C4: three): (mnemonic, operands, width).
+fn vex(d: &mut Dec, b: u8) -> Res<(&'static str, Vec<Op>, u8)> {
+    let b1 = d.u8()?;
+    let (mp, w, b2);
+    if b == 0xC5 {
+        mp = 1;
+        w = 0;
+        b2 = b1;
+        d.xr = (!b1 >> 4) & 8;
+    } else {
+        mp = b1 & 31;
+        b2 = d.u8()?;
+        d.xr = (!b1 >> 4) & 8;
+        d.xx = (!b1 >> 3) & 8;
+        d.xb = (!b1 >> 2) & 8;
+        w = b2 >> 7;
+    }
+    let op = d.u8()?;
+    let (pfx, l, v) = (b2 & 3, (b2 >> 2) & 1, (!b2 >> 3) & 15);
+    // BMI1 and BMI2, by (map, prefix, opcode); "" is a group, by the reg field
+    let bmi = match (mp, pfx, op) {
+        (2, 0, 0xF2) => Some("andn"),
+        (2, 0, 0xF3) => Some(""),
+        (2, 0, 0xF5) => Some("bzhi"),
+        (2, 0, 0xF7) => Some("bextr"),
+        (2, 3, 0xF5) => Some("pdep"),
+        (2, 2, 0xF5) => Some("pext"),
+        (2, 3, 0xF6) => Some("mulx"),
+        (2, 2, 0xF7) => Some("sarx"),
+        (2, 1, 0xF7) => Some("shlx"),
+        (2, 3, 0xF7) => Some("shrx"),
+        (3, 3, 0xF0) => Some("rorx"),
+        _ => None,
+    };
+    if let Some(mnem) = bmi {
+        // on general registers of 4 or 8 bytes: VEX.vvvv names one of them
+        let g: u8 = if w != 0 { 8 } else { 4 };
+        if l != 0 {
+            return Err(format!("{} with VEX.L = 1", if mnem.is_empty() { "vex group 17" } else { mnem }));
+        }
+        let (k, rm, reg) = d.modrm(g)?;
+        if mnem.is_empty() {
+            // group 17: the destination is vvvv
+            let m = match k {
+                1 => "blsr",
+                2 => "blsmsk",
+                3 => "blsi",
+                _ => return Err(format!("vex group 17 /{}", k)),
+            };
+            return Ok((m, vec![d.r(v, g), rm], g));
+        }
+        if mnem == "rorx" {
+            if v != 0 {
+                return Err("rorx with VEX.vvvv".into());
+            }
+            let i = d.imm(1)? & 0xFF;
+            return Ok((mnem, vec![d.r(reg, g), rm, Op::I(i)], g));
+        }
+        if matches!(mnem, "andn" | "pdep" | "pext" | "mulx") {
+            return Ok((mnem, vec![d.r(reg, g), d.r(v, g), rm], g));
+        }
+        return Ok((mnem, vec![d.r(reg, g), rm, d.r(v, g)], g)); // bzhi, bextr, sarx, shlx, shrx
+    }
+    vec(d, mp, pfx, op, w, l, v, false)
+}
+
+/// Is this entry of AVX also an instruction without VEX (SSE3, SSSE3, SSE4.1)?
+fn legacy_entry(mp: u8, pfx: u8, op: u8, w: u8) -> bool {
+    AVX.iter().any(|e| e.0 == mp && e.1 == pfx && e.2 == op && e.3 == w && (e.5 == "xx0" || (e.7).0 != 255 && !VEX_ONLY.contains(&e.4)))
+}
+
+/// The instruction of map mp (1: 0F, 2: 0F 38, 3: 0F 3A) after a VEX prefix, or, if legacy, one of
+/// SSE3, SSSE3 or SSE4.1 after its mandatory prefix: the same entry without the extra register.
+#[allow(clippy::too_many_arguments)]
+fn vec(d: &mut Dec, mp: u8, pfx: u8, op: u8, w: u8, l: u8, v: u8, legacy: bool) -> Res<(&'static str, Vec<Op>, u8)> {
+    let g: u8 = if w != 0 { 8 } else { 4 };
+    let name =
+        || format!("opcode {}{}.{}.{:02x}", if legacy { "" } else { "vex." }, mp, ["", "66", "f3", "f2"][pfx as usize], op);
+    if legacy {
+        if !legacy_entry(mp, pfx, op, w) {
+            return Err(name());
+        }
+    } else if mp == 1 && pfx == 1 && matches!(op, 0x71 | 0x72 | 0x73) {
+        let (k, rm, _) = d.modrm(16)?;
+        let found = VEX_SHIFTS.iter().find(|e| e.0 == op && e.1 == k).map(|e| e.2);
+        return match (found, rm) {
+            (Some(m), Op::R { i, .. }) if w == 0 => {
+                let yk = if l != 0 { b'y' } else { b'x' };
+                Ok((m, vec![vreg(yk, v), vreg(yk, i), Op::I(d.imm(1)?)], 1))
+            }
+            _ => Err(format!("{} /{}", name(), k)),
+        };
+    }
+    let (mut mnem, form, mut nds, sz): (&'static str, &'static str, u8, (u8, u8, u8));
+    if let Some(e) = AVX.iter().find(|e| e.0 == mp && e.1 == pfx && e.2 == op && e.3 == w) {
+        mnem = e.4;
+        form = e.5;
+        nds = e.6;
+        sz = if l != 0 { e.8 } else { e.7 };
+        if legacy {
+            mnem = &mnem[1..];
+            nds = 0;
+        } else if form == "xx0" {
+            return Err(name());
+        }
+    } else {
+        let t = if mp == 1 { TABLE.iter().find(|e| e.0 == pfx && e.1 == op) } else { None };
+        match t {
+            Some(t) if w == 0 || matches!(t.3, "xr" | "mr" | "rx") => {
+                let e = VEX.iter().find(|e| e.0 == pfx && e.1 == op).unwrap();
+                mnem = e.2;
+                form = t.3;
+                nds = e.3;
+                sz = if l != 0 { e.4 } else { (t.4, if form == "rxr" { b'r' } else { b'x' }, b'x') };
+            }
+            _ => return Err(name()),
+        }
+    }
+    if sz.0 == 255 {
+        return Err(format!("{} with VEX.L = {}", name(), l));
+    }
+    let (size, dk, sk) = sz;
+    let ops: Vec<Op>;
+    if form == "z" {
+        if l != 0 {
+            mnem = "vzeroall";
+        }
+        ops = vec![];
+    } else if form == "xr" || form == "mr" {
+        let (_, rm, reg) = d.modrm(g)?;
+        if (op == 0x6E || op == 0x7E) && g == 8 {
+            mnem = "vmovq";
+        }
+        ops = if form == "mr" {
+            vec![rm, Op::X(reg)]
+        } else if nds != 0 {
+            vec![Op::X(reg), Op::X(v), rm]
+        } else {
+            vec![Op::X(reg), rm]
+        };
+    } else if form == "rx" {
+        let (_, rm, reg) = d.modrm(size)?;
+        ops = vec![Op::R { i: reg, s: g }, kind(rm, b'x', size, g)];
+    } else {
+        let (_, rm, reg) = d.modrm(16)?;
+        if rm.is_reg() {
+            if form == "xm" || mp == 1 && MEM_ONLY.contains(&(pfx, op)) {
+                return Err(format!("{} between registers", mnem));
+            }
+            if mp == 1 && (op == 0x12 || op == 0x16) {
+                mnem = match mnem {
+                    "vmovlps" => "vmovhlps",
+                    "vmovhps" => "vmovlhps",
+                    m => m,
+                };
+            }
+        } else if form == "rxr" {
+            return Err(format!("{} with a memory operand", mnem));
+        }
+        if nds == 2 {
+            nds = rm.is_reg() as u8;
+        }
+        let src = kind(rm, sk, size, g);
+        let dst = if dk == b'r' { Op::R { i: reg, s: 4 } } else { vreg(dk, reg) };
+        let mut o = vec![dst];
+        if nds != 0 {
+            o.push(vreg(dk, v));
+        }
+        match form {
+            "mx" => {
+                o = vec![kind(rm, dk, size, g)];
+                if nds != 0 {
+                    o.push(Op::X(v));
+                }
+                o.push(vreg(sk, reg));
+            }
+            "mxi" => o = vec![kind(rm, dk, size, g), vreg(sk, reg), Op::I(d.imm(1)?)],
+            "ri" => o = vec![kind(rm, b'r', size, g), Op::X(reg), Op::I(d.imm(1)?)],
+            "xri" => {
+                o.push(kind(rm, b'r', size, g));
+                o.push(Op::I(d.imm(1)?));
+            }
+            "xxi" => {
+                o.push(src);
+                o.push(Op::I(d.imm(1)?));
+            }
+            "xx4" => {
+                let k = (d.imm(1)? & 0xFF) as u8;
+                if k & 15 != 0 {
+                    return Err(format!("{} with low bits in its register byte", mnem));
+                }
+                o.push(src);
+                o.push(vreg(dk, k >> 4));
+            }
+            "cmpi" => {
+                let k = (d.imm(1)? & 0xFF) as usize;
+                if k >= PREDICATES.len() {
+                    return Err(format!("{} predicate {}", mnem, k));
+                }
+                mnem = vex_name(format!("vcmp{}{}", PREDICATES[k], &mnem[mnem.len() - 2..]));
+                o.push(src);
+            }
+            "xx0" => {
+                o.push(src);
+                o.push(Op::X(0));
+            }
+            _ => o.push(src), // xx, xm, rxr, cmp
+        }
+        ops = o;
+    }
+    if nds == 0 && v != 0 {
+        return Err(format!("{} with VEX.vvvv", mnem)); // (an invalid opcode)
+    }
+    let width = if matches!(ops.last(), Some(Op::I(_))) { 1 } else { g };
+    Ok((mnem, ops, width))
+}
+
+fn vex_name(s: String) -> &'static str {
+    match VEX_MNEMONICS.binary_search(&s.as_str()) {
+        Ok(k) => VEX_MNEMONICS[k],
+        Err(_) => unreachable!(),
+    }
 }
 
 fn static_name(s: String) -> &'static str {
@@ -264,6 +511,14 @@ pub fn decode(code: &[u8], off: usize, addr: u64) -> Res<Insn> {
         ops = vec![d.r(reg, w_), rm];
     } else if b == 0x90 && rex & 1 == 0 {
         mnem = "nop";
+    } else if b == 0xC4 || b == 0xC5 {
+        if p66 || rep || repne || lock || rex != 0 {
+            return Err("prefix before VEX".into()); // (an invalid opcode)
+        }
+        let (m, o, width) = vex(&mut d, b)?;
+        mnem = m;
+        ops = o;
+        w = width;
     } else if (0x90..=0x97).contains(&b) {
         // xchg r, rax (90 with REX.B is xchg r8, rax, not nop)
         mnem = "xchg";
@@ -517,6 +772,33 @@ pub fn decode(code: &[u8], off: usize, addr: u64) -> Res<Insn> {
             let g: u8 = if rex & 8 != 0 { 8 } else { 4 }; // a general register operand: REX.W, never 66
             let shift = pfx == 1 && matches!(op, 0x71 | 0x72 | 0x73);
             let ent = sse_entry(pfx, op);
+            let old = if op == 0x38 || op == 0x3A {
+                let o2 = d.u8()?;
+                if op == 0x38 && matches!(o2, 0xF0 | 0xF1) && matches!(pfx, 0 | 3) {
+                    let (_, rm, reg) = d.modrm(if pfx != 0 && o2 == 0xF0 { 1 } else { g })?;
+                    if pfx != 0 {
+                        // crc32 of a byte, or of 4 or 8: into 32 bits
+                        Some(("crc32", vec![d.r(reg, g), rm], g))
+                    } else if !matches!(rm, Op::M { .. }) {
+                        return Err("movbe between registers".into());
+                    } else if o2 == 0xF0 {
+                        Some(("movbe", vec![d.r(reg, g), rm], g))
+                    } else {
+                        Some(("movbe", vec![rm, d.r(reg, g)], g))
+                    }
+                } else {
+                    Some(vec(&mut d, if op == 0x38 { 2 } else { 3 }, pfx, o2, (rex >> 3) & 1, 0, 0, true)?)
+                }
+            } else if ent.is_none() && legacy_entry(1, pfx, op, (rex >> 3) & 1) {
+                Some(vec(&mut d, 1, pfx, op, (rex >> 3) & 1, 0, 0, true)?)
+            } else {
+                None
+            };
+            if let Some((m, o, width)) = old {
+                mnem = m;
+                ops = o;
+                w = width;
+            } else {
             let bad = || format!("opcode {}0f {:02x}", ["", "66 ", "f3 ", "f2 "][pfx as usize], op);
             if ent.is_none() && !shift {
                 return Err(bad());
@@ -589,6 +871,7 @@ pub fn decode(code: &[u8], off: usize, addr: u64) -> Res<Insn> {
                 }
                 mnem = m;
             }
+            }
         }
     } else {
         return Err(format!("opcode {:02x}", b));
@@ -598,7 +881,7 @@ pub fn decode(code: &[u8], off: usize, addr: u64) -> Res<Insn> {
     if lock && !(LOCKABLE.contains(&mnem) && ops.first().map_or(false, |o| o.is_mem())) {
         return Err(format!("lock prefix on {}", mnem)); // (elsewhere the prefix is an invalid opcode)
     }
-    if repne && !sse && !matches!(mnem, "cmps" | "scas") {
+    if repne && !sse && !matches!(mnem, "cmps" | "scas" | "crc32") {
         return Err(format!("repne prefix on {}", mnem));
     }
     if rep && !matches!(mnem, "endbr64" | "ret" | "nop" | "tzcnt" | "lzcnt" | "popcnt" | "stos" | "movs" | "cmps" | "scas") && !sse {
@@ -647,6 +930,7 @@ fn sz(size: u8) -> &'static str {
         4 => "dword",
         8 => "qword",
         16 => "xmmword",
+        32 => "ymmword",
         _ => "",
     }
 }
@@ -655,6 +939,7 @@ pub fn fmt_op(o: &Op) -> String {
     match *o {
         Op::R { i, s } => reg_name(i, s),
         Op::X(i) => format!("xmm{}", i),
+        Op::Y(i) => format!("ymm{}", i),
         Op::H { i } => format!("{}h", ["a", "c", "d", "b"][i as usize]),
         Op::I(v) => v.to_string(),
         Op::M { base, idx, scale, disp, size } => {

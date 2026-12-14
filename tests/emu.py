@@ -8,9 +8,12 @@ the memory the contract grants.
 from math import gcd
 from mcv.domain import derived, srange, Aff, Val, LOOP_SYMS
 from mcv.semantics import Ctx, initial_state, step, STACK, bool_fact
-from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, decode
-from mcv.sse import MNEMONICS as SSE_MNEMONICS, COMPARES as SSE_COMPARES
+from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, decode, Insn
+from mcv.sse import MNEMONICS as SSE_MNEMONICS, VEX_MNEMONICS, COMPARES as SSE_COMPARES, LEGACY, LEGACY_MNEMONICS
+
+LEGACY_NDS = {e[0][1:]: e[2] for e in LEGACY.values()}
 import emu_sse
+import emu_avx
 
 M64 = (1 << 64) - 1
 SENTINEL = 0xDEAD0000
@@ -52,6 +55,7 @@ class Cpu:
     def __init__(self, regs, xmm=None):
         self.r = list(regs)
         self.x = list(xmm) if xmm is not None else [0] * 16
+        self.xh = [v >> 64 | (v & M64) << 64 for v in self.x]  # the high halves of the ymm registers (anything)
         self.zf = self.sf = self.cf = self.of = False
         self.pf = None  # known only after an SSE comparison
 
@@ -78,8 +82,9 @@ def _sx(v, s):
 
 KEEPS_FLAGS = {'nop', 'endbr64', 'jmp', 'jcc', 'call', 'ret', 'call_ind', 'jmp_ind', 'mov', 'lea', 'movzx', 'movsx',
                'movsxd', 'push', 'pop', 'leave', 'cmov', 'set', 'cdqe', 'cwde', 'cqo', 'cdq', 'xchg', 'bswap',
-               'cmc', 'clc', 'stc', 'stos', 'movs', 'stos1', 'movs1', 'lods'} | \
-    (SSE_MNEMONICS - SSE_COMPARES)
+               'cmc', 'clc', 'stc', 'stos', 'movs', 'stos1', 'movs1', 'lods', 'pdep', 'pext', 'mulx', 'sarx', 'shlx',
+               'shrx', 'rorx', 'movbe', 'crc32'} | \
+    ((SSE_MNEMONICS | VEX_MNEMONICS | LEGACY_MNEMONICS) - SSE_COMPARES)
 
 
 def execute(ins, c, mem):
@@ -129,6 +134,19 @@ def execute(ins, c, mem):
         c.pf = None  # (the interpreter does not compute parity for integer results)
     if m in SSE_MNEMONICS:
         emu_sse.execute(ins, c, get, put, mem.read, lambda a, n, v: mem.write(a, n, v), ea)
+        return nxt
+    if m in VEX_MNEMONICS:
+        emu_avx.execute(ins, c, get, put, mem.read, lambda a, n, v: mem.write(a, n, v), ea)
+        return nxt
+    if m in LEGACY_MNEMONICS:  # the VEX form with the destination as the first source; the high half stays
+        d = ops[0]
+        high = c.xh[d[1]] if d[0] == 'x' else None
+        v = Insn()
+        v.addr, v.size, v.w, v.cc, v.target, v.mnem = ins.addr, ins.size, ins.w, None, None, 'v' + m
+        v.ops = ops[:1] + ops if LEGACY_NDS[m] else ops  # (blends by xmm0 name it last, as the VEX form does)
+        emu_avx.execute(v, c, get, put, mem.read, lambda a, n, v: mem.write(a, n, v), ea)
+        if high is not None:
+            c.xh[d[1]] = high
         return nxt
     if m in ('nop', 'endbr64'):
         pass
@@ -206,6 +224,54 @@ def execute(ins, c, mem):
         a = get(ops[1])
         put(ops[0], bin(a).count('1'), w)
         c.zf, c.cf, c.of, c.sf = a == 0, False, False, False
+    elif m in ('andn', 'blsr', 'blsmsk', 'blsi', 'bzhi', 'bextr'):
+        a, bits = get(ops[1]), 8 * w
+        if m == 'andn':
+            r, c.cf = ~a & get(ops[2]) & _mask(w), False
+        elif m == 'blsr':
+            r, c.cf = a & (a - 1) & _mask(w), a == 0
+        elif m == 'blsmsk':
+            r, c.cf = (a ^ (a - 1)) & _mask(w), a == 0
+        elif m == 'blsi':
+            r, c.cf = a & -a & _mask(w), a != 0
+        elif m == 'bzhi':
+            n = get(ops[2]) & 0xFF
+            r, c.cf = (a & ((1 << n) - 1) if n < bits else a), n >= bits
+        else:
+            ctl = get(ops[2])
+            r, c.cf = (a >> (ctl & 0xFF)) & ((1 << (ctl >> 8 & 0xFF)) - 1) & _mask(w), False
+        zs(r)
+        c.of = False
+        if m == 'bextr':
+            c.sf = None  # (undefined)
+        put(ops[0], r, w)
+    elif m in ('pdep', 'pext'):
+        a, mask, r, k = get(ops[1]), get(ops[2]), 0, 0
+        for i in range(8 * w):
+            if mask >> i & 1:
+                r |= (a >> k & 1) << i if m == 'pdep' else (a >> i & 1) << k
+                k += 1
+        put(ops[0], r, w)
+    elif m == 'mulx':
+        t = get(('r', RDX, w)) * get(ops[2])
+        put(ops[1], t, w)
+        put(ops[0], t >> (8 * w), w)
+    elif m in ('sarx', 'shlx', 'shrx'):
+        a, k = get(ops[1]), get(ops[2]) & (8 * w - 1)
+        if m == 'sarx' and _sign(a, w):
+            a -= 1 << (8 * w)
+        put(ops[0], a << k if m == 'shlx' else a >> k, w)
+    elif m == 'rorx':
+        a, k = get(ops[1]), ops[2][1] & (8 * w - 1)
+        put(ops[0], a >> k | a << (8 * w - k), w)
+    elif m == 'movbe':
+        put(ops[0], int.from_bytes(get(ops[1]).to_bytes(w, 'little'), 'big'), w)
+    elif m == 'crc32':
+        n = ops[1][5] if ops[1][0] == 'm' else 1 if ops[1][0] == 'h' else ops[1][2]
+        r = get(ops[0]) & 0xFFFFFFFF ^ get(ops[1])
+        for _ in range(8 * n):
+            r = r >> 1 ^ (0x82F63B78 if r & 1 else 0)
+        put(ops[0], r, w)
     elif m in ('shld', 'shrd'):
         a, b, k, bits = get(ops[0]), get(ops[1]), get(ops[2], 1) & (63 if w == 8 else 31), 8 * w
         r = a
@@ -396,7 +462,13 @@ def _bind(inv, defs, cpu, bases, syms, where):
         ok = [x // k for x in (t, t - (1 << 64)) if x % k == 0 and lo <= x // k <= hi]
         if not ok:
             raise SoundnessBug('%s: no value of %s fits register %s' % (where, v, REGS[r]))
-        syms[v] = ok[0]
+        # An invariant holds if some value of its symbols makes it true: where two fit the register
+        # (a symbol with no range, which may be negative), take one the facts allow.
+        def allowed(x):
+            syms[v] = x
+            return all(_eval(f, syms) <= 0 for f in inv.env.get('<=', ())
+                       if not any(y in todo or y in LOOP_SYMS and y not in syms for y, _ in f.t))
+        syms[v] = next((x for x in ok if allowed(x)), ok[0])
 
 
 def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):

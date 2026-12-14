@@ -97,3 +97,149 @@ MEM_ONLY = {(p, op) for p in ('', '66') for op in (0x13, 0x17)} | {('66', 0x12),
 COMPARES = {m for m, form, _ in TABLE.values() if form == 'cmp'}
 MNEMONICS = {m for m, form, _ in TABLE.values() if form != 'cmpi'} | set(SHIFTS.values()) | \
     {'movq', 'movhlps', 'movlhps'} | {'cmp' + p + k for p in PREDICATES for k in ('ps', 'pd', 'ss', 'sd')}
+
+
+# ---- AVX / AVX2: the VEX encodings (C5 and C4 prefixes) ----
+# A VEX instruction of the 0F map is the TABLE entry of its opcode, named with a leading 'v',
+# with L choosing XMM (0) or YMM (1) and, for most, one more source register (vvvv) before the
+# last operand. VEX[(prefix, opcode)] = (nds, l1):
+#   nds  0: no extra register (vvvv must be 1111); 1: one; 2: one, but only between registers
+#   l1   None if L = 1 is refused, else (memory size, destination kind, source kind), kinds
+#        being 'x' (xmm), 'y' (ymm) or 'r' (general register)
+# At L = 0 the sizes and kinds are those of the legacy form.
+VEX = {}
+_COUNT_SHIFTS = (0xD1, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3)  # the count is an xmm or 16 bytes, at either L
+
+
+def _vex_entry(pfx, op, form, size):
+    scalar = pfx in ('F3', 'F2')
+    yy = (32, 'y', 'y')
+    if op in (0x10, 0x11):
+        return (2, None) if scalar else (0, yy)
+    if op in (0x12, 0x16):
+        return 1, None
+    if op in (0x14, 0x15, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F, 0xC2, 0xC6):
+        return 1, (None if scalar else yy)
+    if op == 0x51:
+        return (1, None) if scalar else (0, yy)
+    if op in (0x28, 0x29, 0x5B, 0x6F, 0x7F, 0x70):
+        return 0, yy
+    if op == 0x2A:
+        return 1, None
+    if op in (0x50, 0xD7):
+        return 0, (0, 'r', 'y')
+    if op == 0x5A:
+        return {'': (0, (16, 'y', 'x')), '66': (0, (32, 'x', 'y'))}.get(pfx, (1, None))
+    if op == 0xE6:
+        return 0, ((16, 'y', 'x') if pfx == 'F3' else (32, 'x', 'y'))
+    if form == 'xx' and pfx == '66' and (0x60 <= op <= 0x6D or 0x74 <= op <= 0x76 or op >= 0xD1):
+        return 1, ((16, 'y', 'x') if op in _COUNT_SHIFTS else yy)
+    return 0, None  # 13, 17, 2C, 2D, 2E, 2F, 6E, 7E, D6
+
+
+for (_pfx, _op), (_m, _form, _size) in TABLE.items():
+    VEX[(_pfx, _op)] = _vex_entry(_pfx, _op, _form, _size)
+
+# The instructions of the 0F 38 and 0F 3A maps, and those that exist only with VEX.
+# AVX[(map, prefix, opcode, W)] = (mnemonic, form, nds, l0, l1); map 1 is 0F, 2 is 0F 38, 3 is 0F 3A;
+# l0 and l1 are None (refused) or (memory size, destination kind, source kind). Forms, besides
+# xx, xxi and cmp as above:
+#   z    no operands (L names it)                  xm   xmm <- memory only
+#   mxi  x/m <- xmm, imm8 (a store)      ri   r/m (GPR) <- xmm, imm8
+#   xri  xmm <- [vvvv,] r/m (GPR), imm8  xx4  xmm <- vvvv, xmm/m, xmm named by an imm8
+#   xx0  xmm <- xmm/m, by xmm0 (not a VEX form)
+# For ri and xri the size is that of the memory operand; the register is 32 bits, 64 with W.
+AVX = {}
+
+
+def _avx(mp, op, mnem, form='xx', nds=1, l0=(16, 'x', 'x'), l1=(32, 'y', 'y'), pfx='66', w=0):
+    AVX[(mp, pfx, op, w)] = (mnem, form, nds, l0, l1)
+
+
+_avx(1, 0x77, 'vzeroupper', 'z', 0, (0, 'x', 'x'), (0, 'x', 'x'), pfx='')  # with L = 1: vzeroall
+_avx(1, 0x12, 'vmovddup', 'xx', 0, (8, 'x', 'x'), pfx='F2')      # SSE3, in its VEX forms only
+_avx(1, 0x12, 'vmovsldup', 'xx', 0, pfx='F3')
+_avx(1, 0x16, 'vmovshdup', 'xx', 0, pfx='F3')
+_avx(1, 0xF0, 'vlddqu', 'xm', 0, (16, 'x', 'x'), pfx='F2')
+for _op, _m in {0x00: 'pshufb', 0x01: 'phaddw', 0x02: 'phaddd', 0x03: 'phaddsw', 0x04: 'pmaddubsw', 0x05: 'phsubw',
+                0x06: 'phsubd', 0x07: 'phsubsw', 0x08: 'psignb', 0x09: 'psignw', 0x0A: 'psignd', 0x0B: 'pmulhrsw',
+                0x28: 'pmuldq', 0x29: 'pcmpeqq', 0x2B: 'packusdw', 0x37: 'pcmpgtq', 0x38: 'pminsb', 0x39: 'pminsd',
+                0x3A: 'pminuw', 0x3B: 'pminud', 0x3C: 'pmaxsb', 0x3D: 'pmaxsd', 0x3E: 'pmaxuw', 0x3F: 'pmaxud',
+                0x40: 'pmulld'}.items():
+    _avx(2, _op, 'v' + _m)
+for _op, _m in {0x1C: 'pabsb', 0x1D: 'pabsw', 0x1E: 'pabsd'}.items():
+    _avx(2, _op, 'v' + _m, nds=0)
+_avx(2, 0x17, 'vptest', 'cmp', 0)
+for _op, (_m, _s) in {0x20: ('bw', 8), 0x21: ('bd', 4), 0x22: ('bq', 2), 0x23: ('wd', 8), 0x24: ('wq', 4),
+                      0x25: ('dq', 8)}.items():
+    _avx(2, _op, 'vpmovsx' + _m, 'xx', 0, (_s, 'x', 'x'), (2 * _s, 'y', 'x'))
+    _avx(2, _op + 0x10, 'vpmovzx' + _m, 'xx', 0, (_s, 'x', 'x'), (2 * _s, 'y', 'x'))
+_avx(2, 0x18, 'vbroadcastss', 'xx', 0, (4, 'x', 'x'), (4, 'y', 'x'))
+_avx(2, 0x19, 'vbroadcastsd', 'xx', 0, None, (8, 'y', 'x'))
+_avx(2, 0x1A, 'vbroadcastf128', 'xm', 0, None, (16, 'y', 'x'))
+_avx(2, 0x5A, 'vbroadcasti128', 'xm', 0, None, (16, 'y', 'x'))
+for _op, (_m, _s) in {0x58: ('d', 4), 0x59: ('q', 8), 0x78: ('b', 1), 0x79: ('w', 2)}.items():
+    _avx(2, _op, 'vpbroadcast' + _m, 'xx', 0, (_s, 'x', 'x'), (_s, 'y', 'x'))
+_avx(2, 0x16, 'vpermps', l0=None)
+_avx(2, 0x36, 'vpermd', l0=None)
+for _w in (0, 1):
+    _avx(2, 0x45, 'vpsrlv' + 'dq'[_w], w=_w)
+    _avx(2, 0x47, 'vpsllv' + 'dq'[_w], w=_w)
+_avx(2, 0x46, 'vpsravd')
+_avx(3, 0x00, 'vpermq', 'xxi', 0, None, w=1)
+_avx(3, 0x01, 'vpermpd', 'xxi', 0, None, w=1)
+_avx(3, 0x04, 'vpermilps', 'xxi', 0)
+_avx(3, 0x05, 'vpermilpd', 'xxi', 0)
+_avx(3, 0x06, 'vperm2f128', 'xxi', 1, None)
+_avx(3, 0x46, 'vperm2i128', 'xxi', 1, None)
+for _op, _m in {0x02: 'vpblendd', 0x0C: 'vblendps', 0x0D: 'vblendpd', 0x0E: 'vpblendw', 0x0F: 'vpalignr'}.items():
+    _avx(3, _op, _m, 'xxi')
+_avx(3, 0x18, 'vinsertf128', 'xxi', 1, None, (16, 'y', 'x'))
+_avx(3, 0x38, 'vinserti128', 'xxi', 1, None, (16, 'y', 'x'))
+_avx(3, 0x19, 'vextractf128', 'mxi', 0, None, (16, 'x', 'y'))
+_avx(3, 0x39, 'vextracti128', 'mxi', 0, None, (16, 'x', 'y'))
+_avx(3, 0x14, 'vpextrb', 'ri', 0, (1, 'r', 'x'), None)
+_avx(3, 0x15, 'vpextrw', 'ri', 0, (2, 'r', 'x'), None)
+_avx(3, 0x16, 'vpextrd', 'ri', 0, (4, 'r', 'x'), None)
+_avx(3, 0x16, 'vpextrq', 'ri', 0, (8, 'r', 'x'), None, w=1)
+_avx(3, 0x17, 'vextractps', 'ri', 0, (4, 'r', 'x'), None)
+_avx(3, 0x20, 'vpinsrb', 'xri', 1, (1, 'x', 'r'), None)
+_avx(3, 0x22, 'vpinsrd', 'xri', 1, (4, 'x', 'r'), None)
+_avx(3, 0x22, 'vpinsrq', 'xri', 1, (8, 'x', 'r'), None, w=1)
+_avx(3, 0x21, 'vinsertps', 'xxi', 1, (4, 'x', 'x'), None)
+_avx(3, 0x4A, 'vblendvps', 'xx4')
+_avx(3, 0x4B, 'vblendvpd', 'xx4')
+_avx(3, 0x4C, 'vpblendvb', 'xx4')
+
+for _op, _m in {0x10: 'vpblendvb', 0x14: 'vblendvps', 0x15: 'vblendvpd'}.items():
+    _avx(2, _op, _m, 'xx0', 1, l1=None)   # without VEX only: the mask is xmm0, named as a third operand
+_avx(2, 0x2A, 'vmovntdqa', 'xm', 0)
+_avx(2, 0x41, 'vphminposuw', 'xx', 0, l1=None)
+_avx(3, 0x08, 'vroundps', 'xxi', 0)
+_avx(3, 0x09, 'vroundpd', 'xxi', 0)
+_avx(3, 0x0A, 'vroundss', 'xxi', 1, (4, 'x', 'x'), None)
+_avx(3, 0x0B, 'vroundsd', 'xxi', 1, (8, 'x', 'x'), None)
+
+# FMA: the first operand is a source too; the scalar forms read 4 or 8 bytes.
+FMA = set()
+for _k, _order in enumerate(('132', '213', '231')):
+    for _w in (0, 1):
+        for _o, _m in {6: 'vfmaddsub', 7: 'vfmsubadd', 8: 'vfmadd', 10: 'vfmsub', 12: 'vfnmadd', 14: 'vfnmsub'}.items():
+            _avx(2, 0x90 + 16 * _k + _o, _m + _order + 'p' + 'sd'[_w], w=_w)
+            if _o >= 8:
+                _avx(2, 0x91 + 16 * _k + _o, _m + _order + 's' + 'sd'[_w], l0=(4 << _w, 'x', 'x'), l1=None, w=_w)
+FMA = {e[0] for e in AVX.values() if e[0].startswith(('vfm', 'vfnm'))}
+
+# (The shifts by an immediate, SHIFTS, take vvvv as the destination, at either L.)
+# SSE3, SSSE3 and SSE4.1 without VEX: the entries of AVX that are not in VEX_ONLY, at L = 0, named
+# without the 'v', and with the destination as the first source where VEX names another register.
+VEX_ONLY = {'vzeroupper', 'vbroadcastss', 'vbroadcastsd', 'vbroadcastf128', 'vbroadcasti128', 'vpbroadcastb',
+            'vpbroadcastw', 'vpbroadcastd', 'vpbroadcastq', 'vpermps', 'vpermd', 'vpsrlvd', 'vpsrlvq', 'vpsllvd',
+            'vpsllvq', 'vpsravd', 'vpermq', 'vpermpd', 'vpermilps', 'vpermilpd', 'vperm2f128', 'vperm2i128',
+            'vpblendd', 'vinsertf128', 'vinserti128', 'vextractf128', 'vextracti128', 'vblendvps', 'vblendvpd',
+            'vpblendvb'} | FMA
+LEGACY = {k: e for k, e in AVX.items() if e[1] == 'xx0' or e[0] not in VEX_ONLY and e[3] is not None}
+LEGACY_MNEMONICS = {e[0][1:] for e in LEGACY.values()}
+COMPARES |= {'ptest'}
+COMPARES |= {'v' + m for m in COMPARES} | {'vptest'}
+VEX_MNEMONICS = {'v' + m for m in MNEMONICS} | {e[0] for e in AVX.values()} | {'vzeroall'}

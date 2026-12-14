@@ -22,7 +22,7 @@ from mcv.x86 import decode, fmt, Unsupported  # noqa: E402
 
 RUST = os.environ.get('MCV_RUST') or os.path.join(os.path.dirname(HERE), 'rust', 'target', 'release', 'mcv-verify')
 C = ['good', 'nest', 'narrow', 'globals', 'rel', 'heap', 'fnptr', 'switch', 'fields', 'cold', 'clamp']
-S = ['bad', 'hist', 'half', 'data', 'ptrs', 'calls', 'vec', 'jt', 'extra', 'fields', 'cold', 'clamp', 'reload', 'bits', 'str']
+S = ['bad', 'hist', 'half', 'data', 'ptrs', 'calls', 'vec', 'jt', 'extra', 'fields', 'cold', 'clamp', 'reload', 'bits', 'str', 'avx', 'bmi']
 
 
 def rust_binary():
@@ -74,6 +74,21 @@ def fuzz(count=300000, seed=5):
     for _ in range(count):
         b = bytes(rnd.choice(pre) for _ in range(rnd.choice((0, 0, 1, 1, 2, 3)))) + \
             bytes(rnd.getrandbits(8) for _ in range(rnd.randint(1, 14)))
+        if rnd.random() < 0.1:  # the 0F 38 and 0F 3A maps, without VEX
+            b = bytes(rnd.choice([[0x66], [0x66], [0xF2], [0xF3], [], [0x66, 0x48], [0x66, 0x41], [0x48]])) + \
+                bytes([0x0F, rnd.choice([0x38, 0x3A])]) + bytes(rnd.getrandbits(8) for _ in range(rnd.randint(0, 9)))
+        if rnd.random() < 0.3:  # a VEX prefix: two bytes, or three with one of the maps that exist
+            vex = [0xC5] if rnd.random() < 0.5 else [0xC4, rnd.getrandbits(3) << 5 | rnd.choice([1, 1, 2, 3, rnd.getrandbits(5)])]
+            b = bytes(rnd.choice(pre) for _ in range(rnd.choice((0, 0, 0, 0, 1)))) + bytes(vex) + \
+                bytes(rnd.getrandbits(8) for _ in range(rnd.randint(0, 9)))
+        if rnd.random() < 0.08:  # BMI and FMA after VEX; movbe and crc32
+            tail = bytes(rnd.getrandbits(8) for _ in range(rnd.randint(0, 7)))
+            if rnd.random() < 0.7:
+                op = rnd.choice([0xF2, 0xF3, 0xF5, 0xF6, 0xF7, 0xF0, rnd.randrange(0x96, 0xC0)])
+                b = bytes([0xC4, rnd.getrandbits(3) << 5 | rnd.choice([2, 2, 3]), rnd.getrandbits(8), op]) + tail
+            else:
+                b = bytes(rnd.choice([[], [0xF2], [0x48], [0xF2, 0x48], [0x66], [0xF3], [0x66, 0xF2], [0x41], [0xF2, 0x44]])) + \
+                    bytes([0x0F, 0x38, rnd.choice([0xF0, 0xF1])]) + tail
         lines.append(b)
     mine = []
     for b in lines:

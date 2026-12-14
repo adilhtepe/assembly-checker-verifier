@@ -24,9 +24,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from common import have, _dir  # noqa: E402
-from emu import Cpu, Mem, SENTINEL, run_checked, M64  # noqa: E402
+from emu import Cpu, Mem, SENTINEL, run_checked, run_concrete, M64  # noqa: E402
 from mcv.contract import Contract, load_elf  # noqa: E402
-from mcv.x86 import REGS, RSP, CC, reg_name  # noqa: E402
+from mcv.x86 import REGS, RSP, CC, reg_name, fmt  # noqa: E402
 
 try:  # what the processor has beyond the baseline: tzcnt, lzcnt and popcnt are generated only where it runs them
     with open('/proc/cpuinfo') as _f:
@@ -308,6 +308,219 @@ class SemanticsFuzzTest(unittest.TestCase):
                 steps[0] = 0
                 run_checked(by_addr, {funcs[name].addr: contract}, funcs[name].addr, cpu, mem, steps)
                 self.assertEqual(cpu.r[0], fn(*args), '%s%r: emulator and CPU disagree' % (name, args))
+
+
+# ------------------------------------------------------------------ AVX: the emulator against qemu
+
+VR = [0, 1, 2, 9]  # the vector registers used
+FP_BITS = [0x3FF8000000000000, 0xC000000000000000, 0x4059000000000000, 0x3FC0000040490FDB, 0xBF80000042C80000,
+           0x7FF0000000000000, 0x7FF8000000000000, 0x0000000000000001, 0x8000000000000000, 0x41DFFFFFFFC00000,
+           0x4F0000004F000001, 0x000000037FFFFFFF]
+
+
+def vex_bytes(rnd, mp, pfx, op, w, L, nds, reg, rm, tail=()):
+    """One VEX instruction: reg and rm are register numbers; rm None means the 32 bytes at [rsp-88]."""
+    v = rnd.choice(VR) if nds else 0
+    last = (~v & 15) << 3 | L << 2 | {'': 0, '66': 1, 'F3': 2, 'F2': 3}[pfx]
+    b = 0 if rm is None else rm >> 3
+    modrm = [0x44 | (reg & 7) << 3, 0x24, 0xA8] if rm is None else [0xC0 | (reg & 7) << 3 | rm & 7]
+    if mp == 1 and not w and not b and rnd.random() < 0.5:
+        head = [0xC5, (~reg >> 3 & 1) << 7 | last]
+    else:
+        head = [0xC4, (~reg >> 3 & 1) << 7 | 1 << 6 | (~b & 1) << 5 | mp, w << 7 | last]
+    return '.byte ' + ','.join('0x%02x' % x for x in head + [op] + modrm + list(tail))
+
+
+def gen_bmi(rnd):
+    """One random BMI1, BMI2, movbe or crc32 instruction, and a use of the flags it defines."""
+    s = rnd.choice([4, 8])
+    G = {4: ['eax', 'r8d', 'r9d', 'r10d', 'r11d', 'edx'], 8: ['rax', 'r8', 'r9', 'r10', 'r11', 'rdx']}[s]
+    r = lambda: rnd.choice(G)
+    d = lambda: rnd.choice(G[:5])
+    rm = lambda: rnd.choice([r(), r(), '%s ptr [rsp-88]' % {4: 'dword', 8: 'qword'}[s]])
+    m = rnd.choice(['andn', 'pdep', 'pext', 'mulx', 'bzhi', 'bextr', 'sarx', 'shlx', 'shrx', 'blsr', 'blsmsk', 'blsi',
+                    'rorx', 'movbe', 'crc32'])
+    pre, cc = [], []
+    if m in ('andn', 'pdep', 'pext', 'mulx'):
+        line = '%s %s, %s, %s' % (m, d(), r() if m != 'mulx' else d(), rm())
+    elif m in ('bzhi', 'bextr', 'sarx', 'shlx', 'shrx'):
+        c = r()
+        if m in ('bzhi', 'bextr') and rnd.random() < 0.7:  # (a count that selects something)
+            pre = ['mov %s, %d' % (c, rnd.choice([0, 1, 5, 31, 32, 33, 63, 64, 200, 0x0804, 0x2010, 0x4000, 0x0520]))]
+        line = '%s %s, %s, %s' % (m, d(), rm(), c)
+    elif m in ('blsr', 'blsmsk', 'blsi'):
+        line = '%s %s, %s' % (m, d(), rm())
+    elif m == 'rorx':
+        line = 'rorx %s, %s, %d' % (d(), rm(), rnd.randrange(256))
+    elif m == 'movbe':
+        mem = '%s ptr [rsp-88]' % {4: 'dword', 8: 'qword'}[s]
+        line = 'movbe %s, %s' % ((d(), mem) if rnd.random() < 0.5 else (mem, r()))
+    else:
+        line = 'crc32 %s, %s' % (d(), rnd.choice([rm(), 'r9b', 'al', 'byte ptr [rsp-88]']))
+    if m in ('andn', 'blsr', 'blsmsk', 'blsi', 'bzhi', 'bextr'):
+        cc = ['set%s r11b' % rnd.choice(['e', 'ne', 'b', 'ae', 'o'] + ([] if m == 'bextr' else ['s', 'l', 'a', 'g']))]
+    return pre + [line] + cc
+
+
+def gen_avx(rnd, avx2):
+    """One random VEX instruction (and what brings its flags or its general register into the result)."""
+    from mcv.sse import TABLE, SHIFTS, MEM_ONLY, VEX, AVX, LEGACY, FMA
+    x = lambda: rnd.choice(VR)
+    forms = [('t', k) for k in sorted(TABLE)] + [('s', k) for k in sorted(SHIFTS)] + [('a', k) for k in sorted(AVX)] + \
+        [('l', k) for k in sorted(LEGACY)]
+    while True:
+        kind, key = rnd.choice(forms)
+        mem = rnd.random() < 0.3
+        if avx2 and rnd.random() < 0.15:
+            return gen_bmi(rnd)
+        if kind == 's':
+            L = rnd.randrange(2) if avx2 else 0
+            return [vex_bytes(rnd, 1, '66', key[0], 0, L, 1, key[1], x(), [rnd.choice([0, 1, 3, 8, 15, 17, 33, 64, 200])])]
+        if kind == 't':
+            pfx, op = key
+            m, form, size = TABLE[key]
+            nds, l1 = VEX[key]
+            integer = m[0] == 'p' or m in ('movdqa', 'movdqu')
+            L = rnd.randrange(2) if l1 and (avx2 or not integer) else 0
+            if form == 'mx' and nds != 2:
+                mem = mem or key in MEM_ONLY
+            if key in MEM_ONLY:
+                mem = True
+            if form == 'rxr':
+                mem = False
+            if nds == 2:
+                nds = int(not mem)
+            imm = [rnd.randrange(256)] if form == 'xxi' else [rnd.randrange(8)] if form == 'cmpi' else []
+            if form in ('xr', 'mr'):
+                w = rnd.randrange(2)
+                if mem:
+                    continue
+                g = rnd.choice([7, 6, 2] if form == 'xr' else [0, 8, 9])
+                return [vex_bytes(rnd, 1, pfx, op, w, 0, nds, x(), g)]
+            if form in ('rx', 'rxr'):
+                w = rnd.randrange(2) if form == 'rx' else 0
+                return [vex_bytes(rnd, 1, pfx, op, w, L, 0, rnd.choice([0, 8, 9]), None if mem else x())]
+            line = vex_bytes(rnd, 1, pfx, op, 0, L, nds, x(), None if mem else x(), imm)
+            if form == 'cmp':
+                return [line, 'setb r10b', 'sete r11b', 'setp al']
+            return [line] + (['vmovdqu ymm2, [rsp-88]'] if form == 'mx' and mem and avx2 else
+                             ['vmovups ymm2, [rsp-88]'] if form == 'mx' and mem else [])
+        mp, pfx, op, w = key
+        m, form, nds, l0, l1 = AVX[key]
+        if kind == 'l':  # without VEX: registers 0-2 (9 would need a REX prefix: the decoder test has those)
+            reg, rm = rnd.randrange(3), rnd.randrange(3)
+            if form in ('ri', 'xri'):
+                rm = rnd.choice([0, 1] if form == 'ri' else [7, 6, 2])
+                mem = False
+            mem = mem or form == 'xm'
+            modrm = [0x44 | reg << 3, 0x24, 0xA8] if mem else [0xC0 | reg << 3 | rm]
+            esc = {1: [0x0F], 2: [0x0F, 0x38], 3: [0x0F, 0x3A]}[mp]
+            imm = [rnd.randrange(256)] if form in ('xxi', 'ri', 'xri') else []
+            line = '.byte ' + ','.join('0x%02x' % b for b in [int(pfx, 16)] + ([0x48] if w else []) + esc + [op] + modrm + imm)
+            return [line] + (['setb r10b', 'sete r11b'] if form == 'cmp' else [])
+        if form == 'xx0':
+            continue  # (not a VEX form)
+        if form == 'z':
+            return [m]
+        fp = m in ('vbroadcastss', 'vbroadcastsd', 'vbroadcastf128', 'vpermilps', 'vpermilpd', 'vperm2f128',
+                   'vblendps', 'vblendpd', 'vinsertf128', 'vextractf128', 'vextractps', 'vinsertps', 'vblendvps',
+                   'vblendvpd', 'vptest', 'vmovddup', 'vmovsldup', 'vmovshdup', 'vlddqu')
+        Ls = [L for L in (0, 1) if (l1 if L else l0) is not None and (avx2 or fp or L == 0)]
+        if m in ('vpermps', 'vpermd', 'vpermq', 'vpermpd', 'vpsrlvd', 'vpsrlvq', 'vpsllvd', 'vpsllvq', 'vpsravd',
+                 'vpbroadcastb', 'vpbroadcastw', 'vpbroadcastd', 'vpbroadcastq', 'vpblendd') and not avx2 \
+                or m in FMA and not avx2:
+            continue
+        if not Ls:
+            continue
+        L = rnd.choice(Ls)
+        if m in ('vbroadcastss', 'vbroadcastsd') and not avx2:
+            mem = True  # (from a register: AVX2)
+        if form == 'xm':
+            mem = True
+        if form in ('ri', 'xri'):
+            g = rnd.choice([0, 8, 9]) if form == 'ri' else rnd.choice([7, 6, 2])
+            return [vex_bytes(rnd, mp, pfx, op, w, L, nds, x(), g, [rnd.randrange(256)])]
+        imm = [rnd.randrange(256)] if form in ('xxi', 'mxi') else [x() << 4] if form == 'xx4' else []
+        line = vex_bytes(rnd, mp, pfx, op, w, L, nds, x(), None if mem else x(), imm)
+        if form == 'cmp':
+            return [line, 'setb r10b', 'sete r11b']
+        return [line] + (['vmovups ymm2, [rsp-88]'] if form == 'mxi' and mem else [])
+
+
+def gen_avx_function(rnd, name, avx2, most=14):
+    out = ['%s:' % name,
+           'vmovq xmm0, rdi', 'vpinsrq xmm0, xmm0, rsi, 1', 'vmovq xmm1, rdx', 'vpinsrq xmm1, xmm1, rcx, 1',
+           'vinsertf128 ymm0, ymm0, xmm1, 1', 'vpshufd xmm2, xmm0, 0x1b', 'vinsertf128 ymm1, ymm1, xmm2, 1',
+           'vpaddq xmm2, xmm0, xmm1', 'vinsertf128 ymm2, ymm2, xmm0, 1', 'vpsubq xmm9, xmm1, xmm0',
+           'vinsertf128 ymm9, ymm9, xmm1, 1', 'vmovups [rsp-88], ymm2',
+           'mov rax, rdi', 'mov r8, rsi', 'mov r9, rdx', 'mov r10, rcx', 'mov r11, rdi']
+    for _ in range(rnd.randint(min(4, most), most)):
+        out += gen_avx(rnd, avx2)
+    for r in VR:
+        out += ['vextractf128 xmm3, ymm%d, 1' % r, 'vpxor xmm3, xmm3, xmm%d' % r, 'vmovq rdi, xmm3',
+                'vpextrq rsi, xmm3, 1', 'rol rax, 7', 'xor rax, rdi', 'rol rax, 9', 'xor rax, rsi']
+    out += ['vmovups ymm2, [rsp-88]', 'vextractf128 xmm3, ymm2, 1', 'vpxor xmm3, xmm3, xmm2', 'vmovq rdi, xmm3',
+            'xor rax, rdi', 'xor rax, r8', 'rol rax, 11', 'xor rax, r9', 'rol rax, 5', 'xor rax, r10',
+            'rol rax, 3', 'xor rax, r11', 'vzeroupper', 'ret']
+    return out
+
+
+def run_avx_fuzz(test, seed, functions, runs, avx2, runner, most=14):
+    """Random VEX functions, run by runner (a command prefix) and by the emulator: the results must agree."""
+    rnd = random.Random(seed)
+    lines = ['.intel_syntax noprefix', '.text']
+    calls, main = [], ['.globl _start', '_start:', 'and rsp, -32']
+    for i in range(functions):
+        name = 'v%d' % i
+        lines += ['.globl %s' % name, '.type %s, @function' % name] + gen_avx_function(rnd, name, avx2, most) + \
+            ['.size %s, .-%s' % (name, name)]
+        for _ in range(runs):
+            args = [rnd.choice([rnd.getrandbits(64), rnd.choice(FP_BITS), rnd.choice(FP_BITS), rnd.getrandbits(8)])
+                    for _ in range(4)]
+            if runner:  # (qemu does not choose between two NaN operands as processors do: no NaN goes in)
+                args = [a & 0xFF7FFFFFFF7FFFFF for a in args]
+            main += ['movabs %s, %d' % (r, a) for r, a in zip(ARGS, args)]
+            main += ['call %s' % name, 'mov [rip+out+%d], rax' % (8 * len(calls))]
+            calls.append((name, args))
+    main += ['mov eax, 1', 'mov edi, 1', 'lea rsi, [rip+out]', 'mov edx, %d' % (8 * len(calls)), 'syscall',
+             'mov eax, 60', 'xor edi, edi', 'syscall', '.bss', 'out: .skip %d' % (8 * len(calls))]
+    tag = 'avx%d_%d' % (avx2, seed)
+    src, exe = os.path.join(_dir.name, tag + '.s'), os.path.join(_dir.name, tag)
+    with open(src, 'w') as f:
+        f.write('\n'.join(lines + main) + '\n')
+    subprocess.run(['gcc', '-nostdlib', '-static', '-o', exe, src], check=True)
+    got = subprocess.run(runner + [exe], check=True, capture_output=True).stdout
+    test.assertEqual(len(got), 8 * len(calls))
+    funcs = load_elf(exe)
+    wrong = {}
+    for k, (name, args) in enumerate(calls):
+        cpu, mem = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem()
+        for a, v in zip(ARGS, args):
+            cpu.r[REGS.index(a)] = v
+        mem.add(0x7fff0000 - 256, bytes(256) + SENTINEL.to_bytes(8, 'little'), True)
+        cpu.r[RSP] = 0x7fff0000
+        run_concrete(funcs, funcs[name].addr, cpu, mem)
+        want = int.from_bytes(got[8 * k:8 * k + 8], 'little')
+        if cpu.r[0] != want and name not in wrong:
+            pc, text = funcs[name].addr, []
+            while not text or not text[-1].startswith('ret'):
+                text.append(fmt(funcs[name].decode(pc)))
+                pc += funcs[name].decode(pc).size
+            wrong[name] = '%s%r: emulator %x, processor %x\n  %s' % (name, args, cpu.r[0], want, '\n  '.join(text[17:-46]))
+    test.assertFalse(wrong, '%d functions differ\n%s' % (len(wrong), '\n'.join(list(wrong.values())[:12])))
+
+
+@unittest.skipUnless(have('gcc') and platform.machine() == 'x86_64', 'needs gcc on an x86-64 host')
+class AvxFuzzTest(unittest.TestCase):
+    """The emulator's AVX against a processor: this one for AVX if it has it, qemu's for AVX2."""
+
+    @unittest.skipUnless(os.path.exists('/proc/cpuinfo') and ' avx ' in open('/proc/cpuinfo').read(), 'needs AVX')
+    def test_avx_on_this_processor(self):
+        run_avx_fuzz(self, 11, 300, 4, False, [])
+
+    @unittest.skipUnless(have('qemu-x86_64'), 'needs qemu-x86_64')
+    def test_avx2_on_qemu(self):
+        run_avx_fuzz(self, 12, 600, 3, True, ['qemu-x86_64', '-cpu', 'max'], most=3)
 
 
 if __name__ == '__main__':
