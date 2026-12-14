@@ -11,7 +11,7 @@ from math import gcd
 from .domain import (Aff, Val, TOP, ZERO, FULL, MAX_FACTS, iv, exact, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible,
                      derived, srange, leq, residue, constrain_le0, add_fact, val_subst, LOOP_SYMS, loop_syms, meet_reg)
 from .semantics import State, Ctx, Violation, initial_state, step, _instantiate, bool_fact
-from .x86 import REGS, RSP, CC, decode, Unsupported
+from .x86 import REGS, RSP, CC, Insn, decode, Unsupported
 
 DELTAS = (-16, -8, -4, -2, -1, 0, 1, 2, 4, 8, 16)
 # Joins that guess harder (a side's bound with what its path pins down substituted; a power-of-two
@@ -54,6 +54,15 @@ def _split(a, b):
     return [(s[:-1], a[s][0]) for s in a if s.endswith('%') and s in b and a[s] != b[s] and a[s][0] == b[s][0]]
 
 
+def _bases(e):
+    """The symbols e is made of, those inside its remainders included."""
+    out = set()
+    for x, _ in e.t:
+        d = derived(x)
+        out |= _bases(d[0]) if d else {x}
+    return out
+
+
 def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
     """A bound covering old (under env eo) and new (under env en)."""
     le = hi_le if upper else lo_ge
@@ -86,7 +95,10 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0):
                 (old.subst(_known(eo)).t or new.subst(_known(en)).t):  # (two numbers: their hull is exact)
             # Two relational bounds, neither of which covers the other path: what the code compares
             # against may cover both (n, for i = 1 when n = 1 and i = n - n mod 2 otherwise).
-            ok = [c for cands in pool[:2] for c in cands if c.t and le(old, c, eo) and le(new, c, en)]
+            # (made of the symbols the two bounds are made of: one that holds only because some other
+            # symbol happens to be fixed on this path, an earlier loop's length say, is no relation)
+            mine = _bases(old) | _bases(new)
+            ok = [c for cands in pool[:2] for c in cands if c.t and _bases(c) <= mine and le(old, c, eo) and le(new, c, en)]
             if ok:
                 return min(ok, key=(lambda c: (amax(c, ej), repr(c))) if upper else (lambda c: (-amin(c, ej), repr(c))))
         return Aff(max(amax(old, eo), amax(new, en)) if upper else min(amin(old, eo), amin(new, en)))
@@ -550,37 +562,93 @@ def _propose(sym, base, body, incoming, around, spare=None):
     return pin, defs
 
 
-def analyze(fn, contract, callees, max_rounds=2000, extra=frozenset(), bold=None):
+def analyze(fn, contract, callees, max_rounds=2000, extra=frozenset(), bold=None, cases=False):
     """Returns (certificate, notes). The certificate may or may not verify.
 
     extra: jump targets found by running the semantics (through a table), not by reading the code.
-    bold: whether the harder-guessing joins are on (None: off, then on if that is not accepted)."""
+    bold: whether the harder-guessing joins are on (None: off, then on if that is not accepted,
+    then with cases if that is not either).
+    cases: keep the ways into a join outside the loops (and the two outcomes of a cmov) apart, as
+    cases: the code beyond is analyzed once for each, and a point gets an invariant for each."""
     if bold is None:
         cert, notes = analyze(fn, contract, callees, max_rounds, extra, False)
         if notes.get('accepted'):
             return cert, notes
         cert2, notes2 = analyze(fn, contract, callees, max_rounds, extra, True)
-        return (cert2, dict(notes2, bold=True)) if notes2.get('accepted') else (cert, notes)
+        if notes2.get('accepted'):
+            return cert2, dict(notes2, bold=True)
+        try:
+            cert3, notes3 = analyze(fn, contract, callees, max_rounds, extra, True, True)
+        except _Budget:  # (too much work for a guess: counted in instructions stepped, so the same everywhere)
+            return cert, notes
+        return (cert3, dict(notes3, bold=True, cases=True)) if notes3.get('accepted') else (cert, notes)
     _BOLD[0] = bold
-    cert, notes = _analyze(fn, contract, callees, max_rounds, extra, bold)
+    CASE_STEPS[0] = 0
+    splits = _analyze(fn, contract, callees, max_rounds, extra, bold, None) if cases else frozenset()
+    cert, notes = _analyze(fn, contract, callees, max_rounds, extra, bold, splits, cases)
+    if cases:
+        notes['steps'] = CASE_STEPS[0]
     notes['accepted'] = notes.get('accepted', False) or _accepted(fn, contract, callees, cert)
     return cert, notes
 
 
-def _analyze(fn, contract, callees, max_rounds, extra, bold):
+class _Budget(Exception):
+    pass
+
+
+CASE_STEPS = [0, 30000]  # instructions stepped by an analysis with cases, and the most it may
+
+
+BIG = 1 << 48   # a node of the analysis is an address plus BIG times the number of its case
+MAX_TAGS = 15   # cases beyond the first (the verifier takes 16 invariants at a point)
+
+
+def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(), cased=False):
+    """cased: keep cases apart, at the joins (addresses) in splits and after a cmov.
+    splits None: only find those joins."""
+    find, splits = splits is None, splits or frozenset()
     try:
-        cx = Ctx(contract, callees, strict=False, image=fn.image, bounds=fn.spans)
+        cx = Ctx(contract, callees, strict=False, image=fn.image,
+                 bounds=[(a + t * BIG, b + t * BIG) for t in range(MAX_TAGS + 1 if cased else 1) for a, b in fn.spans])
     except Violation as e:  # the contract does not fit the file: nothing to certify
-        return {'points': {}}, {'error': str(e)}
-    lo, inside = fn.addr, fn.holds
-    cache = {}
+        return frozenset() if find else ({'points': {}}, {'error': str(e)})
+    lo = fn.addr
+    inside = lambda va: fn.holds(va % BIG)
+    cache, tags = {}, {}  # tags: (case, address, way) -> the case beyond
+
+    def retag(va, way):
+        k = (va // BIG, va % BIG, way)
+        if k not in tags and len(tags) < MAX_TAGS:
+            tags[k] = len(tags) + 1
+        return tags.get(k, va // BIG)
+
+    def to(va, t):
+        """The node a jump (or a fall) from node va to address t leads to."""
+        return t + (retag(va, t) if t in splits else va // BIG) * BIG
+
+    def after(va, i):
+        """The node after instruction i at node va."""
+        return to(va, (va + i.size) % BIG) if cased else va + i.size
+
+    def other(va, i):
+        """The node where the second outcome of a split cmov at va goes on."""
+        return (va + i.size) % BIG + retag(va, 'cmov') * BIG if cased else va + i.size
 
     def insn(pc):
         if pc not in cache:
             try:
-                cache[pc] = fn.decode(pc) if inside(pc) else None
+                i = fn.decode(pc % BIG) if inside(pc) else None
             except Unsupported:
-                cache[pc] = None
+                i = None
+            if i is not None and cased:  # the same instruction, at this node, jumping to nodes
+                j = Insn()
+                for k in Insn.__slots__:
+                    setattr(j, k, getattr(i, k))
+                j.addr = pc
+                if j.mnem in ('jmp', 'jcc') and fn.holds(j.target):
+                    j.target = to(pc, j.target)
+                i = j
+            cache[pc] = i
         return cache[pc]
 
     # pass 1: find jump targets by plain reachability
@@ -593,9 +661,13 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
             if i.mnem in ('jmp', 'jcc') and inside(i.target):  # (a jump out is a tail call)
                 targets.add(i.target)
                 todo.append(i.target)
+            if i.mnem == 'cmov' and cased:
+                todo.append(other(pc, i))
             if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
                 break
-            pc += i.size
+            pc = after(pc, i)
+            if cased and pc % BIG in splits:  # (a node of its own for each way in)
+                targets.add(pc)
     for t in extra:  # (and what is reachable from them)
         targets.add(t)
         todo, pc = [t], None
@@ -609,24 +681,28 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
                     todo.append(i.target)
                 if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
                     break
-                pc += i.size
+                pc = after(pc, i)
     points = targets | {lo}
 
     # loop back edges between certified points, by depth-first search
     def succs(p):
-        out, pc = [], p
-        while insn(pc) is not None:
-            i = insn(pc)
-            if i.mnem in ('jmp', 'jcc') and inside(i.target):
-                out.append(i.target)
-            if i.mnem == 'jmp_ind':  # (a jump through a table: any target found that way, to find the loops)
-                out.extend(sorted(extra))
-            if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
-                break
-            pc += i.size
-            if pc in points:
-                out.append(pc)
-                break
+        out, todo = [], [p]
+        while todo:
+            pc = todo.pop()
+            while insn(pc) is not None:
+                i = insn(pc)
+                if i.mnem in ('jmp', 'jcc') and inside(i.target):
+                    out.append(i.target)
+                if i.mnem == 'jmp_ind':  # (a jump through a table: any target found that way, to find the loops)
+                    out.extend(sorted(extra))
+                if i.mnem == 'cmov' and cased:
+                    todo.append(other(pc, i))
+                if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
+                    break
+                pc = after(pc, i)
+                if pc in points:
+                    out.append(pc)
+                    break
         return out
 
     back, state, stack = set(), {lo: 1}, [(lo, iter(succs(lo)))]
@@ -641,6 +717,26 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
         elif q not in state:
             state[q] = 1
             stack.append((q, iter(succs(q))))
+
+    rev = {}
+    for p in points:
+        for q in succs(p):
+            rev.setdefault(q, []).append(p)
+    heads = {q for _, q in back}
+
+    def natural(head):
+        """The body of the loop at head: what reaches a jump back to it without passing it."""
+        seen, todo = {head}, [p for p, q in back if q == head]
+        while todo:
+            p = todo.pop()
+            if p not in seen:
+                seen.add(p)
+                todo += rev.get(p, ())
+        return seen
+
+    if find:  # the joins outside every loop: their ways in can be told apart for good
+        looped = set().union(*(natural(h) for h in heads)) if heads else set()
+        return frozenset(q for q, ps in rev.items() if len(set(ps)) > 1 and q not in looped and q != lo)
 
     def flows(start, st):
         """Run from a certified point to the end of its block: [(target, state)], and the last guard seen.
@@ -658,13 +754,17 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
             if i is None:
                 break
             go = []
+            if cased:
+                CASE_STEPS[0] += 1
+                if CASE_STEPS[0] > CASE_STEPS[1]:
+                    raise _Budget()
             for target, s in step(i, st, cx):
                 if target is None:
                     go.append(s)
                 else:
                     out.append((target, s, guard))
             if len(go) == 2:
-                walks.append((pc + i.size, go[1], guard))
+                walks.append((other(pc, i), go[1], guard))
             st = go[0] if go else None
             if st is None:
                 break
@@ -679,7 +779,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
                 nx = insn(pc + i.size)  # "dec r; jne": the bound is zero
                 zero = f is not None and nx is not None and nx.mnem == 'jcc'
                 guard = {Aff(d) for d in DELTAS} if zero else ()
-            pc += i.size
+            pc = after(pc, i)
             if pc in points:
                 out.append((pc, st, guard))
                 break
@@ -725,14 +825,17 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
         out = {}
         for a in sorted(targets):
             if a in inv:
-                out[str(a - lo)] = state_to_json(*_scrub(inv[a], pins[a][1] if a in pins else None),
-                                                 init=initial_state(contract), bools=_bools(inv[a]))
-        return {'points': out}
+                js = state_to_json(*_scrub(inv[a], pins[a][1] if a in pins else None),
+                                   init=initial_state(contract), bools=_bools(inv[a]))
+                at = out.setdefault(str(a % BIG - lo), [])
+                if js not in at:
+                    at.append(js)  # (one for each case that gets there)
+        return {'points': {k: v[0] if len(v) == 1 else v for k, v in out.items()}}
 
     inv, rounds, done = fixpoint({})
     found = {t for p in inv for t, _, _ in flows(p, inv[p].copy()) if inside(t) and t not in points}
     if found and len(extra) < 64:  # targets of a jump through a table: start again, knowing them
-        return _analyze(fn, contract, callees, max_rounds, frozenset(extra | found), bold)
+        return _analyze(fn, contract, callees, max_rounds, frozenset(extra | found), bold, splits, cased)
     cert, notes = certificate(inv, {}), {'rounds': rounds, 'converged': done}
     if not back or _accepted(fn, contract, callees, cert):
         return cert, notes
@@ -747,21 +850,6 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
 
     # pass 3: the plain invariants are not enough. Propose, at each loop head, that the
     # registers stepping by a constant are all functions of one loop symbol, and try again.
-    rev = {}
-    for p in points:
-        for q in succs(p):
-            rev.setdefault(q, []).append(p)
-    heads = {q for _, q in back}
-
-    def natural(head):
-        """The body of the loop at head: what reaches a jump back to it without passing it."""
-        seen, todo = {head}, [p for p, q in back if q == head]
-        while todo:
-            p = todo.pop()
-            if p not in seen:
-                seen.add(p)
-                todo += rev.get(p, ())
-        return seen
 
     def summary(h, st, depth, free):
         """st as it may be after any number of turns of the inner loop at h.
@@ -833,6 +921,10 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
                 if cmps is not None and i.mnem == 'jcc' and st.flags is not None:
                     cmps.append((st.flags[2], st.flags[4]))  # what the branch compares
                 st2 = None
+                if cased:
+                    CASE_STEPS[0] += 1
+                    if CASE_STEPS[0] > CASE_STEPS[1]:
+                        raise _Budget()
                 for target, s in step(i, st, cx):
                     if target is None:
                         st2 = s
@@ -843,7 +935,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold):
                 st = st2
                 if st is None:
                     break
-                pc += i.size
+                pc = after(pc, i)
                 if pc == head:
                     out.append(settle(st, free))
                     break

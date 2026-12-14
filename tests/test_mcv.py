@@ -34,7 +34,7 @@ from mcv.__main__ import certify_all, verify_all  # noqa: E402
 from mcv.contract import load_contracts, load_elf  # noqa: E402
 from mcv.semantics import CALLEE_SAVED  # noqa: E402
 from mcv.verifier import verify_function, Reject  # noqa: E402
-from mcv.x86 import REGS, RSP, decode, fmt_op, CC, Unsupported  # noqa: E402
+from mcv.x86 import REGS, RSP, decode, fmt, fmt_op, CC, Unsupported  # noqa: E402
 
 
 def load(elf, spec):
@@ -46,7 +46,8 @@ def parsed(cert, contracts, funcs, callees):
     """A certificate as the verifier reads it: function address -> {address: (invariant, definitions)}."""
     from mcv.verifier import state_from_json
     from mcv.semantics import Ctx
-    return {funcs[n].addr: {funcs[n].addr + int(k): state_from_json(js, Ctx(contracts[n], callees, image=funcs[n].image))
+    return {funcs[n].addr: {funcs[n].addr + int(k): [state_from_json(j, Ctx(contracts[n], callees, image=funcs[n].image))
+                                                     for j in (js if isinstance(js, list) else [js])]
                             for k, js in c['points'].items()}
             for n, c in cert['functions'].items()}
 
@@ -57,7 +58,7 @@ def bad_elf():
 
 # ------------------------------------------------------------------ decoder
 
-_PREFIX = {'data16', 'cs', 'ds', 'es', 'ss', 'rep', 'repz', 'notrack', 'bnd'}
+_PREFIX = {'data16', 'cs', 'ds', 'es', 'ss', 'rep', 'repz', 'notrack', 'bnd', 'lock'}
 _SIZE = {'BYTE': 'byte', 'WORD': 'word', 'DWORD': 'dword', 'QWORD': 'qword', 'XMMWORD': 'xmmword'}
 
 
@@ -89,6 +90,8 @@ def canon_objdump(text):
     mnem = {'movabs': 'mov', 'sal': 'shl'}.get(mnem, mnem)
     ops = []
     for o in filter(None, (x.strip() for x in rest.split(','))):
+        if mnem in ('stos', 'movs'):  # (older binutils name the segments a string instruction always uses)
+            o = re.sub(r'\b[ed]s:\[', '[', o)
         m = re.match(r'(?:(\w+) PTR )?\[(.*)\]$', o)
         if m:
             ops.append(_canon_mem(_SIZE.get(m.group(1), ''), m.group(2)))
@@ -234,6 +237,8 @@ class DecoderTest(unittest.TestCase):
             self.check_elf(build('clamp-' + tag, ['clamp.c'], cmd), must_decode=True)
         self.check_elf(build('clamp_s', ['clamp.s'], ['gcc']), must_decode=True)
         self.check_elf(build('reload_s', ['reload.s'], ['gcc']), must_decode=True)
+        self.check_elf(build('bits_s', ['bits.s'], ['gcc']), must_decode=True)
+        self.check_elf(build('str_s', ['str.s'], ['gcc']), must_decode=True)
 
     def test_generated_encodings(self):
         """Thousands of register/memory/immediate combinations, assembled by GNU as."""
@@ -281,6 +286,30 @@ class DecoderTest(unittest.TestCase):
                 if s > 2:
                     lines += ['movzx %s, %s' % (sub[s](a), sub[2](rnd.choice(r64))),
                               'movsx %s, word ptr %s' % (sub[s](a), rnd.choice(mems))]
+                    b, m = rnd.choice(r64), rnd.choice(mems)
+                    lines.append('bswap %s' % sub[s](a))
+                    for op in ('bsf', 'bsr', 'tzcnt', 'lzcnt', 'popcnt'):
+                        lines += ['%s %s, %s' % (op, sub[s](a), sub[s](b)), '%s %s, %s %s' % (op, sub[s](a), ptr[s], m)]
+                    for op in ('bts', 'btr', 'btc', 'bt'):
+                        lines += ['%s %s, %s' % (op, sub[s](a), sub[s](b)), '%s %s, 5' % (op, sub[s](a)),
+                                  '%s %s, 63' % (op, sub[s](a)), '%s %s %s, 9' % (op, ptr[s], m)]
+                    for op in ('shld', 'shrd'):
+                        lines += ['%s %s, %s, 7' % (op, sub[s](a), sub[s](b)), '%s %s, %s, cl' % (op, sub[s](a), sub[s](b)),
+                                  '%s %s %s, %s, 33' % (op, ptr[s], m, sub[s](a)), '%s %s %s, %s, cl' % (op, ptr[s], m, sub[s](a))]
+                b, m = rnd.choice(r64), rnd.choice(mems)
+                for op in ('cmpxchg', 'xadd'):
+                    lines += ['%s %s, %s' % (op, sub[s](a), sub[s](b)), '%s %s %s, %s' % (op, ptr[s], m, sub[s](a)),
+                              'lock %s %s %s, %s' % (op, ptr[s], m, sub[s](a))]
+                for op in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'xchg'):
+                    lines.append('lock %s %s %s, %s' % (op, ptr[s], m, sub[s](a)))
+                for op in ('inc', 'dec', 'neg', 'not'):
+                    lines.append('lock %s %s %s' % (op, ptr[s], m))
+                if s > 2:
+                    lines += ['lock %s %s %s, 3' % (op, ptr[s], m) for op in ('bts', 'btr', 'btc')]
+                lines += ['xchg %s, %s' % (sub[s](a), sub[s](b)), 'xchg %s, %s' % (sub[s](b), sub[s](a)),
+                          'xchg %s %s, %s' % (ptr[s], m, sub[s](a)), 'xchg %s, %s %s' % (sub[s](a), ptr[s], m)]
+                if s > 1:
+                    lines += ['xchg %s, %s' % (sub[s]('rax'), sub[s](a)), 'xchg %s, %s' % (sub[s](a), sub[s]('rax'))]
         for a in r64:
             lines += ['push %s' % a, 'pop %s' % a, 'movsxd %s, %s' % (a, sub[4](rnd.choice(r64))),
                       'movsxd %s, dword ptr %s' % (a, rnd.choice(mems)), 'movabs %s, 0x1122334455667788' % a,
@@ -295,6 +324,8 @@ class DecoderTest(unittest.TestCase):
             lines += ['mov %s, byte ptr [rdi]' % h, 'movzx eax, %s' % h, 'movsx edx, %s' % h, 'movzx cx, %s' % h,
                       'inc %s' % h, 'neg %s' % h, 'not %s' % h, 'shl %s, 3' % h, 'shr %s, cl' % h, 'mul %s' % h,
                       'sete %s' % h]
+        lines += ['rep stosb', 'rep stosw', 'rep stosd', 'rep stosq', 'rep movsb', 'rep movsw', 'rep movsd', 'rep movsq']
+        lines += ['cmc', 'clc', 'stc', 'xchg ah, bl', 'xchg cl, dh', 'xchg byte ptr [rdi], ch']
         for cc in CC:
             lines += ['j%s f' % cc, 'j%s 1f' % cc, '.skip 300, 0x90', '1:']
         for a in r64:  # bit tests, and indirect branches that need no endbr64 at their target
@@ -314,12 +345,15 @@ class DecoderTest(unittest.TestCase):
         self.assertGreater(n, 3000)
 
     def test_rejects_outside_subset(self):
-        for code in (b'\x0f\x05', b'\xf0\x48\x01\x07', b'\x64\x48\x8b\x04\x25\0\0\0\0', b'\x67\x8b\x07',
+        for code in (b'\x0f\x05', b'\x64\x48\x8b\x04\x25\0\0\0\0', b'\x67\x8b\x07',
                      b'\x0f\x6f\x07', b'\x66\x0f\x38\x00\xc1', b'\x66\xf2\x0f\x58\xc1', b'\x0f\x13\xc1',
                      b'\x66\x0f\xd7\x07', b'\xf2\x48\x01\x07', b'\x0f\x77', b'\x48\x0f\x10\xc1',
-                     b'\x66\x0f\xc2\xc1\x08', b'\x48\x0f\xa3\x07', b'\x48\x0f\xba\xe8\x05', b'\x3e\x48\x8b\x07',
+                     b'\x66\x0f\xc2\xc1\x08', b'\x48\x0f\xa3\x07', b'\x48\x0f\xba\x07\x05', b'\x3e\x48\x8b\x07',
                      b'\xc5\xf8\x10\x07', b'\xf4', b'\xcd\x80', b'\x48', b'\x48\x8b',
-                     b'\x66' * 15 + b'\x90', b'\xc2\x08\x00', b'\xf3\xa4', b'\x0f\x01\xd0', b'\x48\x87\x07'):
+                     b'\x66' * 15 + b'\x90', b'\xc2\x08\x00', b'\x0f\x01\xd0', b'\x0f\xc7\x0f',
+                     b'\xf0\x48\x01\xc8', b'\xf0\x48\x89\x07', b'\xf0\x48\x3b\x07', b'\xf0\x90',  # lock: add to a register, mov, cmp, nop
+                     b'\xa4', b'\x48\xab', b'\xf2\xa4', b'\xf3\xa6', b'\xf3\xae', b'\xf3\xac', b'\xfd',  # movs, stos without rep; repne; cmps, scas, lods; std
+                     b'\x2e\xf3\xa4', b'\x67\xf3\xa4'):                                                  # a segment or 32-bit addresses on a string
             with self.assertRaises(Unsupported, msg=code.hex()):
                 decode(code, 0, 0)
 
@@ -956,11 +990,8 @@ class GoodTest(unittest.TestCase):
 
     def test_lengths_in_fields_with_vectors(self):
         """fields.c built with SSE: the compilers vectorize the sums, by index and by pointer. Only
-        gcc's byte count is left (it counts with the low half of a pointer)."""
-        # (and clang's psum, where the second loop's bound is lost at a join that takes the first
-        # vector's length, known on one path, for a relation)
-        total, left = 0, {('gcc-O2', 'bcount'), ('gcc-O3', 'bcount'), ('clang-O2', 'psum'), ('clang-O2-unroll', 'psum'),
-                          ('clang-O3', 'psum')}
+        gcc -O2's byte count is left (it counts with the low half of a pointer)."""
+        total, left = 0, {('gcc-O2', 'bcount')}
         for tag, cmd in configs().items():
             contracts, funcs, callees = load(build('fields-fp-' + tag, ['fields.c'], cmd, FP_BASE), 'fields.json')
             cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
@@ -969,7 +1000,7 @@ class GoodTest(unittest.TestCase):
                 if (tag, name) not in left:
                     self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
                     total += 1
-        self.assertGreaterEqual(total, 103 if len(configs()) == 9 else 1)
+        self.assertGreaterEqual(total, 107 if len(configs()) == 9 else 1)
 
     def test_certificates_do_not_depend_on_hash_order(self):
         """The analyzer picks among candidates kept in sets, whose order changes with the interpreter's
@@ -998,7 +1029,7 @@ class GoodTest(unittest.TestCase):
                 if (tag, name) not in KNOWN_GAPS:
                     self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
                     total += 1
-        self.assertGreaterEqual(total, 21 if 'clang-O3' in configs() else 12)
+        self.assertEqual(total, 3 * len(configs()))
 
     def test_cold_parts_are_verified(self):
         """cold.c: paths gcc -O2 and above moves into "f.cold" symbols, which are parts of f: a loop
@@ -1341,6 +1372,85 @@ class PtrTest(PairTest):
         with self.assertRaisesRegex(Reject, 'does not imply'):
             verify_function(funcs['ok_sum'], contracts['ok_sum'], callees, forged)
 
+    def test_two_numbers_are_combined_bit_by_bit(self):
+        """and, or, xor of two known numbers: of their low bytes, whatever multiple of the word's
+        size the numbers carry; a 64-bit result is read as signed."""
+        from mcv.semantics import alu
+        from mcv.domain import vconst, const_of
+        for m, a, b, w, want in (('and', 0xF0, 0x3C, 4, 0x30), ('or', 0xF0, 0x0C, 4, 0xFC), ('xor', 0xFF, 0x0F, 4, 0xF0),
+                                 ('and', -1, 0x1FF, 1, 0xFF), ('xor', -1, 0, 4, 0xFFFFFFFF), ('xor', -1, 0, 8, -1),
+                                 ('and', (1 << 64) + 5, -1, 8, 5), ('or', (1 << 64) + 5, 2, 8, 7), ('or', 1 << 63, 1, 8, 1 - (1 << 63)),
+                                 ('and', (1 << 32) + 7, (1 << 40) + 5, 4, 5), ('xor', (1 << 63) + 1, (1 << 63) + 3, 8, 2)):
+            self.assertEqual(const_of(alu(m, vconst(a), vconst(b), w, False, {})), want, (m, a, b, w))
+
+    def test_a_contract_is_an_object(self):
+        """A function whose contract is not an object is refused, not read as one with no arguments."""
+        from mcv.contract import Contract
+        for spec in ('rsi', ['rdi', 8], 1.5, None, 0, True):
+            self.assertRaisesRegex(ValueError, 'f: bad contract', Contract, 'f', spec)
+        self.assertEqual(Contract('f', {}).frame, 256)
+
+    def test_certificate_numbers_are_plain(self):
+        """Offsets are decimal digits with an optional sign, and sizes are integers: what int() or
+        a comparison would also let through (spaces, underscores, other digits, true, 8.0) is refused."""
+        from mcv.verifier import offset
+        self.assertEqual([offset(k) for k in ('0', '12', '-8', '+5', '007')], [0, 12, -8, 5, 7])
+        for k in (' 5', '5 ', '1_0', '\uff11\uff12', '\u0663', '', '-', '+-3', '--3', '9' * 21, 5, None):
+            self.assertRaises(ValueError, offset, k)
+        contracts, funcs, callees = load(build('good-gcc-O1', ['good.c'], configs()['gcc-O1']), 'good.json')
+        tried, certs = set(), certify_all(contracts, funcs, callees)['functions']
+        for name in contracts:
+            cert = certs[name]
+            check = lambda c: verify_function(funcs[name], contracts[name], callees, json.loads(json.dumps(c)))
+            check(cert)
+            for key, inv in cert['points'].items():
+                forged = copy.deepcopy(cert)
+                forged['points'][' ' + key] = forged['points'].pop(key)
+                self.assertRaisesRegex(Reject, 'malformed', check, forged)
+                tried.add('offset')
+                top = [None, None, None, 1]
+                for slot, size, malformed in (('-8', 8, False), ('-8', 8.0, True), ('-1', True, True), ('-8 ', 8, True),
+                                              ('-0x8', 8, True)):
+                    forged = copy.deepcopy(cert)
+                    target = forged['points'][key]
+                    (target[0] if isinstance(target, list) else target)['stack'] = {slot: [size, top]}
+                    try:
+                        check(forged)
+                        why = None
+                    except Reject as e:
+                        why = str(e)
+                    self.assertEqual(malformed, why is not None and why.startswith('malformed'), (slot, size, why))
+                    tried.add((type(size), malformed))
+                for width, malformed in ((1, False), (True, True), (8.0, True)):  # (a condition byte's width)
+                    forged = copy.deepcopy(cert)
+                    target = forged['points'][key]
+                    (target[0] if isinstance(target, list) else target)['bools'] = {'rcx': ['e', 'rdx', width]}
+                    try:
+                        check(forged)
+                        why = None
+                    except Reject as e:
+                        why = str(e)
+                    self.assertEqual(malformed, why is not None and why.startswith('malformed'), (width, why))
+                    tried.add(('width', type(width)))
+        self.assertEqual(tried, {'offset', (int, False), (float, True), (bool, True), (int, True),
+                                 ('width', int), ('width', bool), ('width', float)})
+
+    def test_condition_bytes_are_checked_with_loop_symbols(self):
+        """An invariant that defines a loop symbol states its condition bytes like any other: a state
+        that knows nothing of the byte does not imply it. (They once went unchecked at such points.)"""
+        from mcv.semantics import State, entails
+        from mcv.domain import Val, exact, Aff, TOP, ZERO
+        s = State([TOP] * 16, {}, {})
+        s.regs[0] = Val(None, exact(Aff(5)))
+        claim = {1: (4, (8, 2, TOP, None, ZERO, 'cmp', None))}  # cl is 1 exactly if "test rdx, rdx" gave 'e'
+        plain = State([TOP] * 16, {}, {}, bools=dict(claim))
+        self.assertEqual(entails(s, plain), 'the condition byte in rcx')
+        sym = State([TOP] * 16, {}, {'v0': (0, 10)}, bools=dict(claim))
+        sym.regs[0] = Val(None, exact(Aff.of(0, {'v0': 1})))
+        self.assertEqual(entails(s, sym, {'v0': 0}), 'the condition byte in rcx')
+        s.bools = dict(claim)
+        self.assertIsNone(entails(s, sym, {'v0': 0}))
+
     def test_typed_values(self):
         """A number or a pointer to a T is a maybe-null pointer to a T; two pointers to a T need
         not be into the same object, so they are neither subtracted nor ordered."""
@@ -1462,6 +1572,71 @@ class ReloadTest(PairTest):
                 self.assertIn('outside region rsi', why, name)
 
 
+class BitsTest(PairTest):
+    """bits.s: pairs for xchg, bswap, bit scans and counts, single bits, double shifts and the
+    carry flag. What these compute is not followed, only what any result must satisfy: a count is at
+    most the width, a position below it if there is a bit to find, and the flags are forgotten."""
+
+    NEVER_FAULT = {'bad_scan_ptr': 'the buffer would have to end at the top of the address space for the sum to be '
+                                   'zero; the verifier does not reason about where a region lies',
+                   'bad_dshift_cl': 'the processors tried clear the upper half of a 32-bit register even when the '
+                                    'count is zero; the verifier relies on neither that nor the opposite'}
+
+    def setUp(self):
+        self.elf = build('bits_s', ['bits.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'bits.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 31)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        self.assertIn('read-only', results['bad_swap_mem'])
+        self.assertIn('not a known pointer', results['bad_swap_ptr'])
+
+
+    def test_refused_forms(self):
+        """A bit operation on memory with the bit number in a register may reach beyond its operand;
+        the 16-bit forms and conflicting prefixes are not in the subset."""
+        for code in ('48 0f a3 07', '48 0f ab 07', '48 0f b3 07', '48 0f bb 07',   # bt, bts, btr, btc [rdi], rax
+                     '66 0f ab c8', '66 0f a4 c8 03', '66 0f c8', '66 0f bc c1',   # 16-bit bts, shld, bswap, bsf
+                     '66 f3 0f b8 c1', 'f2 0f bc c1', 'f2 48 0f b8 c1', '48 0f b8 c1',  # prefixes that mean something else, or none
+                     '0f ba 07 05', '0f ba c8'):                                   # 0F BA /0; a missing bit number
+            with self.assertRaises(Unsupported, msg=code):
+                decode(bytes.fromhex(code.replace(' ', '')), 0, 0x1000)
+        for code, text in (('48 0f ba 2f 05', 'bts qword[rdi],5'), ('0f ba f0 1f', 'btr eax,31'), ('f3 48 0f bc c1', 'tzcnt rax,rcx'),
+                           ('f3 0f bd c1', 'lzcnt eax,ecx'), ('f3 4c 0f b8 07', 'popcnt r8,qword[rdi]'), ('41 90', 'xchg r8d,eax'),
+                           ('90', 'nop'), ('48 91', 'xchg rcx,rax'), ('86 e1', 'xchg cl,ah'), ('49 0f cf', 'bswap r15')):
+            self.assertEqual(fmt(decode(bytes.fromhex(code.replace(' ', '')), 0, 0x1000)), text)
+
+
+class StringTest(PairTest):
+    """str.s: pairs for rep stos and rep movs (all their elements are one access, and the registers
+    end where the instruction leaves them), the lock prefix, cmpxchg and xadd."""
+
+    def setUp(self):
+        self.elf = build('str_s', ['str.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'str.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 28)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        self.assertIn('read-only', results['bad_fill_ro'])
+        self.assertIn('count', results['bad_count'])
+        self.assertIn('count', results['bad_neg'])
+        self.assertIn('frame', results['bad_frame'])
+
+
 class ClampTest(PairTest):
     """clamp.s: pairs for a bound chosen by cmov. Its two outcomes go on apart, so the one where it
     does not move is checked too."""
@@ -1473,15 +1648,55 @@ class ClampTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 3)
+        self.assertEqual(len(results), 5)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
             else:
                 self.assertIsNotNone(why, '%s was accepted' % name)
+        self.cases_are_checked()
         # the safe twin's certificate (same layout) against the unsafe one: refused where the cmov stays
         with self.assertRaisesRegex(Reject, 'does not imply'):
             verify_function(self.funcs['bad_head'], self.contracts['bad_head'], self.callees, cert['functions']['ok_head'])
+
+
+    def cases_are_checked(self):
+        """A point may carry several invariants (cases), of which a state reaching it must imply one.
+        clang's unrolled head32 needs them: the bound is n on one side of the cmov and 32 on the other."""
+        if 'clang-O3' not in configs():
+            return
+        contracts, funcs, callees = load(build('clamp-clang-O3', ['clamp.c'], configs()['clang-O3']), 'clamp.json')
+        fn, c = funcs['head32'], contracts['head32']
+        cert = certify_all(contracts, funcs, callees)['functions']['head32']
+        verify_function(fn, c, callees, cert)
+        many = {k: p for k, p in cert['points'].items() if isinstance(p, list)}
+        self.assertTrue(many)
+        needed = 0
+        for k, cases in many.items():
+            for drop in range(len(cases)):  # without a case that is needed, some state implies none of the rest
+                forged = copy.deepcopy(cert)
+                forged['points'][k] = cases[:drop] + cases[drop + 1:]
+                try:
+                    verify_function(fn, c, callees, forged)
+                except Reject as e:
+                    self.assertIn('does not imply', str(e))
+                    needed += 1
+        self.assertGreaterEqual(needed, 4)  # (some are implied by another, at the returns)
+        for k, cases in many.items():
+            for bad, text in (([], 'too many cases'), (cases * 9, 'too many cases'), ([cases[0], 7], 'malformed')):
+                forged = copy.deepcopy(cert)
+                forged['points'][k] = bad
+                with self.assertRaisesRegex(Reject, text):
+                    verify_function(fn, c, callees, forged)
+        k = next(iter(many))  # a case that is not true is harmless only if nothing has to imply it: adding a
+        forged = copy.deepcopy(cert)  # false one (an impossible range) changes nothing, as no state implies it
+        false = copy.deepcopy(many[k][0])
+        false.setdefault('env', {})['rsi'] = [5, 5]
+        forged['points'][k] = many[k] + [false]
+        try:
+            verify_function(fn, c, callees, forged)
+        except Reject:
+            pass  # (its own walk may fail a check: also fine)
 
 
 class ColdTest(PairTest):
@@ -2255,6 +2470,34 @@ class SoundnessTest(unittest.TestCase):
                 except Fault:
                     faults += 1
             self.assertGreater(faults, 0, name)
+
+
+class RustTest(unittest.TestCase):
+    """The Rust port of the trusted verifier (rust/) says what the Python one says: the same
+    verdict on every function, and the same reason word for word. Skipped where there is no cargo.
+    (tests/rust_diff.py runs the same comparisons over every program and compiler setting.)"""
+
+    @classmethod
+    def setUpClass(cls):
+        import rust_diff
+        if rust_diff.rust_binary() is None:
+            raise unittest.SkipTest('no cargo: the Rust verifier is not built')
+        cls.diff = rust_diff
+
+    def test_same_verdicts(self):
+        self.assertEqual(self.diff.verify(['_s', 'bad', 'good-gcc-O2', 'nest-clang-O2', 'fields-fp-gcc-O2']), 0)
+
+    def test_same_verdicts_on_damaged_certificates(self):
+        self.assertEqual(self.diff.tamper(['extra_s', 'jt_s', 'fields_s', 'clamp_s', 'ptrs_s'], per_function=6), 0)
+
+    def test_same_decoding_of_random_bytes(self):
+        self.assertEqual(self.diff.fuzz(count=40000), 0)
+
+    def test_same_reading_of_damaged_specifications(self):
+        self.assertEqual(self.diff.spec_tamper(['data_s', 'ptrs_s', 'fields_s', 'half_s'], per_program=40), 0)
+
+    def test_same_reading_of_json(self):
+        self.assertEqual(self.diff.json_fuzz(count=10000), 0)
 
 
 if __name__ == '__main__':

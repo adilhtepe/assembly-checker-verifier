@@ -139,9 +139,10 @@ FN h_halt
     ret
 END h_halt
 
-FN h_string                     # a string instruction: writes rcx words wherever rdi points
+FN h_string                     # a string instruction going downwards: writes rcx words below rdi
     mov rcx, rsi
     xor eax, eax
+    std
     rep stosq
     ret
 END h_string

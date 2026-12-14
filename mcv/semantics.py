@@ -17,7 +17,7 @@ from .domain import (loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
                      derived, dsym, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
                      lo_ge, hi_le, typed, meet_reg)
-from .x86 import REGS, RAX, RCX, RDX, RSP, RBP
+from .x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI
 from .sse import MNEMONICS as SSE, COMPARES as SSE_COMPARES
 
 CALLEE_SAVED = (3, 5, 12, 13, 14, 15)
@@ -226,7 +226,8 @@ def entails(s, i, defs=None):
                     old = env.get(e.t[0][0], val)
                     env[e.t[0][0]] = (max(old[0], val[0]), min(old[1], val[1]))
         i = State([val_subst(v, sub) for v in i.regs],
-                  {off: (size, val_subst(v, sub)) for off, (size, v) in i.stack.items()}, env)
+                  {off: (size, val_subst(v, sub)) for off, (size, v) in i.stack.items()}, env,
+                  bools=i.bools)  # (the condition bytes it states are checked below, like the rest)
     for sym, val in i.env.items():
         if sym == '<=':  # inequality facts: each must follow from what s knows
             if not all(leq(f, Aff(0), s.env) for f in val):
@@ -702,6 +703,12 @@ def alu(m, a, b, w, same, env):
         return vadd(a, b)
     if m == 'sub':
         return ZERO if same else vsub(a, b)
+    ca, cb = const_of(a), const_of(b)
+    if m in ('and', 'or', 'xor') and ca is not None and cb is not None:  # two numbers: bit by bit, in w bytes
+        full = 1 << (8 * w)
+        ca, cb = ca % full, cb % full
+        r = ca & cb if m == 'and' else ca | cb if m == 'or' else ca ^ cb
+        return vconst(r - full if w == 8 and r >= full >> 1 else r)  # (a 64-bit word is read as signed)
     if m == 'and':
         if same:
             return a
@@ -834,6 +841,8 @@ def refine(st, cx, cc):
     elif signed:
         if not (within(A, -h, h - 1, env) and within(B, -h, h - 1, env)):
             return st
+    elif within(A, -h, -1, env) and within(B, -h, -1, env):
+        pass  # (both negative: as unsigned words both are 2**(8*w) more, in the same order)
     else:
         if not within(B, 0, m - 1, env):
             return st
@@ -1235,7 +1244,7 @@ def step(ins, st, cx):
                 par = (('sub', narrow(a, w, env)[0], narrow(b, w, env)[0]),)
             if m == 'or' and w == 1 and ops[0][0] == 'r' and ops[1][0] == 'r':
                 # the result is zero exactly when both bytes are
-                par = tuple(('bool',) + st.bools[o[1]] + (ops[0] == ops[1],) for o in set(ops) if o[1] in st.bools)
+                par = tuple(('bool',) + st.bools[o[1]] + (ops[0] == ops[1],) for o in dict.fromkeys(ops) if o[1] in st.bools)  # (each operand once, in order)
         r = fit(r, w, env)
         before = (st.table.get(ops[0][1]), read(st, cx, ops[1])) if m == 'add' and w == 8 and ops[0][0] == 'r' else None
         write(st, cx, ops[0], r, w)
@@ -1351,6 +1360,88 @@ def step(ins, st, cx):
         write(st, cx, ops[0], Val(None, rng(0, 1)), 1)
         if f is not None and ops[0][0] == 'r':  # (set_reg drops a register from them once it changes)
             st.bools[ops[0][1]] = (ins.cc, f)
+        return nxt
+    if m == 'xchg':
+        a, b = read(st, cx, ops[0]), read(st, cx, ops[1])
+        write(st, cx, ops[0], b, w)  # (a memory operand first: its address may use the register)
+        write(st, cx, ops[1], a, w)
+        return nxt
+    if m in ('stos', 'movs'):
+        # With rep: rcx elements of w bytes, upwards (the direction flag is clear: the calling convention
+        # says so at entry and nothing accepted here sets it). All of them are checked as one access.
+        n = st.regs[RCX]
+        if not unsigned_ok(n, 8, env):
+            cx.fail('rep %s with a count that is not known to be a number in range' % m)
+            n = Val(None, iv(Aff(0), None))
+        size = n.iv.hi.scale(w) if n.iv.hi is not None else None
+
+        def span(p):  # (from p to the last element: the access adds w)
+            return Val(p.reg, iv(p.iv.lo, p.iv.hi + size - Aff(w) if size is not None and p.iv.hi is not None else None))
+        ptrs = (RDI, RSI) if m == 'movs' else (RDI,)
+        if const_of(n) != 0:
+            if m == 'movs':
+                load(st, cx, span(st.regs[RSI]), w)
+            store(st, cx, span(st.regs[RDI]), w, TOP)
+        for r in ptrs:
+            set_reg(st, cx, r, vadd(st.regs[r], vscale(n, w)))
+        set_reg(st, cx, RCX, ZERO)
+        return nxt
+    if m == 'cmpxchg':
+        # The operand takes the register's value if it equals rax's, else rax takes the operand's:
+        # which, is not followed. (So a pointer field cannot be swapped this way.)
+        for o in ops:
+            read(st, cx, o)
+        if ops[0][0] == 'm':
+            write(st, cx, ops[0], fit(TOP, w, env), w)
+        else:
+            set_reg(st, cx, ops[0][1], TOP)
+        set_reg(st, cx, RAX, TOP)
+        st.flags = None
+        return nxt
+    if m == 'xadd':  # the operand becomes the sum, the register what the operand was
+        a, b = read(st, cx, ops[0]), read(st, cx, ops[1])
+        r = fit(vadd(a, b), w, env)
+        if ops[0][0] == 'm':
+            write(st, cx, ops[0], r, w)  # (its address may use the register: before that changes)
+            write(st, cx, ops[1], a, w)
+        else:
+            write(st, cx, ops[1], a, w)
+            write(st, cx, ops[0], r, w)  # (of one register with itself: the sum)
+        st.flags = None
+        return nxt
+    if m == 'bswap':  # the same bytes in another order: any value of the width; the flags stay
+        write(st, cx, ops[0], fit(TOP, w, env), w)
+        return nxt
+    if m in ('bsf', 'bsr', 'tzcnt', 'lzcnt', 'popcnt'):
+        a = fit(read(st, cx, ops[1]), w, env)
+        if m == 'popcnt':
+            write(st, cx, ops[0], Val(None, rng(0, 8 * w)), w)
+        elif a.reg is None and within(a.iv, 1, (1 << 8 * w) - 1, env):
+            write(st, cx, ops[0], Val(None, rng(0, 8 * w - 1)), w)  # a bit's position: there is one
+        else:
+            # Of zero, bsf and bsr leave the register as it was or undefined, and tzcnt and lzcnt, which
+            # give the width, are bsf and bsr to a processor without them: nothing is known, upper half included.
+            set_reg(st, cx, ops[0][1], TOP)
+        st.flags = None
+        return nxt
+    if m in ('bts', 'btr', 'btc'):  # one bit of the operand changes (CF: what it was)
+        for o in ops:
+            read(st, cx, o)
+        write(st, cx, ops[0], fit(TOP, w, env), w)
+        st.flags = None
+        return nxt
+    if m in ('shld', 'shrd'):
+        for o in ops:
+            read(st, cx, o)
+        k = ops[2][1] & (63 if w == 8 else 31) if ops[2][0] == 'i' else 0
+        if ops[0][0] == 'r' and not k:  # a count of zero, or one in cl that may be: perhaps not written at all
+            set_reg(st, cx, ops[0][1], TOP)
+        else:
+            write(st, cx, ops[0], fit(TOP, w, env), w)
+        st.flags = None
+        return nxt
+    if m in ('cmc', 'clc', 'stc'):
+        st.flags = None
         return nxt
     if m == 'bt':  # reads its operands, sets CF to one bit and leaves the other flags undefined
         for o in ops:

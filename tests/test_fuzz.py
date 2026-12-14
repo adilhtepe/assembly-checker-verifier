@@ -28,6 +28,11 @@ from emu import Cpu, Mem, SENTINEL, run_checked, M64  # noqa: E402
 from mcv.contract import Contract, load_elf  # noqa: E402
 from mcv.x86 import REGS, RSP, CC, reg_name  # noqa: E402
 
+try:  # what the processor has beyond the baseline: tzcnt, lzcnt and popcnt are generated only where it runs them
+    with open('/proc/cpuinfo') as _f:
+        CPU = set(next((line.split(':', 1)[1] for line in _f if line.startswith('flags')), '').split())
+except OSError:
+    CPU = set()
 POOL = ['rax', 'rcx', 'rdx', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11']
 ARGS = ['rdi', 'rsi', 'rdx', 'rcx']
 CCS = [c for c in CC if c not in ('p', 'np')]
@@ -103,7 +108,7 @@ def gen_function(rnd, name):
             flags = False
         s = rnd.choice([8, 8, 8, 4, 4, 4, 2, 1])
         kind = rnd.choice(['alu', 'alu', 'alu', 'cmpj', 'cmpj', 'cmpj', 'bitj', 'bitj', 'high', 'high', 'mov', 'mov', 'lea', 'ext', 'shift',
-                           'imul', 'un', 'cx', 'set', 'cmov', 'jcc', 'jcc', 'sse', 'sse', 'sse'])
+                           'imul', 'un', 'cx', 'set', 'cmov', 'jcc', 'jcc', 'sse', 'sse', 'sse', 'bits', 'bits', 'bits'])
         if kind == 'sse':
             body = gen_sse(rnd, R, branch)
             out += body
@@ -130,6 +135,46 @@ def gen_function(rnd, name):
                 a, b = (hi, lo8) if rnd.random() < 0.5 else (lo8, hi)
                 out.append('%s %s, %s' % (op, a, b if rnd.random() < 0.7 else rnd.choice([1, 0x7f, -1, 0x10])))
                 flags = True
+        elif kind == 'bits':  # byte swaps, exchanges, bit scans and counts, single bits, double shifts, the carry flag
+            s, k = rnd.choice([8, 4]), rnd.random()
+            if k < 0.12:
+                out.append('bswap %s' % R(rnd, s))
+            elif k < 0.27:
+                s = rnd.choice([8, 4, 2, 1])
+                op = rnd.choice(['xchg', 'xchg', 'xadd', 'cmpxchg'])
+                out.append('%s %s, %s' % (op, R(rnd, s), R(rnd, s)))
+                if op != 'xchg':
+                    flags = True  # (of the sum; of the comparison with the accumulator)
+            elif k < 0.5:
+                op = rnd.choice(['bsf', 'bsr'] + [o for o, f in (('tzcnt', 'bmi1'), ('lzcnt', 'abm')) if f in CPU])
+                src = R(rnd, s)
+                if rnd.random() < 0.6:  # (of zero, bsf and bsr leave the register: both cases are run)
+                    out.append('or %s, %d' % (src, rnd.choice([1, 2, 0x100, 0x40000000])))
+                out.append('%s %s, %s' % (op, R(rnd, s), src))
+                if rnd.random() < 0.5:  # ZF: the source was zero (bsf, bsr) or the result is (tzcnt, lzcnt, with CF)
+                    out.append('j%s %s' % (rnd.choice(['e', 'ne'] if op in ('bsf', 'bsr') else ['e', 'ne', 'b', 'ae']), branch()))
+                flags = False
+            elif k < 0.62 and 'popcnt' in CPU:
+                out.append('popcnt %s, %s' % (R(rnd, s), R(rnd, s)))
+                if rnd.random() < 0.5:
+                    out.append('j%s %s' % (rnd.choice(['e', 'ne', 'b', 'ae', 's', 'o']), branch()))
+                flags = False
+            elif k < 0.8:
+                out.append('%s %s, %s' % (rnd.choice(['bts', 'btr', 'btc']), R(rnd, s),
+                                          rnd.choice([R(rnd, s), str(rnd.randrange(64))])))
+                if rnd.random() < 0.5:
+                    out.append('j%s %s' % (rnd.choice(['b', 'ae']), branch()))
+                flags = False
+            elif k < 0.93:
+                # (a 32-bit register and a count of zero: whether the upper half is cleared is not relied on)
+                out.append('%s %s, %s, %s' % (rnd.choice(['shld', 'shrd']), R(rnd, s), R(rnd, s),
+                                              rnd.choice(['cl', '0', '1', '7', '31', '32', '33', '63'] if s == 8 else
+                                                         ['1', '7', '31', '33', '63'])))
+                flags = False
+            else:
+                out.append(rnd.choice(['cmc', 'clc', 'stc']))
+                if out[-1] != 'cmc' or flags:
+                    out.append('j%s %s' % (rnd.choice(['b', 'ae']), branch()))
         elif kind == 'bitj' and rnd.random() < 0.2:  # bt: CF is one bit, the other flags undefined
             out.append('bt %s, %s' % (R(rnd, 8), rnd.choice([R(rnd, 8), str(rnd.randrange(64))])))
             out.append('j%s %s' % (rnd.choice(['b', 'ae']), branch()))

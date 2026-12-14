@@ -18,8 +18,9 @@ It follows the proof-carrying-code split:
 A wrong, stale or malicious certificate can only make the verifier say
 "REJECT". That is what makes checking both reliable (small trusted core, no
 heuristics in it) and cheap (no fixpoints: each instruction is executed
-abstractly at most twice; the only search is a bounded one inside the
-comparison of two bounds).
+abstractly at most twice for each invariant given where its block starts,
+usually one; the only search is a bounded one inside the comparison of two
+bounds).
 
 ## Quick start
 
@@ -52,6 +53,17 @@ python3 -m mcv verify good.elf tests/programs/good.json good.cert.json
 the trusted checker and exits non-zero if any function is rejected.
 `python3 -m mcv dis good.elf sum` shows what the trusted decoder sees.
 
+The same checks, much faster, are in the Rust port of the verifier (see
+[The Rust verifier](#the-rust-verifier)); it needs only `cargo`:
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml
+```
+
+```bash
+rust/target/release/mcv-verify verify good.elf tests/programs/good.json good.cert.json
+```
+
 Run the tests with:
 
 ```bash
@@ -78,7 +90,8 @@ state satisfying the contract:
    leaves.
 4. **Only allowed instructions execute.** Anything outside the decoded subset
    (integer instructions and SSE/SSE2; not AVX, MMX, x87, `syscall`, segment
-   overrides, `lock`, string ops, …) is rejected.
+   overrides, string instructions other than `rep stos` and `rep movs`, …) is
+   rejected.
 5. Optionally, the return value lies in a declared range.
 
 Termination and functional correctness are not proved.
@@ -274,6 +287,13 @@ loop as `n` with `n < 32` on one side and 32 on the other, which the loop's
 invariant can state as a symbol at most both. A later `cmov` in the same walk
 gives the hull of its two values, so no instruction is run more than twice.
 
+A certified point may carry several invariants, up to 16: cases. A state
+that reaches the point must imply one of them, and the verifier walks on from
+each. This is what keeps apart the ways into a join whose relations no single
+invariant can state: after `n = min(n, 32)` an unrolled loop has one case
+where its bound is `n` and one where it is 32. The analyzer makes cases at
+joins outside loops and after a `cmov`, as its third attempt.
+
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
@@ -291,6 +311,8 @@ invariant stored there. By induction every reachable state is covered.
   against the calling convention, so its verdict holds only if those functions
   verify too. `mcv verify` reports failure unless every function does.
 - Signal handlers respect the 128-byte red zone.
+- The direction flag is clear at entry, as the calling convention says (no
+  accepted instruction sets it): `rep stos` and `rep movs` go upwards.
 - Every pointer field reachable from the arguments holds what its type says,
   no object of a type is at address 0, and no other granted region or data
   object overlaps an object reached through a typed pointer. Every object of
@@ -308,7 +330,9 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 95 tests in about ten minutes:
+`python3 -m unittest discover -s tests` runs 109 tests in about twenty minutes
+(five of them compare the Python verifier with the Rust one, and are skipped
+where `cargo` is not installed):
 
 - **Decoder vs GNU objdump.** Over 3,000 generated encodings plus all compiled
   test code must decode to the same instruction, operands and length as
@@ -403,7 +427,7 @@ invariant stored there. By induction every reachable state is covered.
 - **Floating point and vectors.** 8 more C functions (`tests/programs/fp.c`,
   built without `-mgeneral-regs-only`: sums, scaling, counting by comparison,
   integer vector addition, truncation, a float maximum, a byte transform, a dot
-  product) × the same 9 configurations: 68 of 72 verify (see Limits), and are
+  product) × the same 9 configurations: 70 of 72 verify (see Limits), and are
   run in the interpreter, with random XMM contents, and compared with the C
   source. `tests/programs/vec.s` adds pairs: 16 bytes read from 8, written at
   offset 8 of 16, a branch on a floating-point comparison taken for a bound,
@@ -427,13 +451,12 @@ invariant stored there. By induction every reachable state is covered.
   through a pointer field grown, a record that may be null used unchecked, one
   pointed record's buffer with another's length, a maybe-null field followed,
   and a writable record re-pointed between two reads, directly or through an
-  alias. Built with SSE, the same file verifies 103 of 108, vectorized sums
-  included, and is run: the 5 left are gcc's byte count and clang's sum of two
-  pointed vectors in a row (see Limits).
+  alias. Built with SSE, the same file verifies 107 of 108, vectorized sums
+  included, and is run: the one left is gcc `-O2`'s byte count (see Limits).
 - **Bounds chosen by `cmov`.** 3 more C functions (`tests/programs/clamp.c`:
   a product and a copy to the smaller of two lengths, a sum of at most 32
-  elements) × the same 9 configurations: 21 of 27 verify (before, none did;
-  see Limits) and are run. `tests/programs/clamp.s` adds pairs: a bound of 33
+  elements) × the same 9 configurations: all 27 verify (before, none did) and
+  are run; clang's unrolled ones need cases. `tests/programs/clamp.s` adds pairs: a bound of 33
   that is wrong only where the `cmov` does not move (also refused with the
   safe twin's certificate), and a maximum taken for a minimum.
 - **Cold parts.** gcc at `-O2` and above moves rarely run code of `f` into a
@@ -471,7 +494,8 @@ invariant stored there. By induction every reachable state is covered.
 
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
-least one test fail. All 209 on the list do; a weekly GitHub Actions run
+least one test fail (the comparison with the Rust verifier is left out of
+these runs: the Python tests alone must catch each). All 257 on the list do; a weekly GitHub Actions run
 (`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
@@ -503,32 +527,92 @@ which facts to combine, the parser, the decoder, the transfer function and the
 verifier's loop are not covered; the tests and mutants above are what checks
 them.
 
+## The Rust verifier
+
+`rust/` holds a second implementation of everything that is trusted: the
+decoder, the ELF and contract readers, the abstract domain, the semantics with
+the safety policy, and the certificate checker. It is a port of the Python
+modules function by function, with the same order of checks and the same
+messages, in Rust without `unsafe` and without dependencies (the JSON reader is
+its own, under 300 lines). The analyzer is not ported: it is untrusted, and its
+only output is the certificate.
+
+```bash
+rust/target/release/mcv-verify verify [-j THREADS] program.elf spec.json program.cert.json
+```
+
+prints one line for each function (`name`, `OK` and the number of
+instructions checked, or `REJECT` and the reason) and exits non-zero if any is
+rejected, as `mcv verify` does.
+
+- **Two implementations check each other.** `python3 tests/rust_diff.py`
+  compares them: every instruction of every sample binary and 300,000 random
+  byte strings through both decoders; 60,000 random documents, whole and
+  damaged, through both JSON readers; every function of every sample program
+  at every compiler setting through both verifiers (1,211 functions), which
+  must give the same verdict and the same reason word for word; and thousands
+  of randomly damaged certificates and specifications likewise. CI runs all of
+  it on every push (`.github/workflows/rust.yml`), and the test suite runs a
+  part of it where `cargo` is installed. The comparison earned its keep twice
+  while the port was written. It found a hole in the Python verifier, now
+  closed and tested: at an invariant that defines a loop symbol, the condition
+  bytes it states were dropped before being compared, so a certificate could
+  have claimed one that the code never established. And it found the port
+  reading a function's contract that was not an object as an empty one, where
+  Python refused the file.
+- **Fail-closed arithmetic.** Numbers are 128-bit with overflow checks in
+  release builds. Where Python would go on with a larger integer, Rust stops
+  and the function is rejected; a number in a certificate that does not fit is
+  refused when read. A difference can only make Rust reject more.
+- **Speed.** On the program that `tools/bench.py` builds with 300 copies
+  (13,500 functions, 215,100 instructions, a 4 MB certificate), on a shared
+  48-core machine, `mcv verify` took between 65 and 105 seconds from run to run
+  and `mcv-verify` about 2 seconds on one thread and about 1 second with its
+  default of up to eight: some 40 times faster on one thread, and more with
+  several. That is about 100,000 instructions a second for each thread. On a
+  small input the difference is mostly Python's start-up. Most of what is left
+  is the comparison of expressions under the path's facts and the copying of
+  states at branches; reading the files takes about a tenth.
+- **Threads.** Functions are checked independently, so `verify` uses several
+  threads (up to eight, fewer for a small certificate; `-j` to choose). Each
+  thread reads the program and the specification itself, which bounds what
+  more threads can gain. The output does not depend on their number.
+
+`python3 tools/bench.py DIR [COPIES]` builds the large program used for the
+timings above: copies of six of the sample programs linked into one file, each
+function certified.
+
 ## Limits
 
 - **Instruction subset.** Integer code and SSE/SSE2 (the x86-64 baseline: build
-  without `-mavx`), no x87. XMM contents are not tracked, so a value that
+  without `-mavx`), no x87. Of the string instructions only `rep stos` and
+  `rep movs` (the other forms, `repne` and `std` are refused); their elements
+  are checked as one access, so a fill or copy over a pointer field is
+  rejected. `lock` is accepted where the processor accepts it. `cmpxchg` leaves
+  its operand and `rax` unknown, so a pointer field cannot be swapped with it.
+  Exchanges, byte swaps, bit scans and counts
+  (`bsf`, `bsr`, `tzcnt`, `lzcnt`, `popcnt`), single-bit operations and double
+  shifts are accepted, but what they compute is not followed: the result is
+  some value of its width, or for a scan or count a number in its range (a
+  scan of a word that may be zero gives nothing at all, since `bsf` leaves the
+  register and `tzcnt` is `bsf` to an older processor). XMM contents are not tracked, so a value that
   passes through a vector register (a vectorized index computation, say) is
   unknown afterwards. An aligned SSE access to an address that is not aligned
   faults before touching memory; that is a crash, like `ud2`, and is not ruled
   out.
-- **Vectorized loops are not all certified.** clang `-O3` runs the remainder
-  of a vector loop first and an unrolled loop after it, behind run-time checks
-  that the arrays do not overlap: the relations needed run through several
-  joins and loops, and 4 of `fp.c`'s 72 cases are rejected though safe. So is
-  gcc `-O3`'s byte fill in `narrow.c`, whose tail starts at an alignment peel
-  set to a different constant on each of eight paths.
-- **Two loops in a row over different lengths** can lose the second loop's
-  bound when a join takes the first length, fixed on one path, for a relation
-  (clang's `psum` in `fields.c` built with SSE).
-- **gcc's vectorized byte count** (`n += b[i] == c` over a 32-bit count, gcc
-  `-O2` and `-O3` with SSE) is rejected: its scalar tail counts with the low
-  32 bits of a pointer, which the analysis does not follow.
-- **A minimum before an unrolled loop.** A bound chosen by `cmov` (`n =
-  min(n, 32)`, the smaller of two lengths) verifies, except where clang
-  unrolls the loop by eight: it splits the minimum into `& -8` and `& 7`
-  before the paths meet, and the relations are lost there (6 of
-  `clamp.c`'s 27 cases). Only the first `cmov` after a certified point is
-  split; a later one in the same block gives the hull of its two values.
+- **Vectorized loops are not all certified.** clang `-O3`'s byte transform
+  in `fp.c` (the remainder first, then an unrolled loop, behind run-time checks
+  that the arrays do not overlap) is rejected though safe: 2 of `fp.c`'s 72
+  cases. So is gcc `-O3`'s byte fill in `narrow.c`, whose tail starts at an
+  alignment peel set to a different constant on each of eight paths.
+- **gcc `-O2`'s vectorized byte count** (`n += b[i] == c` over a 32-bit
+  count, with SSE) is rejected: its scalar tail counts with the low 32 bits of
+  a pointer, which the analysis does not follow.
+- **Only the first `cmov`** after a certified point is split; a later one in
+  the same block gives the hull of its two values.
+- **Cases are a last resort and bounded.** The analyzer tries them only after
+  two attempts without, keeps at most 16, and gives up after 30,000 abstract
+  steps, so a function with many independent joins may still be rejected.
 - **A buffer's size is known only for a named record**: a non-null argument,
   or one reached from it through non-null pointer fields of read-only types,
   three deep at most. A record reached through a writable or maybe-null field,
@@ -548,7 +632,7 @@ them.
   fact at most once per proof, always to cancel a symbol, gives up after 200
   steps, and paths keep at most eight facts. It is not a complete decision
   procedure for linear arithmetic.
-- **Cost.** In Python the verifier checks about 16,500 instructions per second
+- **Cost.** (For the Rust verifier see [above](#the-rust-verifier).) In Python the verifier checks about 16,500 instructions per second
   on the first test set, 8,900 on the two-variable loops, 6,900 on the nested
   loops and 6,800 on the 32-bit ones, where facts are combined more often.
   Inference takes roughly 4×, 12×, 38× and 7× as long: it runs the verifier on
@@ -569,7 +653,10 @@ mcv/verifier.py    linear certificate checker                           trusted
 mcv/contract.py    contract parsing, ELF loading                        trusted
 mcv/analyzer.py    invariant inference, emits certificates              untrusted
 mcv/__main__.py    command line
+rust/              the trusted modules again, in Rust (mcv-verify)      trusted
 tests/             sample programs, emulator oracle, test suite
+tests/rust_diff.py compares the Rust and Python verifiers
+tools/             the SSE table generator for rust/, the benchmark builder
 proofs/            Lean 4 proofs of the comparison's arithmetic
 ```
 

@@ -5,9 +5,11 @@ search is the bounded one in domain.leq that combines inequality facts.
 A certificate gives an invariant (abstract state) at chosen code offsets.
 The checker starts from each invariant, executes the abstract semantics
 forward until it meets the next invariant or a terminator, and checks that
-every state flowing into an invariant implies it. Each instruction is
-executed at most twice (the first cmov after an invariant splits the walk
-in two), so the cost is linear in the size of the code.
+every state flowing into an invariant implies it (one of them, where an
+offset has several: cases). Each instruction is executed at most twice for
+each invariant of the offset its walk starts from (the first cmov after an
+invariant splits the walk in two), so the cost is linear in the size of the
+code and of the certificate.
 
 Soundness argument: by induction on execution steps, every reachable
 machine state at a certified offset satisfies its invariant, and every
@@ -26,8 +28,19 @@ def symbols(contract):
     return Symbols(tuple(REGS) + tuple(contract.fieldsyms), LOOP_SYMS)
 
 
+MAX_CASES = 16  # invariants at one certified offset
+
+
 class Reject(Exception):
     pass
+
+
+def offset(key):
+    """The number a key of the certificate is: decimal digits with an optional sign, nothing else
+    (int() would also take spaces, underscores and other scripts' digits)."""
+    if not isinstance(key, str) or len(key) > 20 or not key.isascii() or not key[key[:1] in ('+', '-'):].isdigit():
+        raise ValueError('bad offset')
+    return int(key)
 
 
 def state_from_json(j, cx):
@@ -41,8 +54,8 @@ def state_from_json(j, cx):
             else init[i] for i, n in enumerate(REGS)]
     stack, used = {}, []
     for key, (size, v) in j.get('stack', {}).items():
-        off = int(key)
-        if size not in (1, 2, 4, 8) or off < -cx.frame or off + size > 0:
+        off = offset(key)
+        if type(size) is not int or size not in (1, 2, 4, 8) or off < -cx.frame or off + size > 0:
             raise ValueError('bad stack slot')
         stack[off] = (size, val_from_json(v, SYMS, regions))
         used.append((off, off + size))
@@ -70,7 +83,7 @@ def state_from_json(j, cx):
     bools = {}  # register -> [condition, register tested against 0, width]: its low byte is that test's outcome
     for name, b in j.get('bools', {}).items():
         if name not in REGS or not isinstance(b, list) or len(b) != 3 or b[0] not in CC or b[1] not in REGS \
-                or b[1] in (name, 'rsp') or b[2] not in (1, 2, 4, 8):
+                or b[1] in (name, 'rsp') or type(b[2]) is not int or b[2] not in (1, 2, 4, 8):
             raise ValueError('bad condition byte')
         t = REGS.index(b[1])
         bools[REGS.index(name)] = (CC.index(b[0]), (b[2], t, regs[t], None, ZERO, 'cmp', None))
@@ -104,59 +117,77 @@ def _verify(fn, contract, callees, cert):
     lo = fn.addr
     points = {}
     for key, js in cert['points'].items():
-        a = lo + int(key)  # (an offset from the function's address: negative in a part placed before it)
+        a = lo + offset(key)  # (an offset from the function's address: negative in a part placed before it)
         if not fn.holds(a):
             raise Reject('certificate point outside the function')
-        points[a] = state_from_json(js, cx)
+        # One invariant, or a list of up to MAX_CASES: the machine state there satisfies one of them.
+        cases = js if isinstance(js, list) else [js]
+        if not 1 <= len(cases) <= MAX_CASES:
+            raise Reject('too many cases at a certificate point')
+        points[a] = [state_from_json(c, cx) for c in cases]
     init = initial_state(contract)
-    if lo in points:
-        why = entails(init, *points[lo])
-        if why:
-            raise Reject('entry state does not imply the entry invariant (%s)' % why)
-    else:
-        points[lo] = (init, {})
 
     def flow(st, target, src):
-        inv = points.get(target)
-        if inv is None:
+        """st reaches target: it must imply one of the invariants given there."""
+        cases = points.get(target)
+        if cases is None:
             raise Reject('%x: jump to %x, which has no invariant' % (src, target))
-        why = entails(st, *inv)
-        if why:
-            raise Reject('%x: state does not imply the invariant at %x (%s)' % (src, target, why))
+        why = None
+        for inv in cases:
+            why = entails(st, *inv)
+            if not why:
+                return
+        raise Reject('%x: state does not imply the invariant at %x (%s)' % (src, target, why))
 
-    # Each certified offset starts a walk. Its first cmov may split it in two: the second half falls
-    # through the instructions the first went over after the split (and on, if the first stopped
-    # early), so no instruction is run more than twice.
+    if lo in points:
+        try:
+            flow(init, lo, lo)
+        except Reject as e:
+            raise Reject('entry state does not imply the entry invariant (%s)' % str(e).rsplit('(', 1)[-1].rstrip(')'))
+    else:
+        points[lo] = [(init, {})]
+
+    # Each invariant of each certified offset starts a walk. Its first cmov may split it in two: the
+    # second half falls through the instructions the first went over after the split (and on, if the
+    # first stopped early). So an instruction is run at most twice for each invariant of the offset
+    # its walk starts from: at most 2 * MAX_CASES times.
     seen = set()
     for start in sorted(points):
-        walks, mine = [(start, points[start][0].copy())], set()
-        cx.split = True
-        while walks:
-            pc, st = walks.pop()
-            while True:
-                if not fn.holds(pc):
-                    raise Reject('control flow leaves the function at %x' % pc)
-                if pc not in mine:
-                    if pc in seen:
-                        raise Reject('overlapping instructions at %x' % pc)
-                    seen.add(pc)
-                    mine.add(pc)
-                ins = fn.decode(pc)
-                try:
-                    succ = step(ins, st, cx)
-                except Violation as e:
-                    raise Reject('%x: %s: %s' % (pc, fmt(ins), e))
-                go = [s for target, s in succ if target is None]
-                for target, s in succ:
-                    if target is not None:
-                        flow(s, target, pc)
-                if len(go) == 2:
-                    walks.append((pc + ins.size, go[1]))  # (it may go where this one goes from here)
-                st = go[0] if go else None
-                if st is None:
-                    break
-                pc += ins.size
-                if pc in points:
-                    flow(st, pc, ins.addr)
-                    break
+        mine = set()
+        for case in points[start]:
+            walks = [(start, case[0].copy())]
+            cx.split = True
+            _walk(fn, cx, points, flow, walks, seen, mine)
     return len(seen)
+
+
+def _walk(fn, cx, points, flow, walks, seen, mine):
+    """Run the walks (each an address and a state) to the next certified offsets or terminators."""
+    while walks:
+        pc, st = walks.pop()
+        while True:
+            if not fn.holds(pc):
+                raise Reject('control flow leaves the function at %x' % pc)
+            if pc not in mine:
+                if pc in seen:
+                    raise Reject('overlapping instructions at %x' % pc)
+                seen.add(pc)
+                mine.add(pc)
+            ins = fn.decode(pc)
+            try:
+                succ = step(ins, st, cx)
+            except Violation as e:
+                raise Reject('%x: %s: %s' % (pc, fmt(ins), e))
+            go = [s for target, s in succ if target is None]
+            for target, s in succ:
+                if target is not None:
+                    flow(s, target, pc)
+            if len(go) == 2:
+                walks.append((pc + ins.size, go[1]))  # (it may go where this one goes from here)
+            st = go[0] if go else None
+            if st is None:
+                break
+            pc += ins.size
+            if pc in points:
+                flow(st, pc, ins.addr)
+                break

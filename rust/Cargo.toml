@@ -1,0 +1,18 @@
+[package]
+name = "mcv"
+version = "0.1.0"
+edition = "2021"
+description = "Certificate-based safety verification of x86-64 machine code: the trusted verifier"
+license = "MIT"
+
+[[bin]]
+name = "mcv-verify"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+overflow-checks = true  # an integer too large for 128 bits panics: a rejection, never a wrong answer

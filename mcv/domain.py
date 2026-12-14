@@ -403,7 +403,7 @@ def add_fact(env, f):
     one = {s: Aff(r[0]) for s, r in ((s, srange(s, env)) for s, _ in f.t) if r[0] == r[1]}
     if one:  # symbols with a single possible value count as constants, which lets the rounding below see them
         f = f.subst(one)
-    for m in {derived(s)[1] for s, _ in f.t if derived(s)}:
+    for m in sorted({derived(s)[1] for s, _ in f.t if derived(s)}):  # (smaller moduli first: a fixed order)
         r = residue(f, m, env)
         if r:  # f <= 0 and f == r (mod m): f is at most the largest such value, r - m
             f = f + (m - r)

@@ -52,3 +52,25 @@ FN bad_head_max                 # max(n, 32), the condition the wrong way round
     jmp 1b
 2:  ret
 END bad_head_max
+
+FN ok_neg                       # -n compared with -4 as unsigned: both negative, so n >= 4 past the branch
+    mov rax, rsi
+    neg rax
+    cmp rax, -4
+    ja 1f
+    mov rax, [rdi+24]
+    ret
+1:  xor eax, eax
+    ret
+END ok_neg
+
+FN bad_neg_zero                 # the same where n may be 0: then -n is 0, below -4 as unsigned
+    mov rax, rsi
+    neg rax
+    cmp rax, -4
+    ja 1f
+    mov rax, [rdi+24]
+    ret
+1:  xor eax, eax
+    ret
+END bad_neg_zero

@@ -19,6 +19,9 @@ CC = ['o', 'no', 'b', 'ae', 'e', 'ne', 'be', 'a', 's', 'ns', 'p', 'np', 'l', 'ge
 ALU = ['add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'cmp']
 SHIFT = {0: 'rol', 1: 'ror', 4: 'shl', 5: 'shr', 7: 'sar'}
 GRP3 = {2: 'not', 3: 'neg', 4: 'mul', 5: 'imul1', 6: 'div', 7: 'idiv'}
+BITS = ['bt', 'bts', 'btr', 'btc']
+LOCKABLE = {'add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'inc', 'dec', 'neg', 'not', 'xchg', 'bts', 'btr', 'btc',
+            'cmpxchg', 'xadd'}
 MAXLEN = 15
 
 
@@ -52,12 +55,14 @@ def decode(code, off, addr, end=None):
         p += n
         return int.from_bytes(code[p - n:p], 'little', signed=True)
 
-    p66 = rep = repne = seg = notrack = False
+    p66 = rep = repne = seg = notrack = lock = False
     rex = 0
     b = u8()
-    while b in (0x66, 0xF3, 0xF2, 0x2E, 0x3E, 0x26, 0x36):
+    while b in (0x66, 0xF3, 0xF2, 0x2E, 0x3E, 0x26, 0x36, 0xF0):
         if b == 0x66:
             p66 = True
+        elif b == 0xF0:
+            lock = True
         elif b == 0xF3:
             rep = True
         elif b == 0xF2:
@@ -185,6 +190,10 @@ def decode(code, off, addr, end=None):
         w = 1 if b == 0x84 else W
         _, rm, reg = modrm(w)
         mnem, ops, ins.w = 'test', (rm, R(reg, w)), w
+    elif b in (0x86, 0x87):
+        w = 1 if b == 0x86 else W
+        _, rm, reg = modrm(w)
+        mnem, ops, ins.w = 'xchg', (rm, R(reg, w)), w
     elif 0x88 <= b <= 0x8B:
         w = 1 if b in (0x88, 0x8A) else W
         _, rm, reg = modrm(w)
@@ -197,6 +206,8 @@ def decode(code, off, addr, end=None):
         mnem, ops = 'lea', (R(reg, W), rm)
     elif b == 0x90 and not rex & 1:
         mnem = 'nop'
+    elif 0x90 <= b <= 0x97:  # xchg r, rax (90 with REX.B is xchg r8, rax, not nop)
+        mnem, ops = 'xchg', (R((b & 7) | xb, W), R(0, W))
     elif b == 0x98 and W >= 4:
         mnem = 'cdqe' if W == 8 else 'cwde'
     elif b == 0x99 and W >= 4:
@@ -227,6 +238,13 @@ def decode(code, off, addr, end=None):
         if k:
             raise Unsupported('C6/C7 /%d' % k)
         mnem, ops, ins.w = 'mov', (rm, ('i', imm(min(w, 4)))), w
+    elif b in (0xAA, 0xAB, 0xA4, 0xA5) and rep:  # rep stos, rep movs: rcx elements at rdi (from rsi)
+        w = 1 if b in (0xAA, 0xA4) else W
+        dst = ('m', RDI, None, 1, 0, w)
+        mnem, ins.w = ('stos' if b >= 0xAA else 'movs'), w
+        ops = (dst, R(0, w) if b >= 0xAA else ('m', RSI, None, 1, 0, w))
+    elif b in (0xF5, 0xF8, 0xF9):
+        mnem = {0xF5: 'cmc', 0xF8: 'clc', 0xF9: 'stc'}[b]
     elif b == 0xE8:
         mnem, rel = 'call', imm(4)
     elif b in (0xE9, 0xEB):
@@ -279,11 +297,33 @@ def decode(code, off, addr, end=None):
             if rm[0] == 'm':
                 raise Unsupported('bt with a memory operand')  # (it may address memory beyond the operand)
             mnem, ops = 'bt', (rm, R(reg, W))
-        elif b == 0xBA and not p66:  # bt r/m, imm8 (the other forms of 0F BA change the operand)
+        elif b == 0xBA and not p66:  # bt, bts, btr, btc r/m, imm8: one bit of the operand itself
             k, rm, _ = modrm(W)
-            if k != 4:
+            if k < 4:
                 raise Unsupported('0f ba /%d' % k)
-            mnem, ops = 'bt', (rm, ('i', imm(1) & 0xFF))
+            mnem, ops = BITS[k - 4], (rm, ('i', imm(1) & 0xFF))
+        elif b in (0xAB, 0xB3, 0xBB) and not p66:  # bts, btr, btc r, reg
+            _, rm, reg = modrm(W)
+            if rm[0] == 'm':
+                raise Unsupported('bit operation with a memory operand and a register index')  # (as bt)
+            mnem, ops = BITS[{0xAB: 1, 0xB3: 2, 0xBB: 3}[b]], (rm, R(reg, W))
+        elif b in (0xA4, 0xA5, 0xAC, 0xAD) and not p66:  # shld, shrd r/m, reg, imm8 or cl
+            _, rm, reg = modrm(W)
+            cnt = ('i', imm(1) & 0xFF) if b & 1 == 0 else ('r', RCX, 1)
+            mnem, ops = ('shld' if b < 0xA8 else 'shrd'), (rm, R(reg, W), cnt)
+        elif b in (0xB0, 0xB1, 0xC0, 0xC1):  # cmpxchg, xadd r/m, reg
+            w = 1 if b & 1 == 0 else W
+            _, rm, reg = modrm(w)
+            mnem, ops, ins.w = ('cmpxchg' if b < 0xC0 else 'xadd'), (rm, R(reg, w)), w
+        elif 0xC8 <= b <= 0xCF and not p66:
+            mnem, ops = 'bswap', (R((b & 7) | xb, W),)
+        elif b in (0xBC, 0xBD) and not p66 and not repne:
+            # with F3: tzcnt, lzcnt, which a processor without them runs as bsf, bsr
+            _, rm, reg = modrm(W)
+            mnem, ops = (('tzcnt', 'lzcnt') if rep else ('bsf', 'bsr'))[b & 1], (R(reg, W), rm)
+        elif b == 0xB8 and rep and not p66 and not repne:
+            _, rm, reg = modrm(W)
+            mnem, ops = 'popcnt', (R(reg, W), rm)
         elif b in (0xB6, 0xB7, 0xBE, 0xBF):
             _, rm, reg = modrm(1 if b & 1 == 0 else 2)
             mnem, ops = ('movzx' if b < 0xBE else 'movsx'), (R(reg, W), rm)
@@ -293,9 +333,11 @@ def decode(code, off, addr, end=None):
         raise Unsupported('opcode %02x' % b)
 
     is_sse = mnem in SSE_MNEMONICS
+    if lock and not (mnem in LOCKABLE and ops[0][0] == 'm'):  # (elsewhere the prefix is an invalid opcode)
+        raise Unsupported('lock prefix on %s' % mnem)
     if repne and not is_sse:
         raise Unsupported('repne prefix on %s' % mnem)
-    if rep and mnem not in ('endbr64', 'ret', 'nop') and not is_sse:
+    if rep and mnem not in ('endbr64', 'ret', 'nop', 'tzcnt', 'lzcnt', 'popcnt', 'stos', 'movs') and not is_sse:
         raise Unsupported('rep prefix on %s' % mnem)
     if (seg or notrack and mnem not in ('jmp_ind', 'call_ind')) and mnem != 'nop':
         raise Unsupported('segment prefix on %s' % mnem)

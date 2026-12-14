@@ -136,6 +136,8 @@ def load_types(spec):
 
 class Contract:
     def __init__(self, name, spec, types=None):
+        if not isinstance(spec, dict):
+            raise ValueError('%s: bad contract' % name)
         self.name = name
         self.types = types or {}
         self.fntype = None  # the function type it implements, if its contract is one

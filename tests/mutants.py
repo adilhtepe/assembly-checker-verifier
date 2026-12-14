@@ -15,7 +15,7 @@ M = [
  ('x86.py', '(rex & 4) << 1', '0'),
  ('x86.py', 'disp = imm(1)\n        elif mod == 2', 'disp = imm(1) & 0xFF\n        elif mod == 2'),
  ('semantics.py', 'amax(i.hi, env) + size > 0', 'amax(i.hi, env) + size > 8'),
- ('verifier.py', '        why = entails(st, *inv)\n        if why:', '        why = entails(st, *inv)\n        if False:'),
+ ('verifier.py', '            why = entails(st, *inv)\n            if not why:\n                return', '            why = entails(st, *inv)\n            return'),
  ('semantics.py', '    if f is not None and (f[1] == r or f[3] == r):', '    if False:'),
  ('semantics.py', '    for r in CALLER_SAVED:\n        st.regs[r] = TOP', '    for r in ():\n        st.regs[r] = TOP'),
  ('semantics.py', '    if v.reg is None and within(v.iv, -h, h - 1, env):\n        return v\n    if v.reg is None:\n        z = fit(v, size, env)', '    return v\n    if v.reg is None:\n        z = fit(v, size, env)'),
@@ -85,7 +85,7 @@ M = [
  ('semantics.py', '        sub[sym] = Aff(e.c // k, tuple((x, q // k) for x, q in e.t))', '        sub[sym] = Aff(e.c // abs(k), tuple((x, q // abs(k)) for x, q in e.t))'),
  ('semantics.py', "                env[x] = tuple(f.subst(sub) for f in val)", "                env[x] = ()"),
  ('semantics.py', "        if x != '<=' and not x.endswith('%') and val[0] == val[1]:\n            known[x] = Aff(val[0])", "        if x != '<=' and not x.endswith('%'):\n            known[x] = Aff(val[0])"),
- ('semantics.py', '                  {off: (size, val_subst(v, sub)) for off, (size, v) in i.stack.items()}, env)', '                  {}, env)'),
+ ('semantics.py', '                  {off: (size, val_subst(v, sub)) for off, (size, v) in i.stack.items()}, env,', '                  {}, env,'),
  ('verifier.py', "    if not isinstance(defs, dict) or any(v not in LOOP_SYMS or r not in REGS for v, r in defs.items()):", "    if not isinstance(defs, dict) or any(r not in REGS for v, r in defs.items()):"),
  ('domain.py', '            f = f + (m - r)', '            f = f + m'),
  ('domain.py', '    if len(e.t) != 1:\n        return add_fact(env, e)', '    if len(e.t) != 1:\n        return add_fact(env, -e)'),
@@ -194,7 +194,7 @@ M = [
  ('domain.py', '        if st == 1 and a.lo is not None and a.hi is not None and leq(a.hi, a.lo, env):', '        if st == 1 and a.lo is not None and a.hi is not None and leq(a.hi, a.lo + 1, env):'),
  ('x86.py', "    if (seg or notrack and mnem not in ('jmp_ind', 'call_ind')) and mnem != 'nop':", "    if seg and mnem != 'nop':"),
  ('x86.py', "            if rm[0] == 'm':\n                raise Unsupported('bt with a memory operand')", "            if False:\n                raise Unsupported('bt with a memory operand')"),
- ('verifier.py', "                or b[1] in (name, 'rsp') or b[2] not in (1, 2, 4, 8):", '                or b[2] not in (1, 2, 4, 8):'),
+ ('verifier.py', "                or b[1] in (name, 'rsp') or type(b[2]) is not int or b[2] not in (1, 2, 4, 8):", '                or type(b[2]) is not int or b[2] not in (1, 2, 4, 8):'),
  ('contract.py', "        if any(a + n > b for (a, n), (b, _) in zip(spans, spans[1:])):", "        if False:"),
  ('contract.py', "            if self.lens.setdefault(at, (width, mx)) != (width, mx):", "            if False:"),
  ('contract.py', " or mx * scale > (1 << 63) - 1:", ":"),
@@ -209,7 +209,7 @@ M = [
  ('semantics.py', "    hit = [o for o, (w, _) in fs.items() if o < end and o + w > lo]", "    hit = [o for o, (w, _) in fs.items() if o < end and o + w - 1 > lo]"),
  ('contract.py', "        return any(a <= pc < a + len(c) for a, c in self.parts)", "        return any(a <= pc <= a + len(c) for a, c in self.parts)"),
  ('semantics.py', "        return self.bounds is not None and not any(a <= target < b for a, b in self.bounds)", "        return self.bounds is not None and not any(a <= target < b for a, b in self.bounds[:1])"),
- ('verifier.py', "                if len(go) == 2:\n                    walks.append((pc + ins.size, go[1]))", "                if False:\n                    walks.append((pc + ins.size, go[1]))"),
+ ('verifier.py', "            if len(go) == 2:\n                walks.append((pc + ins.size, go[1]))", "            if False:\n                walks.append((pc + ins.size, go[1]))"),
  ('semantics.py', "            for s, v in ((taken, vals[0]), (skipped, vals[1])):", "            for s, v in ((taken, vals[1]), (skipped, vals[0])):"),
  ('semantics.py', "        if slo < lo and not leq(Aff(lo), x, s.env) or shi > hi and not leq(x, Aff(hi), s.env):", "        if slo < lo and not leq(Aff(lo), x, s.env) or shi > hi and not leq(x, Aff(hi + 1), s.env):"),
  ('semantics.py', "def store(st, cx, a, size, v):\n    forget_mem(st)", "def store(st, cx, a, size, v):\n    pass"),
@@ -225,6 +225,54 @@ M = [
  ('contract.py', "            return bool(ty.bufs) or depth > 1 and not ty.write and \\", "            return bool(ty.bufs) or depth > 0 and not ty.write and \\"),
  ('semantics.py', "            for off, child in contract.children.get(reg, {}).items():  # (a field of a read-only type)\n                fields[off] = (8, Val(child, exact(Aff(0))))", "            for off, child in contract.children.get(reg, {}).items():  # (a field of a read-only type)\n                fields[off ^ 8] = (8, Val(child, exact(Aff(0))))"),
  ('verifier.py', "            if sym[:-1] not in SYMS.bases or not (2 <= lo <= 1 << 32 and 0 <= hi < lo):", "            if not (2 <= lo <= 1 << 32 and 0 <= hi < lo):"),
+ ('verifier.py', "        if not 1 <= len(cases) <= MAX_CASES:", "        if not 1 <= len(cases):"),
+ ('semantics.py', "        r = ca & cb if m == 'and' else ca | cb if m == 'or' else ca ^ cb", "        r = ca & cb if m == 'and' else ca | cb if m == 'or' else ca | cb"),
+ ('semantics.py', "        ca, cb = ca % full, cb % full\n", "        ca, cb = ca, cb\n"),
+ ('semantics.py', "    elif within(A, -h, -1, env) and within(B, -h, -1, env):", "    elif within(A, -h, 0, env) and within(B, -h, -1, env):"),
+ ('semantics.py', "                  bools=i.bools)  # (the condition bytes it states", "                  )  # (the condition bytes it states"),
+ ('verifier.py', "        off = offset(key)\n", "        off = int(key)\n"),
+ ('verifier.py', "        a = lo + offset(key)  # (an offset", "        a = lo + int(key)  # (an offset"),
+ ('verifier.py', "        if type(size) is not int or size not in (1, 2, 4, 8)", "        if size not in (1, 2, 4, 8)"),
+ ('verifier.py', "or type(b[2]) is not int or b[2] not in (1, 2, 4, 8):", "or b[2] not in (1, 2, 4, 8):"),
+ ('contract.py', "        if not isinstance(spec, dict):\n            raise ValueError('%s: bad contract' % name)\n", "        if not isinstance(spec, dict):\n            spec = {}\n"),
+ ('semantics.py', "        write(st, cx, ops[0], b, w)  # (a memory operand first", "        write(st, cx, ops[0], a, w)  # (a memory operand first"),
+ ('semantics.py', "        write(st, cx, ops[1], a, w)\n        return nxt\n    if m in ('stos', 'movs'):", "        return nxt\n    if m in ('stos', 'movs'):"),
+ ('semantics.py', "    if m == 'bswap':  # the same bytes in another order: any value of the width; the flags stay\n        write(st, cx, ops[0], fit(TOP, w, env), w)", "    if m == 'bswap':  # the same bytes in another order: any value of the width; the flags stay\n        pass"),
+ ('semantics.py', "            write(st, cx, ops[0], Val(None, rng(0, 8 * w)), w)", "            write(st, cx, ops[0], Val(None, rng(0, 8 * w - 1)), w)"),
+ ('semantics.py', "        elif a.reg is None and within(a.iv, 1, (1 << 8 * w) - 1, env):", "        elif a.reg is None and within(a.iv, 0, (1 << 8 * w) - 1, env):"),
+ ('semantics.py', "        elif a.reg is None and within(a.iv, 1, (1 << 8 * w) - 1, env):", "        elif within(a.iv, 1, (1 << 8 * w) - 1, env):"),
+ ('semantics.py', "            write(st, cx, ops[0], Val(None, rng(0, 8 * w - 1)), w)  # a bit's position", "            write(st, cx, ops[0], Val(None, rng(0, 8 * w - 2)), w)  # a bit's position"),
+ ('semantics.py', "        a = fit(read(st, cx, ops[1]), w, env)\n        if m == 'popcnt':", "        a = read(st, cx, ops[1])\n        if m == 'popcnt':"),
+ ('semantics.py', "            set_reg(st, cx, ops[0][1], TOP)\n        st.flags = None\n        return nxt\n    if m in ('bts', 'btr', 'btc')", "            set_reg(st, cx, ops[0][1], TOP)\n        return nxt\n    if m in ('bts', 'btr', 'btc')"),
+ ('semantics.py', "        write(st, cx, ops[0], fit(TOP, w, env), w)\n        st.flags = None\n        return nxt\n    if m in ('shld', 'shrd'):", "        st.flags = None\n        return nxt\n    if m in ('shld', 'shrd'):"),
+ ('semantics.py', "        write(st, cx, ops[0], fit(TOP, w, env), w)\n        st.flags = None\n        return nxt\n    if m in ('shld', 'shrd'):", "        write(st, cx, ops[0], fit(TOP, w, env), w)\n        return nxt\n    if m in ('shld', 'shrd'):"),
+ ('semantics.py', "        if ops[0][0] == 'r' and not k:  # a count of zero", "        if False:  # a count of zero"),
+ ('semantics.py', "        else:\n            write(st, cx, ops[0], fit(TOP, w, env), w)\n        st.flags = None\n        return nxt\n    if m in ('cmc', 'clc', 'stc'):", "        st.flags = None\n        return nxt\n    if m in ('cmc', 'clc', 'stc'):"),
+ ('semantics.py', "            write(st, cx, ops[0], fit(TOP, w, env), w)\n        st.flags = None\n        return nxt\n    if m in ('cmc', 'clc', 'stc'):", "            write(st, cx, ops[0], fit(TOP, w, env), w)\n        return nxt\n    if m in ('cmc', 'clc', 'stc'):"),
+ ('semantics.py', "    if m in ('cmc', 'clc', 'stc'):\n        st.flags = None", "    if m in ('cmc', 'clc', 'stc'):\n        pass"),
+ ('x86.py', "                raise Unsupported('bit operation with a memory operand and a register index')  # (as bt)", "                pass"),
+ ('x86.py', "            if k < 4:\n                raise Unsupported('0f ba /%d' % k)", "            if k < 4:\n                k = 4"),
+ ('x86.py', "        elif 0xC8 <= b <= 0xCF and not p66:", "        elif 0xC8 <= b <= 0xCF:"),
+ ('x86.py', "        elif b in (0xBC, 0xBD) and not p66 and not repne:", "        elif b in (0xBC, 0xBD) and not repne:"),
+ ('x86.py', "        elif b == 0xB8 and rep and not p66 and not repne:", "        elif b == 0xB8 and not p66 and not repne:"),
+ ('semantics.py', "        if not unsigned_ok(n, 8, env):\n            cx.fail('rep %s with a count", "        if False:\n            cx.fail('rep %s with a count"),
+ ('semantics.py', "        size = n.iv.hi.scale(w) if n.iv.hi is not None else None", "        size = n.iv.hi if n.iv.hi is not None else None"),
+ ('semantics.py', "iv(p.iv.lo, p.iv.hi + size - Aff(w) if size", "iv(p.iv.lo, p.iv.hi + size - Aff(2 * w) if size"),
+ ('semantics.py', "            if m == 'movs':\n                load(st, cx, span(st.regs[RSI]), w)\n", "            if m == 'movs':\n                pass\n"),
+ ('semantics.py', "            store(st, cx, span(st.regs[RDI]), w, TOP)\n", "            pass\n"),
+ ('semantics.py', "            set_reg(st, cx, r, vadd(st.regs[r], vscale(n, w)))", "            pass"),
+ ('semantics.py', "            set_reg(st, cx, r, vadd(st.regs[r], vscale(n, w)))", "            set_reg(st, cx, r, vadd(st.regs[r], n))"),
+ ('semantics.py', "        set_reg(st, cx, RCX, ZERO)\n        return nxt\n    if m == 'cmpxchg':", "        return nxt\n    if m == 'cmpxchg':"),
+ ('semantics.py', "        if ops[0][0] == 'm':\n            write(st, cx, ops[0], fit(TOP, w, env), w)\n        else:\n            set_reg(st, cx, ops[0][1], TOP)\n        set_reg(st, cx, RAX, TOP)", "        if ops[0][0] == 'm':\n            pass\n        else:\n            set_reg(st, cx, ops[0][1], TOP)\n        set_reg(st, cx, RAX, TOP)"),
+ ('semantics.py', "        else:\n            set_reg(st, cx, ops[0][1], TOP)\n        set_reg(st, cx, RAX, TOP)", "        set_reg(st, cx, RAX, TOP)"),
+ ('semantics.py', "        set_reg(st, cx, RAX, TOP)\n        st.flags = None", "        st.flags = None"),
+ ('semantics.py', "        set_reg(st, cx, RAX, TOP)\n        st.flags = None", "        set_reg(st, cx, RAX, TOP)"),
+ ('semantics.py', "        r = fit(vadd(a, b), w, env)\n        if ops[0][0] == 'm':", "        r = fit(a, w, env)\n        if ops[0][0] == 'm':"),
+ ('semantics.py', "            write(st, cx, ops[1], a, w)\n            write(st, cx, ops[0], r, w)  # (of one register with itself: the sum)", "            write(st, cx, ops[0], r, w)  # (of one register with itself: the sum)"),
+ ('semantics.py', "            write(st, cx, ops[0], r, w)  # (of one register with itself: the sum)\n        st.flags = None", "            write(st, cx, ops[0], r, w)  # (of one register with itself: the sum)"),
+ ('x86.py', "    if lock and not (mnem in LOCKABLE and ops[0][0] == 'm'):", "    if lock and not (mnem in LOCKABLE):"),
+ ('x86.py', "    if lock and not (mnem in LOCKABLE and ops[0][0] == 'm'):", "    if lock and not (ops and ops[0][0] == 'm'):"),
+ ('x86.py', "    elif b in (0xAA, 0xAB, 0xA4, 0xA5) and rep:", "    elif b in (0xAA, 0xAB, 0xA4, 0xA5):"),
 ]
 from concurrent.futures import ThreadPoolExecutor
 
@@ -233,12 +281,13 @@ def run(job):
     n, (f, a, b) = job
     d = '%s-%d' % (dst, n)
     shutil.rmtree(d, ignore_errors=True)
-    shutil.copytree(src, d, ignore=shutil.ignore_patterns('__pycache__', 'graphify-out', '.git'))
+    shutil.copytree(src, d, ignore=shutil.ignore_patterns('__pycache__', 'graphify-out', '.git', 'target'))
     p = os.path.join(d, 'mcv', f)
     s = open(p).read()
     assert s.count(a) == 1, (n, f, a, s.count(a))
     open(p, 'w').write(s.replace(a, b))
-    r = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-f', '-s', 'tests'], cwd=d, capture_output=True, text=True)
+    r = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-f', '-s', 'tests'], cwd=d, capture_output=True, text=True,
+                       env=dict(os.environ, MCV_NO_RUST='1'))  # (the Python tests alone must catch it, not the comparison with the Rust port)
     shutil.rmtree(d, ignore_errors=True)
     return n, f, sorted({l.split()[1] for l in r.stderr.splitlines() if l.startswith(('FAIL:', 'ERROR:'))})
 

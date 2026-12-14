@@ -1,0 +1,46 @@
+name: rust
+
+# The Rust port of the trusted verifier: built, then compared with the Python verifier on every
+# sample program at every compiler setting (verdict and reason), on randomly damaged certificates,
+# and instruction by instruction in the decoder.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Tool versions
+        run: |
+          cargo --version
+          gcc --version | head -1
+          clang --version | head -1
+      - name: Build
+        run: cargo build --release --locked
+        working-directory: rust
+      - name: Decoders, every instruction of every sample binary
+        run: python tests/rust_diff.py dis
+      - name: Decoders, random bytes
+        run: python tests/rust_diff.py fuzz
+      - name: JSON readers, random documents
+        run: python tests/rust_diff.py json
+      - name: Verifiers, every certificate
+        run: python tests/rust_diff.py verify
+      - name: Verifiers, damaged specifications
+        run: python tests/rust_diff.py spec
+        env:
+          MCV_SPECS: '25'
+      - name: Verifiers, damaged certificates
+        run: python tests/rust_diff.py tamper
+        env:
+          MCV_TAMPER: '4'

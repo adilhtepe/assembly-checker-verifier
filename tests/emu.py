@@ -8,7 +8,7 @@ the memory the contract grants.
 from math import gcd
 from mcv.domain import derived, srange, Aff, Val, LOOP_SYMS
 from mcv.semantics import Ctx, initial_state, step, STACK, bool_fact
-from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, decode
+from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, decode
 from mcv.sse import MNEMONICS as SSE_MNEMONICS, COMPARES as SSE_COMPARES
 import emu_sse
 
@@ -77,7 +77,8 @@ def _sx(v, s):
 
 
 KEEPS_FLAGS = {'nop', 'endbr64', 'jmp', 'jcc', 'call', 'ret', 'call_ind', 'jmp_ind', 'mov', 'lea', 'movzx', 'movsx',
-               'movsxd', 'push', 'pop', 'leave', 'cmov', 'set', 'cdqe', 'cwde', 'cqo', 'cdq'} | \
+               'movsxd', 'push', 'pop', 'leave', 'cmov', 'set', 'cdqe', 'cwde', 'cqo', 'cdq', 'xchg', 'bswap',
+               'cmc', 'clc', 'stc', 'stos', 'movs'} | \
     (SSE_MNEMONICS - SSE_COMPARES)
 
 
@@ -138,8 +139,68 @@ def execute(ins, c, mem):
     elif m == 'call':
         push(nxt)
         return ins.target
-    elif m == 'bt':
-        c.cf = bool(get(ops[0]) >> (get(ops[1], 1) % (8 * w)) & 1)
+    elif m in ('bt', 'bts', 'btr', 'btc'):
+        a, k = get(ops[0]), get(ops[1], 1) % (8 * w)
+        c.cf = bool(a >> k & 1)
+        if m != 'bt':
+            put(ops[0], {'bts': a | 1 << k, 'btr': a & ~(1 << k), 'btc': a ^ 1 << k}[m], w)
+    elif m == 'xchg':
+        a, b = get(ops[0]), get(ops[1])
+        put(ops[0], b, w)
+        put(ops[1], a, w)
+    elif m in ('stos', 'movs'):  # with rep, the direction flag clear
+        while c.r[RCX]:
+            v = get(ops[1]) if m == 'stos' else mem.read(c.r[RSI], w)
+            mem.write(c.r[RDI], w, v)
+            for r in (RDI, RSI) if m == 'movs' else (RDI,):
+                c.r[r] = (c.r[r] + w) & M64
+            c.r[RCX] -= 1
+    elif m == 'cmpxchg':
+        a, d = get(('r', RAX, w)), get(ops[0])
+        r = (a - d) & _mask(w)  # (the flags of cmp accumulator, operand)
+        c.cf, c.of = a < d, bool(_sign((a ^ d) & (a ^ r), w))
+        zs(r)
+        if a == d:
+            put(ops[0], get(ops[1]), w)
+        else:
+            if ops[0][0] == 'm':
+                put(ops[0], d, w)  # (the processor writes the operand in either case: back what was there)
+            put(('r', RAX, w), d, w)
+    elif m == 'xadd':
+        a, b = get(ops[0]), get(ops[1])
+        t = a + b
+        r = t & _mask(w)
+        c.cf, c.of = t > _mask(w), bool(_sign((a ^ r) & (b ^ r), w))
+        zs(r)
+        put(ops[1], a, w)
+        put(ops[0], r, w)
+    elif m == 'bswap':
+        put(ops[0], int.from_bytes(get(ops[0]).to_bytes(w, 'little'), 'big'), w)
+    elif m in ('bsf', 'bsr', 'tzcnt', 'lzcnt'):
+        a, bits = get(ops[1]), 8 * w
+        if a:
+            low, high = (a & -a).bit_length() - 1, a.bit_length() - 1
+            put(ops[0], {'bsf': low, 'tzcnt': low, 'bsr': high, 'lzcnt': bits - 1 - high}[m], w)
+        elif m in ('tzcnt', 'lzcnt'):
+            put(ops[0], bits, w)
+        # (bsf, bsr of zero: the register stays as it was, on the processors the tests run on)
+        c.zf, c.cf = (a == 0, c.cf) if m in ('bsf', 'bsr') else (get(ops[0]) == 0, a == 0)
+    elif m == 'popcnt':
+        a = get(ops[1])
+        put(ops[0], bin(a).count('1'), w)
+        c.zf, c.cf, c.of, c.sf = a == 0, False, False, False
+    elif m in ('shld', 'shrd'):
+        a, b, k, bits = get(ops[0]), get(ops[1]), get(ops[2], 1) & (63 if w == 8 else 31), 8 * w
+        r = a
+        if k:
+            r = ((a << k | b >> (bits - k)) if m == 'shld' else (a >> k | b << (bits - k))) & _mask(w)
+            c.cf = bool(a >> (bits - k) & 1 if m == 'shld' else a >> (k - 1) & 1)
+            zs(r)
+        # (A count of zero changes no flag. The processors tried still write a 32-bit register then, clearing
+        # its upper half, as a shift does; the verifier does not count on it, nor on the opposite.)
+        put(ops[0], r, w)
+    elif m in ('cmc', 'clc', 'stc'):
+        c.cf = {'cmc': not c.cf, 'clc': False, 'stc': True}[m]
     elif m == 'call_ind':
         t = get(ops[0])
         push(nxt)
@@ -383,9 +444,17 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
         _covers(st, cpu, mem, bases, syms, repr(ins))
         mine = points.get(fn.addr, {}) if points else {}
         if pc in mine:
-            inv, defs = mine[pc]
-            _bind(inv, defs, cpu, bases, syms, 'invariant at %x' % pc)
-            _covers(inv, cpu, mem, bases, syms, 'invariant at %x' % pc)
+            why = None
+            for inv, defs in mine[pc]:  # the cases given there: the machine state must be one of them
+                try:
+                    _bind(inv, defs, cpu, bases, syms, 'invariant at %x' % pc)
+                    _covers(inv, cpu, mem, bases, syms, 'invariant at %x' % pc)
+                    why = None
+                    break
+                except SoundnessBug as e:
+                    why = e
+            if why is not None:
+                raise why
             st = inv.copy()
             cx.split = True
 
