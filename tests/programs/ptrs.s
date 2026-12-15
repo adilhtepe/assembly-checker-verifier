@@ -138,3 +138,157 @@ FN bad_call_obj                 # passes an integer where the callee wants a pai
     mov rdi, rsi
     jmp ok_pair_first
 END bad_call_obj
+
+# Two pointer fields moved as one vector of 16 bytes: the verifier follows the two words through
+# moves and shuffles that keep words whole, and through nothing else.
+FN ok_vec_swap                  # q->a and q->b change places (pshufd takes the high word, then the low)
+    movdqu xmm0, [rdi]
+    pshufd xmm0, xmm0, 0x4e
+    movdqu [rdi], xmm0
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END ok_vec_swap
+
+FN bad_vec_rev                  # the four halves in reverse order: neither word is a pointer any more
+    movdqu xmm0, [rdi]
+    pshufd xmm0, xmm0, 0x1b
+    movdqu [rdi], xmm0
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END bad_vec_rev
+
+FN bad_vec_half                 # the high word is q->a, the low one is made of the low halves of both
+    movdqu xmm0, [rdi]
+    pshufd xmm0, xmm0, 0x48
+    movdqu [rdi], xmm0
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END bad_vec_half
+
+FN ok_vec_swap_pd               # the same swap as gcc writes it
+    movupd xmm1, [rdi]
+    shufpd xmm1, xmm1, 1
+    movups [rdi], xmm1
+    mov rax, [rdi+8]
+    mov rax, [rax]
+    ret
+END ok_vec_swap_pd
+
+FN ok_vec_copy                  # *q = *r, through a second register
+    movdqu xmm0, [rsi]
+    movdqa xmm2, xmm0
+    movups [rdi], xmm2
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END ok_vec_copy
+
+FN ok_vec_twice                 # q->a = q->b = r->b
+    pshufd xmm0, [rsi], 0xee
+    movdqu [rdi], xmm0
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END ok_vec_twice
+
+FN bad_vec_changed              # the register is changed between the load and the store
+    movdqu xmm0, [rdi]
+    paddq xmm0, xmm0
+    movdqu [rdi], xmm0
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END bad_vec_changed
+
+FN bad_vec_node                 # a node's words (a number and a pointer that may be null) into a pair
+    movdqu xmm0, [rsi]
+    movdqu [rdi], xmm0
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END bad_vec_node
+
+FN bad_vec_null                 # both of a pair's fields from a node's next, which may be null
+    pshufd xmm0, [rsi], 0xee
+    movdqu [rdi], xmm0
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END bad_vec_null
+
+FN bad_vec_call                 # a call in between: the callee may have changed xmm0
+    push rbx
+    mov rbx, rdi
+    movdqu xmm0, [rbx]
+    call ok_pair_first
+    movdqu [rbx], xmm0
+    pop rbx
+    ret
+END bad_vec_call
+
+FN ok_vec_align                 # the swap as gcc writes it for AVX: the pair twice, shifted by one word
+    vmovdqu xmm0, [rdi]
+    vpalignr xmm0, xmm0, xmm0, 8
+    vmovdqu [rdi], xmm0
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END ok_vec_align
+
+FN bad_vec_align                # shifted by half a word
+    vmovdqu xmm0, [rdi]
+    vpalignr xmm0, xmm0, xmm0, 4
+    vmovdqu [rdi], xmm0
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END bad_vec_align
+
+FN ok_vec_permil                # the swap as clang writes it for AVX, straight from memory
+    vpermilps xmm0, [rdi], 0x4e
+    vmovups [rdi], xmm0
+    mov rax, [rdi+8]
+    mov rax, [rax]
+    ret
+END ok_vec_permil
+
+FN ok_vec_shufps                # and with shufps on a register and itself
+    movups xmm3, [rdi]
+    shufps xmm3, xmm3, 0x4e
+    movups [rdi], xmm3
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END ok_vec_shufps
+
+FN bad_vec_shufps               # the low word made of the high half twice
+    movups xmm3, [rdi]
+    shufps xmm3, xmm3, 0x4f
+    movups [rdi], xmm3
+    mov rax, [rdi]
+    mov rax, [rax]
+    ret
+END bad_vec_shufps
+
+FN ok_vec_mix                   # q->a = q->b, q->b = r->a: a word of each source
+    vmovupd xmm0, [rdi]
+    vmovupd xmm1, [rsi]
+    vshufpd xmm2, xmm0, xmm1, 1
+    vmovupd [rdi], xmm2
+    mov rax, [rdi+8]
+    mov rax, [rax]
+    ret
+END ok_vec_mix
+
+FN bad_vec_mix                  # q->b = p->next, which may be null
+    vmovupd xmm0, [rdi]
+    vmovupd xmm1, [rsi]
+    vshufpd xmm2, xmm0, xmm1, 2
+    vmovupd [rdi], xmm2
+    mov rax, [rdi+8]
+    mov rax, [rax]
+    ret
+END bad_vec_mix

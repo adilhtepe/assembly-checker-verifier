@@ -376,25 +376,52 @@ def _combine(d, facts, env, budget):
     return False
 
 
+_LEQ = {}  # (difference, all of env) -> the answer: the same question is asked over and over
+
+
 def leq(a, b, env):
     """True only if a <= b for every symbol valuation allowed by env."""
     d = a - b
     if not d.t:  # (a number: what follows would come to this)
         return d.c <= 0
+    try:
+        key = (d, tuple(env.items()))
+        r = _LEQ.get(key)
+    except TypeError:  # (an env that cannot be a key: asked anew)
+        return _leq(d, env)
+    if r is None:
+        if len(_LEQ) > 500000:
+            _LEQ.clear()
+        r = _LEQ[key] = _leq(d, env)
+    return r
+
+
+def _leq(d, env):
     facts = env.get('<=', ())
     # a remainder is at most the number it was taken from, if that is not negative,
     # and is that number if it is also below the modulus
     ds = sorted({x for e in (d,) + facts for x, _ in e.t if derived(x)})
+    named = sorted(y for y in env if y not in ds and y != '<=' and not y.endswith('%') and derived(y))
     for x in ds:
         inner, m = derived(x)
         if amin(inner, env) >= 0:
             facts += (Aff(0, ((x, 1),)) - inner,)
             if amax(inner, env) < m:
                 facts += (inner - Aff(0, ((x, 1),)),)
-        for y in ds:  # e mod m <= e mod M when m divides M: they differ by a multiple of m that is not negative
+        near = flat(inner, m, True)  # (what it is congruent to, with small coefficients: n - i - 1 for n + 3*i + 3)
+        if near != inner and near.t:
+            given = env.get('<=', ())
+            if _le0(-near, env, given) and _le0(near + Aff(1 - m), env, given):  # 0 <= near < m: it is the remainder
+                facts += (Aff(0, ((x, 1),)) - near, near - Aff(0, ((x, 1),)))
+        for y in ds + named:  # e mod m <= e mod M when m divides M: they differ by a multiple of m that is not negative
             iy, M = derived(y)
             if M > m and M % m == 0 and flat(inner, m) == flat(iy, m):
-                facts += (Aff(0, ((x, 1), (y, -1))) if x < y else Aff(0, ((y, -1), (x, 1))),)
+                facts += (Aff.of(0, {x: 1, y: -1}),)
+                lo, hi = srange(y, env)
+                if lo // m == hi // m:  # (and which multiple it is, where the range of the larger one says)
+                    facts += (Aff.of(-(lo // m * m), {x: -1, y: 1}),)
+                    if lo >= m:
+                        facts += (Aff.of(lo // m * m, {x: 1, y: -1}),)
     return _le0(d, env, facts) or _combine(d, facts, env, [200])
 
 

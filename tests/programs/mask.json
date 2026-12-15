@@ -1,0 +1,29 @@
+{"types": {
+  "row": {"size": 8}
+ },
+ "functions": {
+  "ok_first":           {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 3]}}},
+  "bad_first_bound":    {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 3]}}},
+  "bad_first_opposite": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 3]}}},
+  "bad_first_signs":    {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 3]}}},
+  "bad_first_moved":    {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 3]}}},
+  "ok_loop":            {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}},
+  "bad_loop_moved":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}},
+  "bad_loop_step":      {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}},
+  "bad_loop_call":      {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 1000]}}, "frame": 64},
+  "ok_nothing":         {"args": {}, "frame": 0},
+  "ok_fill":            {"args": {"rdi": {"ptr": "8*rsi", "write": true}, "rsi": {"int": [0, 1000]}, "rdx": {"int": [-9223372036854775808, 9223372036854775807]}}},
+  "bad_fill_ro":        {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}, "rdx": {"int": [-9223372036854775808, 9223372036854775807]}}},
+  "bad_fill_ptr":       {"args": {"rdi": {"ptr": "8*rsi", "write": true, "elem": {"to": "row"}}, "rsi": {"int": [0, 1000]}, "rdx": {"int": [-9223372036854775808, 9223372036854775807]}}},
+  "ok_narrow":          {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [1, 3]}}},
+  "bad_narrow_twice":   {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [1, 3]}}},
+  "bad_narrow_wide":    {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [1, 3]}}},
+  "bad_first_odd":      {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [3, 4]}}},
+  "bad_first_zero":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 3]}}},
+  "bad_loop_bound":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}},
+  "ok_shift":           {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 3]}}},
+  "bad_shift_less":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 3]}}},
+  "bad_shift_zero":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 3]}}},
+  "ok_tails":           {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 1000]}}},
+  "bad_tails":          {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 1000]}}}
+}}

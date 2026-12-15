@@ -31,5 +31,12 @@
  "bad_bit_flags":   {"args": {"rdi": {"ptr": 64}, "rsi": {"int": [0, 1000]}, "rdx": {"uint32": [0, 15]}}},
  "ok_carry":        {"args": {"rdi": {"ptr": 64}, "rsi": {"int": [0, 1000]}}},
  "bad_carry":       {"args": {"rdi": {"ptr": 64}, "rsi": {"int": [0, 1000]}}},
- "bad_count_flags": {"args": {"rdi": {"ptr": 72}, "rsi": {"int": [0, 1000]}, "rdx": {"int": [0, 1]}}}
+ "bad_count_flags": {"args": {"rdi": {"ptr": 72}, "rsi": {"int": [0, 1000]}, "rdx": {"int": [0, 1]}}},
+ "ok_mask_cover":    {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [4, 1000000]}}},
+ "bad_mask_cut":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [4, 1000000]}}},
+ "bad_mask_gap":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [4, 1000000]}}},
+ "ok_low_half":        {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"uint32": [0, 4294967295]}}},
+ "bad_low_half_end":   {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"uint32": [0, 4294967295]}}},
+ "bad_low_half_wide":  {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"uint32": [0, 4294967295]}}},
+ "bad_low_half_twice": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"uint32": [0, 4294967295]}}}
 }}

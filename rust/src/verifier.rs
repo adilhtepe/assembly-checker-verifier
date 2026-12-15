@@ -12,7 +12,7 @@ use crate::contract::{Callees, Contract};
 use crate::domain::*;
 use crate::elf::Function;
 use crate::json::Json;
-use crate::semantics::{entails, initial_state, step, Ctx, Flags, Loc, State};
+use crate::semantics::{entails, initial_state, step, Ctx, Flags, Lane, Lanes, Loc, State, YMM};
 use crate::x86::{fmt, CC, REGS};
 
 const MAX_CASES: usize = 16; // invariants at one certified offset
@@ -189,6 +189,33 @@ fn state_from_json(j: &Json, cx: &Ctx, syms: &Symbols, init: &[Val]) -> Result<I
             }
         }
     }
+    // vector register -> four lanes, each null or [expression, is its sign bit flipped]
+    let mut lanes: Vec<(u8, Lanes)> = Vec::new();
+    if let Some(jl) = j.get("lanes") {
+        for (name, ls) in jl.obj().ok_or("bad vector lanes")? {
+            let r = YMM.iter().position(|x| x == name);
+            let ls = ls.arr().filter(|ls| ls.len() == 4);
+            let (r, ls) = match (r, ls) {
+                (Some(r), Some(ls)) => (r as u8, ls),
+                _ => return Err("bad vector lanes".into()),
+            };
+            let mut out: Lanes = [None, None, None, None];
+            for (k, t) in ls.iter().enumerate() {
+                if matches!(t, Json::Null) {
+                    continue;
+                }
+                let (e, flipped) = match t.arr().map(|t| &t[..]) {
+                    Some([e, Json::Bool(b)]) => (e, *b),
+                    _ => return Err("bad vector lanes".into()),
+                };
+                out[k] = Some(Lane::E(parse_aff(e, syms)?, flipped));
+            }
+            match lanes.iter_mut().find(|e| e.0 == r) {
+                Some(e) => e.1 = out,
+                None => lanes.push((r, out)),
+            }
+        }
+    }
     // loop symbol -> the register that defines it
     let mut defs: Vec<(Sym, u8)> = Vec::new();
     if let Some(jd) = j.get("def") {
@@ -217,6 +244,14 @@ fn state_from_json(j: &Json, cx: &Ctx, syms: &Symbols, init: &[Val]) -> Result<I
             _ => {}
         }
     }
+    // (a lane may speak of them too)
+    for (_, ls) in &lanes {
+        for t in ls.iter().flatten() {
+            if let Lane::E(e, _) = t {
+                used.extend(e.t.iter().map(|t| t.0));
+            }
+        }
+    }
     for x in used {
         for y in loop_syms(x).iter() {
             if !defs.iter().any(|d| d.0 == *y) {
@@ -226,6 +261,7 @@ fn state_from_json(j: &Json, cx: &Ctx, syms: &Symbols, init: &[Val]) -> Result<I
     }
     let mut st = State::new(regs, stack, Rc::new(env));
     st.bools = bools;
+    st.lanes = lanes;
     Ok((st, defs))
 }
 

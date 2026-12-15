@@ -51,6 +51,13 @@ python3 -m mcv verify good.elf tests/programs/good.json good.cert.json
 
 `certify` runs the untrusted analyzer and then the verifier; `verify` runs only
 the trusted checker and exits non-zero if any function is rejected.
+`certify` analyzes each function on its own, in one process per processor
+unless `-j N` says otherwise (the attempts the analyzer makes at a function it
+does not settle at once then run side by side too); the certificate does not
+depend on that. Nearly all of the time goes there: for the 504 functions of
+the six test programs built for `-march=x86-64-v3`, the analyzer takes about
+165 seconds on one processor and 65 on 48, one program after another; the
+Python verifier takes 2.5 seconds and the Rust one 0.4.
 `python3 -m mcv dis good.elf sum` shows what the trusted decoder sees.
 
 The same checks, much faster, are in the Rust port of the verifier (see
@@ -253,7 +260,12 @@ SSE instructions are decoded from a table (`mcv/sse.py`) of mandatory prefix
 and opcode to mnemonic, operand form and memory size. Their XMM registers are
 not tracked: what the semantics checks is each memory operand, at its size (4,
 8 or 16 bytes), and a general register an SSE instruction writes becomes
-unknown, or the range of a sign mask. A floating-point comparison leaves flags
+unknown, or the range of a sign mask. The one exception is 16 bytes moved as
+they are: from a load to the next store, through moves between registers and
+shuffles that keep 8-byte words whole (`pshufd`, `shufps`, `shufpd`,
+`palignr`, `vpermilps`, `vpermilpd` with the immediates that do), the two
+words are known, so two pointer fields may be copied or swapped in one vector,
+as compilers do. Any other instruction in between ends that. A floating-point comparison leaves flags
 that are not modelled, so a branch on them teaches nothing.
 
 AVX and AVX2 are the same table read through a VEX prefix (`C5` or `C4`): the
@@ -278,7 +290,24 @@ the flags (`pdep`, `pext`, `mulx`, the three shifts, `rorx`) leave what is
 known from an earlier comparison. `movbe` is a move of unknown bytes and
 `crc32` gives 32 unknown bits. A masked move (`vmaskmovps`, `vmaskmovpd`,
 `vpmaskmovd`, `vpmaskmovq`) is checked as an access to all of its 16 or 32
-bytes, since the mask is the content of a vector register. The string
+bytes, unless the mask is known lane by lane. It is where it is made the way
+clang `-Os` ends a loop for AVX2: the index in all four 64-bit lanes
+(`vmovq`, `vpbroadcastq`), 0 to 3 added (`vpor` with constants from read-only
+data, where the index is a multiple of 4), both sides' sign bits flipped
+(`vpxor`, or `vpor` on a number that is not negative), compared (`vpcmpgtq`)
+and inverted (`vpxor` with all ones); a bound may come from a count of bytes
+shifted right (`vpsrlq`); and for
+32-bit elements packed (`vextracti128`, `vpackssdw`). A lane is then "all ones
+if index + k <= bound, as unsigned numbers", each element is checked under
+what its lane says, and one whose lane cannot be set is not checked at all. A
+lane that speaks of a general register is forgotten when the register changes,
+and all lanes at a call. What the vector registers set up before a loop hold
+(the bound, the steps, the sign bit) is part of the loop's invariant: a
+certificate point may state `"lanes": {"ymm2": [["rsi-1", true], ...]}`, four
+lanes each null or an expression and whether its sign bit is flipped, and the
+verifier checks them on every way in like the rest. The expression may speak
+of the loop symbols the point defines (the bound of an inner loop that depends
+on the outer one's counter). The string
 comparisons of SSE4.2 (`pcmpestri`, `pcmpestrm`, `pcmpistri`, `pcmpistrm`) read
 all 16 bytes of a memory operand, leave an index of at most 16 in `ecx` and
 flags that are not modelled. Gathers and AVX-512 are not decoded: a gather
@@ -556,7 +585,7 @@ where `cargo` is not installed):
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
 least one test fail (the comparison with the Rust verifier is left out of
-these runs: the Python tests alone must catch each). All 381 on the list do; a weekly GitHub Actions run
+these runs: the Python tests alone must catch each). All 423 on the list do; a weekly GitHub Actions run
 (`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
@@ -669,7 +698,8 @@ function certified.
   shifts are accepted, but what they compute is not followed: the result is
   some value of its width, or for a scan or count a number in its range (a
   scan of a word that may be zero gives nothing at all, since `bsf` leaves the
-  register and `tzcnt` is `bsf` to an older processor). XMM contents are not tracked, so a value that
+  register and `tzcnt` is `bsf` to an older processor). XMM contents are not tracked (but for two words moved or swapped
+  as they are, see above), so a value that
   passes through a vector register (a vectorized index computation, say) is
   unknown afterwards. An aligned SSE access to an address that is not aligned
   faults before touching memory; that is a crash, like `ud2`, and is not ruled
@@ -677,24 +707,27 @@ function certified.
 - **Vectorized loops are not all certified.** clang `-O3`'s byte transform
   in `fp.c` (the remainder first, then an unrolled loop, behind run-time checks
   that the arrays do not overlap) is rejected though safe: 2 of `fp.c`'s 72
-  cases. So is gcc `-O3`'s byte fill in `narrow.c`, whose tail starts at an
-  alignment peel set to a different constant on each of eight paths.
+  cases. So is gcc `-O3`'s byte fill in `narrow.c` built without vector registers
+  (`-mgeneral-regs-only`), whose tail starts at an
+  alignment peel set to a different constant on each of eight paths; its SSE2 build verifies.
 - **Loops vectorized for AVX2 less often than for SSE2.** Of the 504
   functions of six test programs built with their loops vectorized at the nine
-  compiler settings, 484 verify with SSE2, 483 with `-march=x86-64-v2` (no
-  instruction of those builds is refused) and about 450 with `-mavx2` or
+  compiler settings, 503 verify with SSE2, 502 with `-march=x86-64-v2` (no
+  instruction of those builds is refused) and 502 with `-mavx2` or
   `-march=x86-64-v3`. clang
   `-Os` finishes its loops with masked loads and stores (`vpmaskmov`,
-  `vmaskmov`), which are rejected there: a masked access touches only the elements
-  its mask selects, the mask is the content of a vector register, which is
-  not tracked, and so all of the 32 bytes have to be in bounds, which past the
-  end of an array they are not. The rest are remainders the analyzer does not follow: after
+  `vmaskmov`), whose masks are followed (see above). The rest are remainders the analyzer does not follow: after
   blocks of 32 bytes, unrolled four times by clang, a tail of up to 31
   elements is itself vectorized or unrolled. What does verify is run in the
   interpreter like everything else.
-- **gcc `-O2`'s vectorized byte count** (`n += b[i] == c` over a 32-bit
-  count, with SSE) is rejected: its scalar tail counts with the low 32 bits of
-  a pointer, which the analysis does not follow.
+- **A count kept as the low 32 bits of an address** (gcc `-O2`'s scalar tail
+  after a vectorized loop over a 32-bit count: `sub edx, edi` before it,
+  `lea eax, [rdx+rdi]` in it) is followed: an address known exactly, cut to
+  32 bits, is a number where the start of its region cancels against the
+  low half of a count less an address, and the result is in range.
+- **gcc `-O3`'s `tri` and `isort`** of the nested-loop tests are rejected: one
+  is a loop with two ways in around a test for overlap, the other peels
+  iterations by the low bits of an address, which the verifier knows nothing of.
 - **Only the first `cmov`** after a certified point is split; a later one in
   the same block gives the hull of its two values.
 - **Cases are a last resort and bounded.** The analyzer tries them only after

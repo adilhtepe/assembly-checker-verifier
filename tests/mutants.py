@@ -42,7 +42,7 @@ M = [
  ('domain.py', '    if not (lo_ge(a.lo, b.lo, env) and hi_le(a.hi, b.hi, env)):\n        return False', '    if not hi_le(a.hi, b.hi, env):\n        return False'),
  ('semantics.py', '        if not val_entails(s.regs[r], i.regs[r], s.env):', '        if r != 4 and not val_entails(s.regs[r], i.regs[r], s.env):'),
  ('semantics.py', '            return vconst(vals[0]) if lo == hi else Val(None, rng(min(vals), max(vals)))\n    return TOP', '            return vconst(vals[0]) if lo == hi else Val(None, rng(min(vals), max(vals)))\n    return ZERO'),
- ('semantics.py', '            name = dsym(e, m)  # e mod m: the low bits of the machine word', '            name = dsym(e + 1, m)  # e mod m: the low bits of the machine word'),
+ ('semantics.py', '            name = low_bits(e, m)  # e mod m: the low bits', '            name = low_bits(e + 1, m)  # e mod m: the low bits'),
  ('domain.py', '        if r is not None and r[0] == r[1]:  # value known on this path\n            c += k * r[0]', '        if r is not None and r[0] == r[1]:  # value known on this path\n            c += r[0]'),
  ('domain.py', '            c += k * d[0].c\n            work.extend((s2, k * k2) for s2, k2 in d[0].t)\n    for s, k in terms.items():', '            c += k * d[0].c\n            work.extend((s2, k2) for s2, k2 in d[0].t)\n    for s, k in terms.items():'),
  ('domain.py', '        elif (k * d[1]) % m:  # cannot be rewritten; it may still cancel against other terms\n            terms[s] = terms.get(s, 0) + k', '        elif False:\n            terms[s] = terms.get(s, 0) + k'),
@@ -390,11 +390,54 @@ M = [
  ('semantics.py', "            write(st, cx, ('r', RCX, 4), Val(None, rng(0, 16)), 4)", '            pass'),
  ('semantics.py', "            write(st, cx, ('r', RCX, 4), Val(None, rng(0, 16)), 4)", "            write(st, cx, ('r', RCX, 4), Val(None, rng(0, 15)), 4)"),
  ('semantics.py', "        if m.endswith('stri'):  # pcmpestri", "        if m.endswith('istri'):  # pcmpestri"),
+ ('domain.py', '                if lo // m == hi // m:  # (and which', '                if True:  # (and which'),
+ ('domain.py', 'facts += (Aff.of(-(lo // m * m), {x: -1, y: 1}),)', 'facts += (Aff.of(m - lo // m * m, {x: -1, y: 1}),)'),
+ ('domain.py', 'facts += (Aff.of(lo // m * m, {x: 1, y: -1}),)', 'facts += (Aff.of(lo // m * m + m, {x: 1, y: -1}),)'),
+ ('semantics.py', 'if n == 0b1110 else TOP  # two dwords', 'if n == 0b1110 else src[0]  # two dwords'),
+ ('semantics.py', '        return p[imm & 1], q[imm >> 1 & 1]', '        return p[imm & 1], p[imm >> 1 & 1]'),
+ ('semantics.py', '    return (q[1], p[0]) if imm == 8 else (TOP, TOP)', '    return (q[1], p[0]) if imm else (TOP, TOP)'),
+ ('semantics.py', '    vec, st.vec = st.vec, {}  # (what', '    vec = st.vec  # (what'),
+ ('semantics.py', '                    store(st, cx, vadd(a, vconst(8)), 8, words[1])', '                    store(st, cx, vadd(a, vconst(8)), 8, words[0])'),
+ ('semantics.py', '        return load(st, cx, a, 8), load(st, cx, vadd(a, vconst(8)), 8)', '        return load(st, cx, a, 8), load(st, cx, a, 8)'),
+ ('semantics.py', '                if mask & (mask + 1) == 0 and amax(a.iv.hi, env) <= mask:', '                if mask & (mask + 1) == 0:'),
+ ('semantics.py', '                if mask & (mask + 1) == 0 and amax(a.iv.hi, env) <= mask:', '                if amax(a.iv.hi, env) <= mask:'),
+ ('semantics.py', "            return x[:-1] + (not x[-1],)                  # into an unsigned one", "            return x                                      # into an unsigned one"),
+ ('semantics.py', "    if t is None or t[0] != 'c' or t[3]:\n        return st", "    if t is None or t[0] != 'c':\n        return st"),
+ ('semantics.py', "                    v.iv.st > 1 and v.iv.st % k == 0 and divisible(v.iv.an + Aff(x[2]), k, st.env)):", "                    v.iv.st > 1):"),
+ ('semantics.py', "            if divisible(x[1], k, st.env):\n                return ('e', x[1] + Aff(c), False)", "            if True:\n                return ('e', x[1] + Aff(c), False)"),
+ ('semantics.py', "        if low is None or not leq(Aff(0), low, st.env):\n            return st", "        if low is None:\n            return st"),
+ ('semantics.py', "    i = with_hi(v.iv, tighter_hi(v.iv.hi, y[1] + Aff(-x[2]), st.env))", "    i = with_hi(v.iv, tighter_hi(v.iv.hi, y[1] + Aff(-x[2] - 1), st.env))"),
+ ('semantics.py', "        env = constrain_le0(x[1] - y[1], st.env)", "        env = constrain_le0(x[1] - y[1] + Aff(1), st.env)"),
+ ('semantics.py', "        a = vadd(ea(when, mem, cx), vconst(size * k))", "        a = vadd(ea(when, mem, cx), vconst(0))"),
+ ('semantics.py', "        four = get(ops[1])[:2] + get(ops[2])[:2]", "        four = get(ops[1])[:2] + get(ops[1])[2:]"),
+ ('semantics.py', "    st.table.pop(r, None)\n    forget_lanes(st, r)\n", "    st.table.pop(r, None)\n"),
+ ('semantics.py', "            if want is not None and not (got is not None and got[0] == 'e' and got[2] == want[2] and (", "            if want is not None and not (got is not None and got[0] == 'e' and ("),
+ ('semantics.py', "                    got[1] == want[1] or leq(got[1], want[1], s.env) and leq(want[1], got[1], s.env))):", "                    True)):"),
+ ('verifier.py', "    used |= {x for ls in lanes.values() for t in ls if t is not None for x, _ in t[1].t}  # (a lane may speak of them too)", "    pass"),
+ ('semantics.py', "        size, lanes = 4, tuple(h for t in lanes for h in (t[1:] if t is not None and t[0] == 'p' else (None, None)))", "        size, lanes = 4, tuple(h for t in lanes for h in (t, t))"),
+ ('domain.py', "        key = (d, tuple(env.items()))", "        key = (d, tuple(env))"),
+ ('domain.py', "        key = (d, tuple(env.items()))", "        key = (d.t, tuple(env.items()))"),
+ ('semantics.py', "            return ('e', Aff(e.c >> k, tuple((x, q >> k) for x, q in e.t)), False)", "            return ('e', Aff((e.c >> k) + 1, tuple((x, q >> k) for x, q in e.t)), False)"),
+ ('semantics.py', "            return ('e', Aff(e.c >> k, tuple((x, q >> k) for x, q in e.t)), False)", "            return ('e', t[1], False)"),
+ ('domain.py', "            if _le0(-near, env, given) and _le0(near + Aff(1 - m), env, given):", "            if _le0(-near, env, given):"),
+ ('domain.py', "            if _le0(-near, env, given) and _le0(near + Aff(1 - m), env, given):", "            if _le0(near + Aff(1 - m), env, given):"),
+ ('domain.py', "            if _le0(-near, env, given) and _le0(near + Aff(1 - m), env, given):", "            if _le0(-near, env, given) and _le0(near + Aff(-m), env, given):"),
+ ('semantics.py', "        i.lanes = {r: tuple(t and ('e', t[1].subst(sub), t[2]) for t in ls) for r, ls in lanes.items()}", "        i.lanes = {r: tuple(t and ('e', t[1].subst(sub), not t[2]) for t in ls) for r, ls in lanes.items()}"),
+ ('semantics.py', "    elif v.iv.st == 0 and v.iv.lo is not None and base_sym(v.reg) is not None:", "    elif v.iv.lo is not None and base_sym(v.reg) is not None:"),
+ ('semantics.py', "            if d is not None and d[1] % m == 0 and any(y == b for y, _ in d[0].t):", "            if d is not None and any(y == b for y, _ in d[0].t):"),
+ ('semantics.py', "            if d is not None and d[1] % m == 0 and any(y == b for y, _ in d[0].t):", "            if d is not None and d[1] % m == 0:"),
+ ('semantics.py', "        if k % m == 0:  # (a multiple of m times the start is nothing, modulo m)", "        if True:  # (a multiple of m times the start is nothing, modulo m)"),
+ ('semantics.py', "            e = e - Aff(0, ((b, k),))\n            if within(exact(e), 0, m - 1, env):", "            e = e - Aff(0, ((b, k),))\n            if True:"),
+ ('semantics.py', "            e = e - Aff(0, ((b, k),))\n            if within(exact(e), 0, m - 1, env):", "            e = e - Aff(0, ((b, k),))\n            if within(exact(e), -1, m - 1, env):"),
+ ('semantics.py', "            e = e - Aff(0, ((b, k),))\n            if within(exact(e), 0, m - 1, env):", "            e = e - Aff(0, ((b, k),))\n            if within(exact(e), 0, m, env):"),
+ ('semantics.py', "        e = Aff(v.iv.lo.c, ((b, 1),))\n        for x, c in v.iv.lo.t:", "        e = Aff(v.iv.lo.c, ())\n        for x, c in v.iv.lo.t:"),
+ ('semantics.py', "    if (min(kz[0], (1 << (8 * w)) - 1), kz[1]) <= key(x):\n        return z, unsigned_ok(v, w, env)", "    if (min(kz[0], (1 << (8 * w)) - 1), kz[1]) <= key(x):\n        return z, True"),
 ]
 from concurrent.futures import ThreadPoolExecutor
 
 
 def run(job):
+    """(number, file, tests that fail) with the text a in file f replaced by b."""
     n, (f, a, b) = job
     d = '%s-%d' % (dst, n)
     shutil.rmtree(d, ignore_errors=True)
@@ -419,7 +462,11 @@ stale = [n for n, (f, a, b) in jobs if open(os.path.join(src, 'mcv', f)).read().
 if stale:  # (found now, not hours into the run)
     sys.exit('the text to change is not there exactly once: M' + ', M'.join(map(str, stale)))
 with ThreadPoolExecutor(max_workers=max(1, min(16, (os.cpu_count() or 2) // 2))) as ex:
-    results = list(ex.map(run, jobs))
+    # (and the tree as it is, for nothing: were a test to fail there, every mutant would pass for caught)
+    f, a, _ = M[0]
+    plain, *results = ex.map(run, [(len(M), (f, a, a))] + jobs)
+if plain[2]:
+    sys.exit('the tests fail without any change: ' + ' '.join(plain[2]))
 for n, f, fails in results:
     print('M%-2d %-13s %-9s %s' % (n, f, 'CAUGHT' if fails else 'MISSED', ' '.join(fails)[:110]))
 print(sum(bool(r[2]) for r in results), 'of', len(jobs), 'caught')

@@ -247,3 +247,88 @@ FN bad_count_flags              # popcnt sets ZF from its own operand, not from 
     mov rax, [rdi+rsi*8]
 1:  ret
 END bad_count_flags
+
+FN ok_mask_cover                # a mask that covers all the quotient may be changes nothing: 8 * (n mod 4) is in bounds
+    mov eax, esi
+    shr eax, 2
+    and eax, 0x3fffffff
+    shl rax, 5
+    lea rdx, [rsi*8]
+    sub rdx, rax
+    mov rax, [rdi+rdx]
+    ret
+END ok_mask_cover
+
+FN bad_mask_cut                 # one that keeps two bits of it does: 8 * n where they are clear
+    mov eax, esi
+    shr eax, 2
+    and eax, 3
+    shl rax, 5
+    lea rdx, [rsi*8]
+    sub rdx, rax
+    mov rax, [rdi+rdx]
+    ret
+END bad_mask_cut
+
+FN bad_mask_gap                 # nor does one with a gap, though it is above all the quotient may be: 8 * n for n in 4..7
+    mov eax, esi
+    shr eax, 2
+    and eax, 0x3ffffffe
+    shl rax, 5
+    lea rdx, [rsi*8]
+    sub rdx, rax
+    mov rax, [rdi+rdx]
+    ret
+END bad_mask_gap
+
+FN ok_low_half                  # a count kept as the low half of an address: i = (p + i) - p in 32 bits
+    test esi, esi
+    je 2f
+    xor edx, edx
+    sub edx, edi
+1:  mov byte ptr [rdi], 0
+    add rdi, 1
+    lea eax, [rdx+rdi]
+    cmp eax, esi
+    jb 1b
+2:  ret
+END ok_low_half
+
+FN bad_low_half_end             # ... one element too far
+    test esi, esi
+    je 2f
+    xor edx, edx
+    sub edx, edi
+1:  mov byte ptr [rdi], 0
+    add rdi, 1
+    lea eax, [rdx+rdi]
+    cmp eax, esi
+    jbe 1b
+2:  ret
+END bad_low_half_end
+
+FN bad_low_half_wide            # ... added and compared in 64 bits: the high half stays, and the two never meet
+    test esi, esi
+    je 2f
+    xor edx, edx
+    sub edx, edi
+1:  mov byte ptr [rdi], 0
+    add rdi, 1
+    lea rax, [rdx+rdi]
+    cmp rax, rsi
+    jne 1b
+2:  ret
+END bad_low_half_wide
+
+FN bad_low_half_twice           # ... the address taken twice: its low half does not cancel
+    test esi, esi
+    je 2f
+    xor edx, edx
+    sub edx, edi
+1:  mov byte ptr [rdi], 0
+    add rdi, 1
+    lea eax, [rdx+rdi*2]
+    cmp eax, esi
+    jne 1b
+2:  ret
+END bad_low_half_twice

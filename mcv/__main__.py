@@ -6,6 +6,7 @@
 """
 import argparse
 import json
+import os
 import sys
 import time
 from . import __version__
@@ -40,9 +41,59 @@ def verify_all(contracts, funcs, callees, cert, out=sys.stdout):
     return results
 
 
-def certify_all(contracts, funcs, callees):
+_WORK = None  # (contracts, funcs, callees) of the program being certified: what a worker process inherits
+
+
+def _certify_one(name):
     from .analyzer import analyze
-    return {'version': 2, 'functions': {n: analyze(funcs[n], c, callees)[0] for n, c in contracts.items()}}
+    contracts, funcs, callees = _WORK
+    return analyze(funcs[name], contracts[name], callees)[0]
+
+
+def _attempt(job):
+    """One of the analyzer's three attempts at a function (plain; with the harder-guessing joins; with
+    cases as well): (certificate, was it accepted), or None if the attempt gave up."""
+    from .analyzer import analyze, _Budget
+    name, bold, cases = job
+    contracts, funcs, callees = _WORK
+    try:
+        cert, notes = analyze(funcs[name], contracts[name], callees, bold=bold, cases=cases)
+    except _Budget:
+        return None
+    return cert, bool(notes.get('accepted'))
+
+
+def certify_all(contracts, funcs, callees, jobs=1):
+    """A certificate for every function. Each is analyzed on its own, so with jobs > 1 they are shared
+    out among that many processes (where the system can fork); the result is the same either way."""
+    global _WORK
+    names = list(contracts)
+    _WORK = (contracts, funcs, callees)
+    try:
+        pool = None
+        if jobs > 1 and len(names) > 1:
+            import multiprocessing
+            if 'fork' in multiprocessing.get_all_start_methods():
+                pool = multiprocessing.get_context('fork').Pool(min(jobs, len(names)))
+        if pool is None:
+            certs = [_certify_one(n) for n in names]
+        else:
+            # What analyze does for one function, in the same order of preference, but with the second
+            # and third attempts of those the first does not settle running side by side.
+            with pool:
+                plain = pool.map(_attempt, [(n, False, False) for n in names], chunksize=1)
+                again = [n for n, (_, ok) in zip(names, plain) if not ok]
+                more = pool.map(_attempt, [(n, True, c) for n in again for c in (False, True)], chunksize=1)
+            certs = dict(zip(names, (cert for cert, _ in plain)))
+            for k, n in enumerate(again):
+                for tried in more[2 * k:2 * k + 2]:  # (the bolder one first; then the one with cases)
+                    if tried is not None and tried[1]:
+                        certs[n] = tried[0]
+                        break
+            certs = [certs[n] for n in names]
+    finally:
+        _WORK = None
+    return {'version': 2, 'functions': dict(zip(names, certs))}
 
 
 def main(argv=None):
@@ -51,6 +102,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('certify')
     p.add_argument('elf'), p.add_argument('spec'), p.add_argument('-o', '--out', required=True)
+    p.add_argument('-j', '--jobs', type=int, default=os.cpu_count() or 1,
+                   help='processes to analyze functions in (default: one per processor)')
     p = sub.add_parser('verify')
     p.add_argument('elf'), p.add_argument('spec'), p.add_argument('cert')
     p = sub.add_parser('dis')
@@ -75,7 +128,7 @@ def main(argv=None):
 
     contracts, funcs, callees = _load(args)
     if args.cmd == 'certify':
-        cert = certify_all(contracts, funcs, callees)
+        cert = certify_all(contracts, funcs, callees, max(args.jobs, 1))
         with open(args.out, 'w') as f:
             json.dump(cert, f, separators=(',', ':'))
         print('wrote %s; checking it with the trusted verifier:' % args.out)

@@ -12,11 +12,11 @@ Policy enforced here, per instruction:
   * ret happens with rsp restored and callee-saved registers restored
 """
 from math import gcd
-from .domain import (loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
+from .domain import (base_sym, loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
                      derived, dsym, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
-                     lo_ge, hi_le, typed, meet_reg)
+                     lo_ge, hi_le, typed, meet_reg, is_top)
 from .x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, X87_MNEMONICS
 from .sse import MNEMONICS as _SSE, VEX_MNEMONICS, LEGACY_MNEMONICS, COMPARES as SSE_COMPARES
 
@@ -33,9 +33,10 @@ class Violation(Exception):
 
 
 class State:
-    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot', 'table', 'mem')
+    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot', 'table', 'mem', 'vec', 'lanes')
 
-    def __init__(self, regs, stack, env, flags=None, bools=None, copies=None, quot=None, table=None, mem=None):
+    def __init__(self, regs, stack, env, flags=None, bools=None, copies=None, quot=None, table=None, mem=None,
+                 vec=None, lanes=None):
         self.regs = regs    # 16 Vals
         self.stack = stack  # entry-rsp-relative offset -> (size, Val)
         self.env = env      # symbol -> (lo, hi)
@@ -58,10 +59,24 @@ class State:
         # stored and nothing called; a comparison of it may narrow it, as it does a register (flags may
         # name an operand in place of a register). Not part of invariants.
         self.mem = mem or {}
+        # xmm register -> (low, high): the two 8-byte words of its low 16 bytes, as read from memory
+        # and moved around since (two pointers copied or swapped in one go). Kept only from one vector
+        # move or shuffle to the next: any other instruction drops it. Not part of invariants.
+        self.vec = vec or {}
+        # vector register -> four lanes: what each of its four 64-bit words holds, None if unknown, else
+        #   ('e', expression, biased)      the expression, with its sign bit flipped if biased
+        #   ('r', register, c, biased)     what that general register holds now, plus c, likewise
+        #   ('c', x, y, greater, unsigned) all ones if x > y (if not greater: x <= y), else zero, compared
+        #                                  as unsigned if so; x and y are ('e', expression) or ('r', register, c)
+        #   ('p', low, high)               two halves, each all ones or zero as the lane low or high says
+        #                                  (one of the kind above, or the number 0 or -1): four such lanes packed
+        # This is what a mask is made of, and what a masked move is checked by. Lanes of the first kind
+        # may be stated by an invariant; the others last as long as the registers they speak of.
+        self.lanes = lanes or {}
 
     def copy(self):
         return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools), dict(self.copies),
-                     dict(self.quot), dict(self.table), dict(self.mem))
+                     dict(self.quot), dict(self.table), dict(self.mem), dict(self.vec), dict(self.lanes))
 
 
 class Ctx:
@@ -206,6 +221,7 @@ def entails(s, i, defs=None):
     the defining registers and the symbols' ranges included, is then checked.
     """
     if defs:
+        lanes = i.lanes
         sub = _instantiate(s, i, defs)
         if sub is None:
             return 'the definition of a loop symbol'
@@ -230,6 +246,8 @@ def entails(s, i, defs=None):
         i = State([val_subst(v, sub) for v in i.regs],
                   {off: (size, val_subst(v, sub)) for off, (size, v) in i.stack.items()}, env,
                   bools=i.bools)  # (the condition bytes it states are checked below, like the rest)
+        # (and so are the lanes, each with the symbols replaced likewise)
+        i.lanes = {r: tuple(t and ('e', t[1].subst(sub), t[2]) for t in ls) for r, ls in lanes.items()}
     for sym, val in i.env.items():
         if sym == '<=':  # inequality facts: each must follow from what s knows
             if not all(leq(f, Aff(0), s.env) for f in val):
@@ -262,6 +280,12 @@ def entails(s, i, defs=None):
     for r in i.bools:
         if bool_fact(i, r) is None or bool_fact(s, r) != bool_fact(i, r):
             return 'the condition byte in %s' % REGS[r]
+    for r, ls in i.lanes.items():  # each lane stated must be what s has there: the same expression, flipped or not
+        have = s.lanes.get(r, (None,) * 4)
+        for want, got in zip(ls, have):
+            if want is not None and not (got is not None and got[0] == 'e' and got[2] == want[2] and (
+                    got[1] == want[1] or leq(got[1], want[1], s.env) and leq(want[1], got[1], s.env))):
+                return 'a lane of %s' % YMM[r]
     return None
 
 
@@ -295,6 +319,23 @@ def fit(v, size, env):
                 return vconst(low) if isinstance(low, int) else Val(None, exact(Aff.of(0, {low: 1})))
         if g > 1:
             return Val(None, iv(Aff(0), Aff(m - 1), g, an))
+    elif v.iv.st == 0 and v.iv.lo is not None and base_sym(v.reg) is not None:
+        # An address, exactly: as a number it is where its region starts plus the offset. Its low bytes are
+        # a number in range where that start cancels, against the low half of a count less an address: a
+        # remainder modulo a multiple of m that speaks of the start is, modulo m, what it was taken of.
+        b = base_sym(v.reg)
+        e = Aff(v.iv.lo.c, ((b, 1),))
+        for x, c in v.iv.lo.t:
+            d = derived(x)
+            if d is not None and d[1] % m == 0 and any(y == b for y, _ in d[0].t):
+                e = e + d[0].scale(c)
+            else:
+                e = e + Aff(0, ((x, c),))
+        k = dict(e.t).get(b, 0)
+        if k % m == 0:  # (a multiple of m times the start is nothing, modulo m)
+            e = e - Aff(0, ((b, k),))
+            if within(exact(e), 0, m - 1, env):
+                return Val(None, exact(e))
     return Val(None, rng(0, m - 1))
 
 
@@ -359,6 +400,7 @@ def set_reg(st, cx, r, v):
     st.copies.pop(r, None)
     st.quot.pop(r, None)
     st.table.pop(r, None)
+    forget_lanes(st, r)
     f = st.flags
     if f is not None and (f[1] == r or f[3] == r):
         st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6])
@@ -381,6 +423,16 @@ def forget_mem(st, r=None):
     st.flags = strip(st.flags)
     for b, (cc, f) in list(st.bools.items()):
         st.bools[b] = (cc, strip(f))
+
+
+def forget_lanes(st, r):
+    """General register r has changed: the lanes that speak of it are no longer known."""
+    uses = lambda t: t is not None and (t[0] == 'r' and t[1] == r or
+                                        t[0] == 'c' and any(x[0] == 'r' and x[1] == r for x in t[1:3]) or
+                                        t[0] == 'p' and (uses(t[1]) or uses(t[2])))
+    for k, ls in list(st.lanes.items()):
+        if any(uses(t) for t in ls):
+            st.lanes[k] = tuple(None if uses(t) else t for t in ls)
 
 
 def put(st, r, v):
@@ -619,7 +671,8 @@ def narrow(v, w, env):
     z, x = fit(v, w, env), sext(v, w, env)  # (z is v itself if v is already in unsigned range)
     # (narrower first; then one made of symbols this path has a range for)
     key = lambda u: (amax(u.iv.hi, env) - amin(u.iv.lo, env), not any(sym in env for sym, _ in u.iv.lo.t))
-    if key(z) <= key(x):
+    kz = key(z)  # (z lies in unsigned range, if by the path's facts and not its ranges: no wider than that)
+    if (min(kz[0], (1 << (8 * w)) - 1), kz[1]) <= key(x):
         return z, unsigned_ok(v, w, env)
     return x, False
 
@@ -661,10 +714,10 @@ def and_symbolic(v, mask, w, env):
         return None
     for m, low in ((mk + 1, True), (full - wide, False)):
         if 2 <= m <= 1 << 32 and m & (m - 1) == 0:
-            name = dsym(e, m)  # e mod m: the low bits of the machine word
-            if len(name) > MAX_NAME:
+            name = low_bits(e, m)  # e mod m: the low bits of the machine word (under its canonical name)
+            if name is None:
                 return None
-            rem = Aff.of(0, {name: 1})
+            rem = Aff(name) if isinstance(name, int) else Aff.of(0, {name: 1})
             if low:
                 return Val(None, exact(rem))
             if w == 8 or unsigned_ok(v, w, env):
@@ -679,9 +732,10 @@ def bit_test(v, mask, w):
         return None
     mk = c % (1 << (8 * w))
     m = 1 << mk.bit_length()
-    if not 0 < mk < 256 or len(dsym(e, m)) > MAX_NAME:
+    name = low_bits(e, m) if 0 < mk < 256 else None  # (the canonical name of e mod m)
+    if not isinstance(name, str):
         return None
-    return ('bits', dsym(e, m), mk, e)
+    return ('bits', name, mk, e)
 
 
 def refine_bits(env, item, zero):
@@ -1098,6 +1152,7 @@ def do_call(ins, st, cx, callee=None):
         st.regs[RAX] = Val(None, rng(*callee.ret))
     st.flags = None
     st.bools = {}
+    st.lanes = {}  # (the vector registers are the callee's to use)
 
 
 def check_args(st, cx, callee, sp):
@@ -1156,6 +1211,9 @@ def step(ins, st, cx):
     """Execute ins on st (mutated). Returns [(target, state)]; target None = next insn."""
     m, ops, w, env = ins.mnem, ins.ops, ins.w, st.env
     nxt = [(None, st)]
+    vec, st.vec = st.vec, {}  # (what the vector registers hold is known only across vector moves)
+    if m not in SSE and m not in KEEPS_LANES:
+        st.lanes = {}
     if m in ('nop', 'endbr64'):
         return nxt
     if m == 'jmp':
@@ -1234,7 +1292,7 @@ def step(ins, st, cx):
             st.flags = (w, None, r, None, ZERO, 'cmp', bit_flags(a, b, w) + both)
         return nxt
     if m in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'inc', 'dec', 'neg'):
-        a, par = read(st, cx, ops[0]), None
+        a, par, kept = read(st, cx, ops[0]), None, None
         if m in ('inc', 'dec'):
             r = vadd(a, vconst(1 if m == 'inc' else -1))
         elif m == 'neg':
@@ -1244,6 +1302,12 @@ def step(ins, st, cx):
             r = alu(m, a, b, w, ops[0] == ops[1] and ops[0][0] == 'r', env)
             if m == 'and' and ops[0] != ops[1]:
                 par = bit_flags(a, b, w)
+            mask = const_of(b) if m == 'and' and w >= 4 and ops[0][0] == 'r' else None
+            if mask is not None and unsigned_ok(a, w, env):
+                mask %= 1 << (8 * w)
+                if mask & (mask + 1) == 0 and amax(a.iv.hi, env) <= mask:
+                    # low bits kept, and a has no others: nothing changes, nor what it is a quotient of
+                    r, kept = a, st.quot.get(ops[0][1])
             if m == 'sub':
                 par = (('sub', narrow(a, w, env)[0], narrow(b, w, env)[0]),)
             if m == 'or' and w == 1 and ops[0][0] == 'r' and ops[1][0] == 'r':
@@ -1252,6 +1316,8 @@ def step(ins, st, cx):
         r = fit(r, w, env)
         before = (st.table.get(ops[0][1]), read(st, cx, ops[1])) if m == 'add' and w == 8 and ops[0][0] == 'r' else None
         write(st, cx, ops[0], r, w)
+        if kept is not None:
+            st.quot[ops[0][1]] = kept
         if before is not None and ops[1][0] == 'r':
             relative_target(st, ops[0][1], before[0], a, st.table.get(ops[1][1]), before[1])
         if m in ('adc', 'sbb'):
@@ -1509,7 +1575,7 @@ def step(ins, st, cx):
         st.flags = None
         return nxt
     if m in SSE:
-        return sse_step(ins, st, cx)
+        return sse_step(ins, st, cx, vec)
     if m in X87_MNEMONICS:
         return x87_step(ins, st, cx)
     cx.fail('instruction not allowed by the policy: %s' % m)
@@ -1541,19 +1607,258 @@ def x87_step(ins, st, cx):
 MASKS = {'movmskps': 15, 'movmskpd': 3, 'pmovmskb': 0xFFFF}
 
 
-def sse_step(ins, st, cx):
-    """An SSE instruction. XMM registers are not tracked: what is checked is the memory it reads
+# Instructions on general registers and memory that cannot touch a vector register (those that write a
+# general register go through set_reg, which drops the lanes that speak of it).
+KEEPS_LANES = frozenset(('nop', 'endbr64', 'jmp', 'jcc', 'mov', 'lea', 'add', 'sub', 'cmp', 'test', 'inc', 'dec',
+                         'and', 'or', 'xor', 'neg', 'not', 'shl', 'shr', 'sar', 'movzx', 'movsx', 'movsxd', 'imul',
+                         'set', 'cmov', 'push', 'pop'))
+SIGN = -1 << 63
+YMM = tuple('ymm%d' % k for k in range(16))
+LANE0 = ('e', Aff(0), False)
+
+
+def lane_const(t):
+    """The number a lane holds, as a signed 64-bit one, if that is what is known of it."""
+    return t[1].c if t is not None and t[0] == 'e' and not t[1].t and not t[2] else None
+
+
+def signed64(c):
+    return (c + (1 << 63)) % (1 << 64) - (1 << 63)
+
+
+def lane_xor(p, q):
+    cp, cq = lane_const(p), lane_const(q)
+    if cp is not None and cq is not None:
+        return ('e', Aff(signed64(cp ^ cq)), False)
+    for x, c in ((p, cq), (q, cp)):
+        if x is not None and c == SIGN and x[0] in 'er':  # the sign bit flipped: what turns a signed comparison
+            return x[:-1] + (not x[-1],)                  # into an unsigned one
+        if x is not None and c == -1 and x[0] == 'c':     # every bit flipped: the comparison's opposite
+            return x[:3] + (not x[3], x[4])
+    return None
+
+
+def lane_or(st, p, q):
+    """p | q where one is a small number and the other has those bits clear: their sum."""
+    for x, c in ((p, lane_const(q)), (q, lane_const(p))):
+        if x is not None and c == SIGN and x[0] == 'e' and not x[2] and leq(Aff(0), x[1], st.env):
+            return ('e', x[1], True)  # (the sign bit set in a number that is not negative: flipped)
+        if x is None or c is None or not 0 <= c < 256 or x[0] not in 'er' or x[-1]:
+            continue
+        if c == 0:
+            return x
+        k = 1 << c.bit_length()
+        if x[0] == 'e':
+            if divisible(x[1], k, st.env):
+                return ('e', x[1] + Aff(c), False)
+        else:
+            v = st.regs[x[1]]
+            if v.reg is None and v.iv.lo is not None and (
+                    v.iv.st == 0 and divisible(v.iv.lo + Aff(x[2]), k, st.env) or
+                    v.iv.st > 1 and v.iv.st % k == 0 and divisible(v.iv.an + Aff(x[2]), k, st.env)):
+                return ('r', x[1], x[2] + c, False)
+    return None
+
+
+def lane_result(ins, st, cx):
+    """The four lanes of the vector register ins writes, where it is one of the few instructions followed
+    (the ones a compiler makes a mask of loop indices with); None otherwise."""
+    m, ops = ins.mnem, ins.ops
+    kinds = ''.join(o[0] for o in ops)
+    get = lambda o: st.lanes.get(o[1], (None,) * 4)
+    if m == 'vmovq' and kinds == 'xr' and ops[1][2] == 8 and ops[1][1] != RSP:
+        v = st.regs[ops[1][1]]  # (the upper lanes are cleared)
+        first = ('e', v.iv.lo, False) if v.reg is None and v.iv.st == 0 and v.iv.lo is not None else ('r', ops[1][1], 0, False)
+        return (first, LANE0, LANE0, LANE0)
+    if m == 'vpbroadcastq' and kinds == 'yx':
+        return (get(ops[1])[0],) * 4
+    if m == 'vpbroadcastq' and kinds == 'ym' or m == 'vpmovsxbq' and kinds == 'ym':
+        c = const_of(load(st, cx, ea(st, ops[1], cx), ops[1][5]))  # (known if it is read-only data)
+        if c is None:
+            return None
+        if m == 'vpbroadcastq':
+            return (('e', Aff(signed64(c)), False),) * 4
+        return tuple(('e', Aff((b ^ 128) - 128), False) for b in (c % (1 << 32)).to_bytes(4, 'little'))
+    if m == 'vpxor' and kinds in ('yyy', 'xxx') and ops[1] == ops[2]:
+        return (LANE0,) * 4
+    if m == 'vpcmpeqd' and kinds == 'yyy' and ops[1] == ops[2]:
+        return (('e', Aff(-1), False),) * 4
+    if m == 'vpxor' and kinds == 'yyy':
+        return tuple(lane_xor(p, q) for p, q in zip(get(ops[1]), get(ops[2])))
+    if m == 'vpor' and kinds == 'yyy':
+        return tuple(lane_or(st, p, q) for p, q in zip(get(ops[1]), get(ops[2])))
+    if m == 'vpcmpgtq' and kinds == 'yyy':
+        def compare(p, q):
+            if p is None or q is None or p[0] not in 'er' or q[0] not in 'er':
+                return None
+            for x, y in ((p, q), (q, p)):  # (a number is itself with the sign bit flipped, flipped)
+                if lane_const(x) is not None and y[-1]:
+                    x = ('e', Aff(signed64(lane_const(x) ^ SIGN)), True)
+                    p, q = (x, y) if y is q else (y, x)
+            return ('c', p[:-1], q[:-1], True, p[-1]) if p[-1] == q[-1] else None
+        return tuple(compare(p, q) for p, q in zip(get(ops[1]), get(ops[2])))
+    if m in ('vmovdqa', 'vmovdqu') and kinds == 'yy':
+        return get(ops[1])
+    if m == 'vpsrlq' and kinds == 'yyi':
+        def shifted(t, k=ops[2][1] & 0xFF):  # a number that is not negative, less its remainder, divided
+            if t is None or t[0] != 'e' or t[2] or not 0 < k < 64 or not leq(Aff(0), t[1], st.env):
+                return None
+            d = residue(t[1], 1 << k, st.env)
+            if d is None or not (t[1] - Aff(d)).divisible(1 << k):
+                return None
+            e = t[1] - Aff(d)
+            return ('e', Aff(e.c >> k, tuple((x, q >> k) for x, q in e.t)), False)
+        return tuple(shifted(t) for t in get(ops[1]))
+    if m == 'vextracti128' and kinds == 'xyi':  # one half, the upper lanes cleared
+        return get(ops[1])[2 * (ops[2][1] & 1):][:2] + (LANE0, LANE0)
+    if m == 'vpackssdw' and kinds == 'xxx':
+        # Four lanes that are each all ones or zero, as eight halves, each narrowed to 16 bits: all ones
+        # stay so and zero stays zero, so the four 32-bit words of the result are those four lanes.
+        four = get(ops[1])[:2] + get(ops[2])[:2]
+        if all(t is not None and (t[0] == 'c' or lane_const(t) in (0, -1)) for t in four):
+            return (('p', four[0], four[1]), ('p', four[2], four[3]), LANE0, LANE0)
+    return None
+
+
+def lane_assume(st, t):
+    """The state in which the mask lane t has its top bit set, for what that tells: None if it cannot
+    be set, st itself if nothing is learnt."""
+    c = lane_const(t)
+    if c is not None:
+        return st if c < 0 else None
+    if t is None or t[0] != 'c' or t[3]:
+        return st
+    _, x, y, _, unsigned = t  # x <= y
+    if unsigned:  # x <= y as unsigned numbers is x <= y, and 0 <= x, if y is not negative
+        low = y[1] if y[0] == 'e' else st.regs[y[1]].iv.lo + Aff(y[2]) if st.regs[y[1]].reg is None and st.regs[y[1]].iv.lo is not None else None
+        if low is None or not leq(Aff(0), low, st.env):
+            return st
+    if y[0] != 'e':
+        return st
+    if x[0] == 'e':
+        env = constrain_le0(x[1] - y[1], st.env)
+        if env is not None and unsigned:
+            env = constrain_le0(Aff(0) - x[1], env)
+        if env is None:
+            return None
+        new = st.copy()
+        new.env = env
+        return new
+    v = st.regs[x[1]]
+    if v.reg is not None or v.iv.lo is None:
+        return st
+    new = st.copy()
+    i = with_hi(v.iv, tighter_hi(v.iv.hi, y[1] + Aff(-x[2]), st.env))
+    if unsigned:
+        i = with_lo(i, tighter_lo(i.lo, Aff(-x[2]), st.env))
+    new.regs[x[1]] = Val(None, i)
+    return new
+
+
+def masked_move(ins, st, cx):
+    """vpmaskmovq, vmaskmovpd, vpmaskmovd, vmaskmovps: each element (of 8 bytes, or of 4) is read or written
+    only if the top bit of its lane of the mask is set. Where the lanes are known, each element is checked
+    under what its lane says, and one whose lane cannot be set not at all. Returns False if this does not
+    apply: the whole operand is then checked as for any other instruction."""
+    ops = ins.ops
+    to_mem = ops[0][0] == 'm'
+    mem = ops[0] if to_mem else ops[2]
+    lanes = st.lanes.get(ops[1][1], (None,) * 4)[:mem[5] // 8]
+    size = 8
+    if ins.mnem in ('vpmaskmovd', 'vmaskmovps'):  # two elements to a lane
+        size, lanes = 4, tuple(h for t in lanes for h in (t[1:] if t is not None and t[0] == 'p' else (None, None)))
+    if all(t is None for t in lanes) or ea(st, mem, cx).reg in (None, STACK):
+        return False
+    for k, t in enumerate(lanes):
+        when = lane_assume(st, t)
+        if when is None:
+            continue
+        when = when.copy()  # (what the access does to the state is taken below, once, for all lanes)
+        a = vadd(ea(when, mem, cx), vconst(size * k))
+        if to_mem:
+            store(when, cx, a, size, TOP)
+        else:
+            load(when, cx, a, size)
+    if to_mem:
+        forget_mem(st)
+    return True
+
+
+VEC_MOVES = ('movdqu', 'movdqa', 'movups', 'movaps', 'movupd', 'movapd')
+VEC_SHUFFLES = ('pshufd', 'permilps', 'permilpd', 'shufps', 'shufpd', 'palignr')
+
+
+def lanes(st, cx, o, vec):
+    """The two 8-byte words of the 16 bytes of operand o (an xmm register or memory), as far as known."""
+    if o[0] == 'm':
+        a = ea(st, o, cx)
+        return load(st, cx, a, 8), load(st, cx, vadd(a, vconst(8)), 8)
+    return vec.get(o[1], (TOP, TOP))
+
+
+def shuffle(b, imm, p, q):
+    """The words of the result of shuffle b (its name without the v) with immediate imm on first source
+    p and second source q, each a pair of words: a word of the result is known where the shuffle takes
+    one whole word of a source."""
+    half = lambda src, n: src[0] if n == 0b0100 else src[1] if n == 0b1110 else TOP  # two dwords: one word, or not
+    if b in ('pshufd', 'permilps'):  # four dwords of the one source
+        return half(p, imm & 15), half(p, imm >> 4)
+    if b == 'shufps':  # two dwords of the first source, then two of the second
+        return half(p, imm & 15), half(q, imm >> 4)
+    if b == 'permilpd':  # a word of the one source, twice
+        return p[imm & 1], p[imm >> 1 & 1]
+    if b == 'shufpd':  # a word of the first source, then one of the second
+        return p[imm & 1], q[imm >> 1 & 1]
+    return (q[1], p[0]) if imm == 8 else (TOP, TOP)  # palignr: first:second shifted right by imm bytes
+
+
+def sse_step(ins, st, cx, vec):
+    """An SSE instruction. XMM registers are not tracked, except through moves and shuffles of 16
+    bytes (vec: what st.vec was before this instruction); what is checked is the memory it reads
     or writes, at the size it does; a general register it writes becomes unknown (or the range of
     a sign mask); a floating-point comparison leaves flags that are not modelled. (An aligned
     access to an address that is not aligned faults before touching memory, like ud2: that is
     a crash, not an unsafe access, and is not ruled out.)"""
     m, ops = ins.mnem, ins.ops
     if not ops:  # vzeroupper, vzeroall
+        st.lanes = {}
         return [(None, st)]
     dst = ops[0]
+    if m in ('vpmaskmovq', 'vmaskmovpd', 'vpmaskmovd', 'vmaskmovps') and masked_move(ins, st, cx):
+        if dst[0] != 'm':
+            st.lanes.pop(dst[1], None)
+        return [(None, st)]
+    found = lane_result(ins, st, cx)
+    if dst[0] in 'xy':  # (whatever it writes there: the lanes found above, or nothing known)
+        st.lanes.pop(dst[1], None)
+        if found is not None and any(t is not None for t in found):
+            st.lanes[dst[1]] = found
+    if m.endswith('strm'):  # pcmpestrm, pcmpistrm: the mask goes to xmm0
+        st.lanes.pop(0, None)
     for o in ops[1:] if m not in SSE_COMPARES else ops:
         if o[0] == 'm':
             load(st, cx, ea(st, o, cx), o[5])
+    b = m[1:] if m[0] == 'v' else m
+    if all(o[0] in 'xi' or o[0] == 'm' and o[5] == 16 for o in ops):  # 16 bytes, of xmm registers or memory
+        if b in VEC_MOVES and len(ops) == 2:
+            words = lanes(st, cx, ops[1], vec)
+            if dst[0] == 'm':  # what is stored is those two words
+                a = ea(st, dst, cx)
+                if not (is_top(words[0]) and is_top(words[1])):
+                    store(st, cx, a, 8, words[0])
+                    store(st, cx, vadd(a, vconst(8)), 8, words[1])
+                    st.vec = vec
+                    return [(None, st)]
+            else:
+                st.vec = {**vec, dst[1]: words}
+                return [(None, st)]
+        elif b in VEC_SHUFFLES and dst[0] == 'x' and ops[-1][0] == 'i' and len(ops) in (3, 4):
+            # (with two operands and the immediate, the destination is also the first source, except
+            # where there is only one source)
+            first = ops[1] if len(ops) == 4 or b in ('pshufd', 'permilps', 'permilpd') else dst
+            words = shuffle(b, ops[-1][1] & 0xFF, lanes(st, cx, first, vec), lanes(st, cx, ops[-2], vec))
+            st.vec = {**vec, dst[1]: words}
+            return [(None, st)]
     if m in SSE_COMPARES:
         st.flags = None
         if m.endswith('stri'):  # pcmpestri, pcmpistri: an index into 16 bytes, or 16

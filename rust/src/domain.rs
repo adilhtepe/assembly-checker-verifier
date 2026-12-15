@@ -866,6 +866,16 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
         }
     }
     ds.sort();
+    // (the remainders the path names a range for, besides)
+    let mut named: Vec<Sym> = Vec::new();
+    for (k, _) in &env.items {
+        if let Key::Range(y) = k {
+            if derived(*y).is_some() && !ds.contains(y) {
+                named.push(*y);
+            }
+        }
+    }
+    named.sort();
     for x in &ds {
         let dx = derived(*x).unwrap();
         let (inner, m) = (&dx.0, dx.1);
@@ -875,12 +885,30 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
                 more.push(inner.sub(&Aff::var(*x, 1)));
             }
         }
-        for y in &ds {
+        // (what it is congruent to, with small coefficients: n - i - 1 for n + 3*i + 3)
+        let near = flat(inner, m, true);
+        if near != *inner && !near.t.is_empty() {
+            let given: Vec<&Aff> = base.iter().collect();
+            // 0 <= near < m: it is the remainder
+            if le0(&near.neg(), env, &given) && le0(&near.addc(1 - m), env, &given) {
+                more.push(Aff::var(*x, 1).sub(&near));
+                more.push(near.sub(&Aff::var(*x, 1)));
+            }
+        }
+        for y in ds.iter().chain(named.iter()) {
             // e mod m <= e mod M when m divides M: they differ by a multiple of m that is not negative
             let dy = derived(*y).unwrap();
             let (iy, mm) = (&dy.0, dy.1);
             if mm > m && fmod(mm, m) == 0 && flat(inner, m, false) == flat(iy, m, false) {
                 more.push(Aff::of(0, vec![(*x, 1), (*y, -1)]));
+                let (lo, hi) = srange(*y, env);
+                if fdiv(lo, m) == fdiv(hi, m) {
+                    // (and which multiple it is, where the range of the larger one says)
+                    more.push(Aff::of(-(fdiv(lo, m) * m), vec![(*x, -1), (*y, 1)]));
+                    if lo >= m {
+                        more.push(Aff::of(fdiv(lo, m) * m, vec![(*x, 1), (*y, -1)]));
+                    }
+                }
             }
         }
     }

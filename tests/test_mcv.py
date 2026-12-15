@@ -527,6 +527,43 @@ class DomainTest(unittest.TestCase):
         self.assertFalse(leq(q, n, {'rsi': (-1, 7)}))
         self.assertTrue(leq(Aff(8), n.scale(8) - q.scale(8), env))
         self.assertFalse(leq(Aff(8), n.scale(8) - p.scale(8) + (-32), {'rsi': (2, 4)}))
+        # a remainder, from the range the path gives a remainder of the same thing by a multiple
+        one = lambda k: Aff(k)
+        for big, small in ((16, 4), (16, 8), (8, 2), (32, 4)):
+            qb, qs = parse_aff('mod%d(rsi)' % big, syms), parse_aff('mod%d(rsi)' % small, syms)
+            for lo in range(big):
+                for hi in range(lo, big):
+                    env = {'mod%d(rsi)' % big: (lo, hi)}
+                    seen = {v % small for v in range(lo, hi + 1)}
+                    for k in range(small):  # what is claimed of the smaller one is true of every number in the range
+                        if leq(one(k), qs, env):
+                            self.assertGreaterEqual(min(seen), k, (big, small, lo, hi))
+                        if leq(qs, one(k), env):
+                            self.assertLessEqual(max(seen), k, (big, small, lo, hi))
+                    if lo // small == hi // small:  # ... and is all there is to know where the range settles it
+                        self.assertTrue(leq(one(lo % small), qs, env) and leq(qs, one(hi % small), env))
+                        self.assertTrue(leq(qb, qs + lo // small * small, env) and leq(qs + lo // small * small, qb, env))
+                    else:
+                        self.assertFalse(leq(one(1), qs, env), (big, small, lo, hi))
+        self.assertFalse(leq(Aff(1), p, {'mod16(rsi)': (1, 3)}))
+        # a remainder of an expression with large coefficients is the congruent one with small ones, where
+        # the facts put that one in [0, m): (n + 3*i + 3) mod 4 is n - i - 1 if 0 <= n - i - 1 <= 3
+        from mcv.domain import add_fact, dsym
+        rem, near = Aff.of(0, {dsym(parse_aff('rsi+3*rdx+3', syms), 4): 1}), parse_aff('rsi-rdx-1', syms)
+        inside = add_fact(add_fact({}, Aff(1) - near), near - Aff(3))     # 1 <= n - i - 1 <= 3
+        self.assertTrue(leq(rem, near, inside) and leq(near, rem, inside))
+        self.assertTrue(leq(Aff(1), rem, inside))
+        self.assertFalse(leq(Aff(2), rem, inside))
+        wider = add_fact(add_fact({}, Aff(1) - near), near - Aff(4))      # ... <= 4: it may be 4, the remainder 0
+        self.assertFalse(leq(Aff(1), rem, wider))
+        self.assertFalse(leq(near, rem, wider))
+        below = add_fact(add_fact({}, Aff(-1) - near), near - Aff(3))     # -1 <= ...: it may be -1, the remainder 3
+        self.assertFalse(leq(rem, near, below))
+        for count in range(0, 12):  # (and it is so: for every n and i with n - i - 1 in 0..3)
+            for done in range(0, 12):
+                if 0 <= count - done - 1 <= 3:
+                    self.assertEqual((count + 3 * done + 3) % 4, count - done - 1)  # (n + 3) mod 4 is another matter
+        self.assertTrue(leq(Aff(1), parse_aff('mod4(rsi+1)', syms), {'mod16(rsi+5)': (1, 3)}))
         v = Val(None, exact(n + (-1)))
         self.assertEqual(and_symbolic(v, vconst(3), 4, {}), Val(None, exact(p)))
         self.assertEqual(and_symbolic(v, vconst(-4), 8, {}), Val(None, exact(n + (-1) - p)))
@@ -696,6 +733,48 @@ class DomainTest(unittest.TestCase):
                         self.assertLessEqual(val(g, v), 0, (facts, g, v))
         self.assertGreater(accepted, 600)
         self.assertGreater(with_two, 20)                         # the two-fact path really is exercised
+
+    def test_low_half_of_an_address(self):
+        """A count less the low half of an address, added to the address again: the count, in 32 bits.
+        low32(low32(-p) + p + i) is i, where i is in range; nothing follows where p does not cancel."""
+        from mcv.domain import Aff, Val, exact, iv, rng, dsym, add_fact
+        from mcv.semantics import fit, narrow
+        W = 1 << 32
+        var = lambda x, k=1: Aff(0, ((x, k),))
+        neg = var(dsym(var('rdi', W - 1), W))                  # low32(-p), as the verifier names it
+        n, tail = var(dsym(var('rsi'), W)), var(dsym(var('rsi'), 32))
+        env = {'v0': (0, 100)}
+        wide = Val(None, rng(0, W - 1))
+        self.assertEqual(fit(Val('rdi', exact(neg + var('v0') + Aff(1))), 4, env), Val(None, exact(var('v0') + Aff(1))))
+        self.assertEqual(fit(Val('rdi', exact(neg + var('v0') + Aff(1))), 2, env), Val(None, exact(var('v0') + Aff(1))))
+        self.assertEqual(fit(Val('rdi', exact(neg + var('v0') + Aff(1))), 4, {'v0': (0, W)}), wide)     # may be 2**32
+        self.assertEqual(fit(Val('rdi', exact(neg + var('v0') + Aff(-1))), 4, env), wide)              # may be -1
+        self.assertEqual(fit(Val('rdi', exact(neg.scale(2) + var('v0'))), 4, env), wide)               # -2p + p
+        self.assertEqual(fit(Val('rdi', exact(var('v0'))), 4, env), wide)                              # p alone
+        self.assertEqual(fit(Val('rsi', exact(neg + var('v0'))), 4, env), wide)                        # another region
+        self.assertEqual(fit(Val('*node', exact(neg + var('v0'))), 4, env), wide)                      # no one address
+        self.assertEqual(fit(Val('rdi', rng(0, 8)), 4, env), wide)                                     # not exact
+        self.assertEqual(fit(Val('rdi', iv(neg, neg + Aff(8), 1)), 4, env), wide)                      # ... the start cancels
+        odd = var(dsym(var('rdi', W - 1), 3 << 31))            # a remainder modulo something 2**32 does not divide
+        self.assertEqual(fit(Val('rdi', exact(odd + var('v0'))), 4, env), wide)
+        half = var(dsym(var('rdi', W - 1), 1 << 16))           # ... or modulo 2**16: the low 16 bits only
+        self.assertEqual(fit(Val('rdi', exact(half + var('v0'))), 4, env), wide)
+        self.assertEqual(fit(Val('rdi', exact(half + var('v0'))), 2, env), Val(None, exact(var('v0'))))  # (which do cancel)
+        self.assertEqual(fit(Val('rdi', exact(half + var('v0'))), 2, {'v0': (0, 1 << 16)}), Val(None, rng(0, 65535)))
+        # other remainders stay as they are: n - n mod 32 + i + 1, in range by the facts and not by the ranges
+        facts = add_fact({n.t[0][0]: (1, W - 1), tail.t[0][0]: (1, 31), 'v0': (0, (1 << 63) - 1)}, var('v0') - tail + Aff(1))
+        e = n - tail + var('v0') + Aff(1)
+        self.assertEqual(fit(Val('rdi', exact(neg + e)), 4, facts), Val(None, exact(e)))
+        self.assertEqual(fit(Val('rdi', exact(neg + e)), 4, {k: v for k, v in facts.items() if k != '<='}), wide)
+        # and a comparison reads such a value as it is: the whole register, unsigned
+        self.assertEqual(narrow(Val(None, exact(e)), 4, facts), (Val(None, exact(e)), True))
+        got, whole = narrow(Val(None, exact(e)), 4, {k: v for k, v in facts.items() if k != '<='})
+        self.assertFalse(whole)
+        self.assertNotEqual(got, Val(None, exact(e)))
+        for p in (0, 1, W - 1, W, 0x7fff12345678, (1 << 47) - 1):  # (and it is so)
+            for i in (0, 1, 31, W - 1):
+                self.assertEqual((((-p) % W) + p + i) % W, i)
+                self.assertEqual((((-p) % (1 << 16)) + p + i) % (1 << 16), i % (1 << 16))
 
     def test_low_bits_through_a_known_remainder(self):
         """(rsi+1) mod 2**32 is mod4294967296(rsi) + 1, if that cannot reach 2**32; else it wraps."""
@@ -1371,7 +1450,8 @@ class DataTest(PairTest):
 @unittest.skipUnless(have('gcc'), 'needs gcc')
 class PtrTest(PairTest):
     """ptrs.s: pairs for pointers kept in memory, under the types of ptrs.json."""
-    NEVER_FAULT = {'bad_wipe_node': 'zeroing next makes it null: only a function relying on the field would suffer'}
+    NEVER_FAULT = {'bad_wipe_node': 'zeroing next makes it null: only a function relying on the field would suffer',
+                   'bad_vec_call': 'this callee leaves xmm0 alone: one that did not would spoil the pair'}
 
     def setUp(self):
         self.elf = build('ptrs', ['ptrs.s'], ['gcc'])
@@ -1380,7 +1460,7 @@ class PtrTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 21)
+        self.assertEqual(len(results), 38)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
@@ -1390,7 +1470,12 @@ class PtrTest(PairTest):
                            ('bad_link_part', 'part of a pointer field'), ('bad_link_type', 'not a pointer to node'),
                            ('bad_rows_skew', 'not a known pointer'), ('bad_pair_null', 'not a pointer to node'),
                            ('bad_wipe_node', 'pointer argument'), ('bad_pass_bytes', 'pointer argument'),
-                           ('bad_node_skew', 'not a known pointer'), ('bad_call_obj', 'may not be a pointer to pair')):
+                           ('bad_node_skew', 'not a known pointer'), ('bad_call_obj', 'may not be a pointer to pair'),
+                           ('bad_vec_rev', 'part of a pointer field'), ('bad_vec_half', 'not a pointer to node'),
+                           ('bad_vec_changed', 'part of a pointer field'), ('bad_vec_node', 'not a pointer to node'),
+                           ('bad_vec_null', 'not a pointer to node'), ('bad_vec_call', 'part of a pointer field'),
+                           ('bad_vec_align', 'part of a pointer field'), ('bad_vec_shufps', 'not a pointer to node'),
+                           ('bad_vec_mix', 'not a pointer to node')):
             self.assertIn(text, results[name], name)
 
     @unittest.skipUnless('clang-O2' in configs(), 'needs clang')
@@ -1752,6 +1837,98 @@ class AvxTest(PairTest):
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
+class MaskTest(PairTest):
+    """mask.s: pairs for masked moves whose mask is made of loop indices, lane by lane."""
+    NEVER_FAULT = {'bad_fill_ro': 'the test gives the function memory it can write',
+                   'bad_fill_ptr': 'numbers stored over pointers: only a function reading them back would suffer',
+                   'bad_loop_call': 'this callee leaves the vector registers alone: one that did not would spoil the mask'}
+
+    def setUp(self):
+        self.elf = build('mask', ['mask.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'mask.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 24)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertIsNotNone(why, '%s was accepted' % name)
+        for name, text in (('bad_tails', 'vpmaskmovq'), ('bad_shift_less', 'outside region'), ('bad_shift_zero', 'outside region'),
+                           ('bad_first_odd', 'outside region'), ('bad_first_zero', 'outside region'),
+                           ('bad_loop_bound', 'outside region'), ('bad_first_bound', 'outside region'), ('bad_first_opposite', 'outside region'),
+                           ('bad_first_signs', 'outside region'), ('bad_first_moved', 'outside region'),
+                           ('bad_loop_moved', 'outside region'), ('bad_loop_step', 'outside region'),
+                           ('bad_loop_call', 'outside region'), ('bad_fill_ro', 'read-only'),
+                           ('bad_fill_ptr', 'not a pointer to row'), ('bad_narrow_twice', 'outside region'),
+                           ('bad_narrow_wide', 'outside region')):
+            self.assertIn(text, results[name], name)
+
+    def lanes_of_a_loop_symbol(self):
+        """ok_tails: the bound of the inner, masked loop is n - 1 - i, set up in the outer loop, so the inner
+        loop's invariant states a lane through the outer loop's symbol. It is checked like any other."""
+        fn, contract = self.funcs['ok_tails'], self.contracts['ok_tails']
+        cert = certify_all(self.contracts, self.funcs, self.callees)['functions']['ok_tails']
+        verify_function(fn, contract, self.callees, cert)
+        said = [(k, r, n) for k, p in cert['points'].items() if isinstance(p, dict) for r, ls in p.get('lanes', {}).items()
+                for n, t in enumerate(ls) if t and isinstance(t[0], str) and 'v0' in t[0]]
+        self.assertTrue(said)
+        k, r, n = said[0]
+        expr, flipped = cert['points'][k]['lanes'][r][n]
+        for wrong, why in (([expr + '+1', flipped], 'a lane of ' + r), ([expr, not flipped], 'a lane of ' + r),
+                           ([expr.replace('v0', 'v3'), flipped], 'loop symbol without a definition'),
+                           ([expr.replace('v0', '2*v0'), flipped], 'a lane of ' + r)):
+            forged = copy.deepcopy(cert)
+            forged['points'][k]['lanes'][r][n] = wrong
+            with self.assertRaisesRegex(Reject, why, msg=str(wrong)):
+                verify_function(fn, contract, self.callees, forged)
+
+    def test_lanes_in_invariants_are_checked(self):
+        """The loop's invariant states what the vector registers set up before it hold, lane by lane.
+        Stating anything else there, or in any other shape, is refused."""
+        cert = certify_all(self.contracts, self.funcs, self.callees)['functions']['ok_loop']
+        fn, contract = self.funcs['ok_loop'], self.contracts['ok_loop']
+        verify_function(fn, contract, self.callees, cert)
+        stated = [(k, r) for k, p in cert['points'].items() for r in p.get('lanes', {})]
+        self.assertEqual(sorted({r for _, r in stated}), ['ymm0', 'ymm1', 'ymm2', 'ymm3'])
+        head = stated[0][0]
+        self.assertEqual(cert['points'][head]['lanes']['ymm2'], [['rsi-1', True]] * 4)
+        self.assertEqual(cert['points'][head]['lanes']['ymm0'], [[k, False] for k in range(4)])
+        for reg, lane, wrong in (('ymm2', 3, ['rsi', True]), ('ymm2', 0, ['rsi-1', False]), ('ymm0', 1, [0, False]),
+                                 ('ymm3', 2, [0, False]), ('ymm1', 0, [-1, False]), ('ymm0', 2, ['rsi', False])):
+            forged = copy.deepcopy(cert)
+            forged['points'][head]['lanes'][reg][lane] = wrong
+            with self.assertRaisesRegex(Reject, 'a lane of ' + reg, msg=str((reg, lane, wrong))):
+                verify_function(fn, contract, self.callees, forged)
+        forged = copy.deepcopy(cert)  # a register the code never set: nothing is known of it
+        forged['points'][head]['lanes']['ymm9'] = [[0, False]] * 4
+        with self.assertRaisesRegex(Reject, 'a lane of ymm9'):
+            verify_function(fn, contract, self.callees, forged)
+        for odd in ([['rsi-1', True]] * 3, [['rsi-1', 1]] * 4, [['rsi-1']] * 4, 'ymm2',
+                    [['rsi-1', True, 0]] * 4, {'0': ['rsi-1', True]}):
+            forged = copy.deepcopy(cert)
+            forged['points'][head]['lanes']['ymm2'] = odd
+            with self.assertRaisesRegex(Reject, 'bad vector lanes', msg=str(odd)):
+                verify_function(fn, contract, self.callees, forged)
+        for odd in ([['v0', False]] * 4, [['mod8(v0)', True]] * 4, [['rsi-v1', True]] * 4):  # (a loop symbol nothing defines)
+            forged = copy.deepcopy(cert)
+            forged['points'][head]['lanes']['ymm2'] = odd
+            with self.assertRaisesRegex(Reject, 'loop symbol without a definition', msg=str(odd)):
+                verify_function(fn, contract, self.callees, forged)
+        forged = copy.deepcopy(cert)
+        forged['points'][head]['lanes'] = {'xmm2': [None] * 4}
+        with self.assertRaises(Reject):
+            verify_function(fn, contract, self.callees, forged)
+        self.lanes_of_a_loop_symbol()
+        less = copy.deepcopy(cert)  # saying less is fine as long as the mask can still be worked out: here it cannot
+        del less['points'][head]['lanes']['ymm2']
+        with self.assertRaisesRegex(Reject, 'outside region'):
+            verify_function(fn, contract, self.callees, less)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
 class TableTest(PairTest):
     """jt.s: pairs for jumps through tables of relative offsets and of addresses (and bit tests)."""
     NEVER_FAULT = {'bad_writable_table': 'the table is as written; the point is that it might not have been',
@@ -1815,7 +1992,7 @@ class BitsTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 33)
+        self.assertEqual(len(results), 40)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
@@ -2112,7 +2289,9 @@ def mutate(cert, rnd):
             ['rdi', 0, '8*rsi-8', 8], ['stack', 0, 0, 0], [None, 'rsi', 'rsi', 0],
             'v0', 'v0+1', 'rsi-v0', '8*v0', [None, 'v0', 'v0', 0], [None, 0, 'v0', 1], {'v0': 'rax'}, {'v0': 'rcx'},
             ['rdi', 8], [None, 'rsi'], ['stack', -8], [None, 'v0'], ['nowhere', 0], [None], [None, 1, 2],
-            ['v0-rsi+1'], ['-v0'], 'mod8(v0)']
+            ['v0-rsi+1'], ['-v0'], 'mod8(v0)', False, ['rsi-1', True], [0, False], [[0, False], None, None, None],
+            [['rsi-1', True]] * 4, [['rsi-1', True], ['rsi', True], ['rsi-1', False], ['v0', True]],
+            {'ymm2': [['rsi-1', True]] * 4}, {'ymm0': [[0, False]] * 4, 'ymm16': [None] * 4}]
     for _ in range(rnd.randint(1, 3)):
         node, path = cert, []
         while isinstance(node, (dict, list)) and node and (not path or rnd.random() < 0.85):
@@ -2128,7 +2307,7 @@ def mutate(cert, rnd):
         elif op < 0.4 and isinstance(parent[key], int) and not isinstance(parent[key], bool):
             parent[key] += rnd.choice((-8, -4, -1, 1, 4, 8))
         elif op < 0.5 and isinstance(parent, dict):
-            parent[rnd.choice(['0', '5', '-8', 'rax', 'rsp', 'regs', 'env', 'stack', '99999', 'rsi%', 'rsi', '<=', 'mod8(rsi)', 'def', 'v0', 'v1'])] = rnd.choice(junk)
+            parent[rnd.choice(['0', '5', '-8', 'rax', 'rsp', 'regs', 'env', 'stack', '99999', 'rsi%', 'rsi', '<=', 'mod8(rsi)', 'def', 'v0', 'v1', 'lanes', 'ymm0', 'ymm2', 'ymm5'])] = rnd.choice(junk)
         elif op < 0.75 and isinstance(parent[key], str):  # a near miss: the same expression, slightly off
             parent[key] = rnd.choice((parent[key] + '+1', parent[key] + '-1', parent[key] + '+v0', parent[key] + '-8',
                                       '2*' + parent[key], parent[key].replace('v0', 'v1'),
@@ -2771,7 +2950,7 @@ class RustTest(unittest.TestCase):
         self.assertEqual(self.diff.verify(['_s', 'bad', 'good-gcc-O2', 'nest-clang-O2', 'fields-fp-gcc-O2']), 0)
 
     def test_same_verdicts_on_damaged_certificates(self):
-        self.assertEqual(self.diff.tamper(['extra_s', 'jt_s', 'fields_s', 'clamp_s', 'ptrs_s'], per_function=6), 0)
+        self.assertEqual(self.diff.tamper(['extra_s', 'jt_s', 'fields_s', 'clamp_s', 'ptrs_s', 'mask_s'], per_function=6), 0)
 
     def test_same_decoding_of_random_bytes(self):
         self.assertEqual(self.diff.fuzz(count=40000), 0)
@@ -2781,6 +2960,32 @@ class RustTest(unittest.TestCase):
 
     def test_same_reading_of_json(self):
         self.assertEqual(self.diff.json_fuzz(count=10000), 0)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class JobsTest(unittest.TestCase):
+    def test_certificates_do_not_depend_on_the_number_of_processes(self):
+        """Functions are analyzed one by one, in one process or shared out among several: the certificate
+        is the same, byte for byte, and so is what the command writes."""
+        for prog, spec in (('extra', 'extra.json'), ('mask', 'mask.json')):
+            contracts, funcs, callees = load(build(prog, [prog + '.s'], ['gcc']), spec)
+            alone = certify_all(contracts, funcs, callees)
+            self.assertEqual(json.dumps(alone), json.dumps(certify_all(contracts, funcs, callees, jobs=4)))
+            self.assertEqual(json.dumps(alone), json.dumps(certify_all(contracts, funcs, callees, jobs=1000)))
+        for tag in ('gcc-O3', 'clang-O2'):  # (compiled loops: some need the analyzer's second or third attempt)
+            if tag in configs():
+                contracts, funcs, callees = load(build('narrow-fp-' + tag, ['narrow.c'], configs()[tag], FP_BASE), 'narrow.json')
+                self.assertEqual(json.dumps(certify_all(contracts, funcs, callees)),
+                                 json.dumps(certify_all(contracts, funcs, callees, jobs=8)), tag)
+        elf = build('mask', ['mask.s'], ['gcc'])
+        outs = []
+        for jobs in ('1', '3'):
+            out = os.path.join(_dir.name, 'jobs-%s.json' % jobs)
+            subprocess.run([sys.executable, '-m', 'mcv', 'certify', elf, os.path.join(PROGRAMS, 'mask.json'), '-o', out,
+                            '-j', jobs], stdout=subprocess.DEVNULL, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            outs.append(open(out).read())
+        self.assertEqual(outs[0], outs[1])
+        self.assertIn('ok_loop', json.loads(outs[0])['functions'])
 
 
 if __name__ == '__main__':

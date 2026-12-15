@@ -87,7 +87,39 @@ pub struct State {
     pub table: Vec<(u8, Table)>,
     /// memory operand -> what was last read there
     pub mem: Vec<(Op, Val)>,
+    /// xmm register -> (low, high): the two 8-byte words of its low 16 bytes, as read from memory and
+    /// moved around since. Kept only from one vector move or shuffle to the next.
+    pub vec: Vec<(u8, (Val, Val))>,
+    /// vector register -> four lanes: what each of its four 64-bit words holds, if known. This is what a
+    /// mask is made of, and what a masked move is checked by. Lanes that are expressions may be stated by
+    /// an invariant; the others last as long as the registers they speak of.
+    pub lanes: Vec<(u8, Lanes)>,
 }
+
+/// One side of a comparison of lanes: an expression, or what a general register holds now plus a number.
+#[derive(Clone, PartialEq)]
+pub enum Term {
+    E(Aff),
+    R(u8, Int),
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Lane {
+    /// the expression, with its sign bit flipped if the flag is set
+    E(Aff, bool),
+    /// what that general register holds now, plus a number, likewise
+    R(u8, Int, bool),
+    /// all ones if x > y (if not `greater`: x <= y), else zero, compared as unsigned if so
+    C { x: Term, y: Term, greater: bool, unsigned: bool },
+    /// two halves, each all ones or zero as the lane low or high says: four such lanes packed
+    P(Box<Lane>, Box<Lane>),
+}
+pub type Lanes = [Option<Lane>; 4];
+const NO_LANES: Lanes = [None, None, None, None];
+pub const YMM: [&str; 16] = [
+    "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12",
+    "ymm13", "ymm14", "ymm15",
+];
 
 fn get<'a, K: PartialEq, V>(v: &'a [(K, V)], k: &K) -> Option<&'a V> {
     v.iter().find(|e| e.0 == *k).map(|e| &e.1)
@@ -105,7 +137,7 @@ fn del<K: PartialEq, V>(v: &mut Vec<(K, V)>, k: &K) {
 
 impl State {
     pub fn new(regs: Vec<Val>, stack: Vec<(Int, (u8, Val))>, env: Env) -> State {
-        State { regs, stack, env, flags: None, bools: vec![], copies: vec![], quot: vec![], table: vec![], mem: vec![] }
+        State { regs, stack, env, flags: None, bools: vec![], copies: vec![], quot: vec![], table: vec![], mem: vec![], vec: vec![], lanes: vec![] }
     }
 }
 
@@ -418,7 +450,19 @@ pub fn entails(s: &State, i: &State, defs: &[(Sym, u8)]) -> Option<String> {
             i.stack.iter().map(|(off, (size, v))| (*off, (*size, val_subst(v, &sub)))).collect(),
             Rc::new(env),
         );
-        o2.bools = i.bools.clone(); // (the condition bytes it states are checked below, like the rest)
+        o2.bools = i.bools.clone(); // (the condition bytes and lanes it states are checked below, like the rest)
+        // (each lane with the symbols replaced likewise)
+        o2.lanes = i
+            .lanes
+            .iter()
+            .map(|(r, ls)| {
+                let one = |t: &Option<Lane>| match t {
+                    Some(Lane::E(e, b)) => Some(Lane::E(e.subst(&sub), *b)),
+                    other => other.clone(),
+                };
+                (*r, [one(&ls[0]), one(&ls[1]), one(&ls[2]), one(&ls[3])])
+            })
+            .collect();
         owned = o2;
         i = &owned;
     }
@@ -475,6 +519,22 @@ pub fn entails(s: &State, i: &State, defs: &[(Sym, u8)]) -> Option<String> {
             return Some(format!("the condition byte in {}", REGS[*r as usize]));
         }
     }
+    // each lane stated must be what s has there: the same expression, flipped or not
+    for (r, ls) in &i.lanes {
+        let have = get(&s.lanes, r).unwrap_or(&NO_LANES);
+        for (want, got) in ls.iter().zip(have.iter()) {
+            let ok = match (want, got) {
+                (None, _) => true,
+                (Some(Lane::E(w, wb)), Some(Lane::E(g, gb))) => {
+                    gb == wb && (g == w || leq(g, w, &s.env) && leq(w, g, &s.env))
+                }
+                _ => false,
+            };
+            if !ok {
+                return Some(format!("a lane of {}", YMM[*r as usize]));
+            }
+        }
+    }
     None
 }
 
@@ -518,6 +578,26 @@ pub fn fit(v: &Val, size: u8, env: &EnvData) -> Val {
         }
         if g > 1 {
             return Val { reg: None, iv: iv(Some(Aff::num(0)), Some(Aff::num(m - 1)), g, an) };
+        }
+    } else if let (0, Some(lo), Some(b)) = (v.iv.st, v.iv.lo.as_ref(), base_sym(v.reg)) {
+        // An address, exactly: as a number it is where its region starts plus the offset. Its low bytes
+        // are a number in range where that start cancels, against the low half of a count less an
+        // address: a remainder modulo a multiple of m that speaks of the start is, modulo m, what it
+        // was taken of.
+        let mut e = Aff::of(lo.c, vec![(b, 1)]);
+        for (x, c) in &lo.t {
+            match derived(*x) {
+                Some(d) if d.1 % m == 0 && d.0.t.iter().any(|(y, _)| *y == b) => e = e.add(&d.0.scale(*c)),
+                _ => e = e.add(&Aff::var(*x, *c)),
+            }
+        }
+        let k = e.t.iter().find(|(x, _)| *x == b).map_or(0, |t| t.1);
+        if k % m == 0 {
+            // (a multiple of m times the start is nothing, modulo m)
+            let e = e.sub(&Aff::var(b, k));
+            if within(&exact(e.clone()), 0, m - 1, env) {
+                return num(e);
+            }
         }
     }
     Val { reg: None, iv: rng(0, m - 1) }
@@ -611,6 +691,7 @@ fn set_reg(st: &mut State, cx: &Ctx, r: u8, v: Val) -> Res<()> {
     }
     st.regs[r as usize] = v;
     forget_mem(st, Some(r));
+    forget_lanes(st, r);
     del(&mut st.bools, &r);
     del(&mut st.copies, &r);
     del(&mut st.quot, &r);
@@ -633,6 +714,28 @@ fn uses(op: &Op, r: u8) -> bool {
 
 /// Memory may have changed (r None), or register r, which operands may use, has: what was read
 /// through such operands is no longer known, and flags no longer speak of them.
+/// Does lane t speak of general register r?
+fn lane_uses(t: &Lane, r: u8) -> bool {
+    let term = |x: &Term| matches!(x, Term::R(i, _) if *i == r);
+    match t {
+        Lane::E(..) => false,
+        Lane::R(i, ..) => *i == r,
+        Lane::C { x, y, .. } => term(x) || term(y),
+        Lane::P(a, b) => lane_uses(a, r) || lane_uses(b, r),
+    }
+}
+
+/// General register r has changed: the lanes that speak of it are no longer known.
+fn forget_lanes(st: &mut State, r: u8) {
+    for (_, ls) in st.lanes.iter_mut() {
+        for t in ls.iter_mut() {
+            if matches!(t, Some(x) if lane_uses(x, r)) {
+                *t = None;
+            }
+        }
+    }
+}
+
 fn forget_mem(st: &mut State, r: Option<u8>) {
     st.mem.retain(|e| !(r.is_none() || uses(&e.0, r.unwrap())));
     let gone = |x: &Loc| matches!(x, Loc::Mem(o) if r.is_none() || uses(o, r.unwrap()));
@@ -1016,7 +1119,10 @@ fn narrow(v: &Val, w: u8, env: &EnvData) -> (Val, bool) {
             !u.iv.lo.as_ref().unwrap().t.iter().any(|(s, _)| env.range(*s).is_some()),
         )
     };
-    if key(&z) <= key(&x) {
+    // (z lies in unsigned range, if by the path's facts and not its ranges: no wider than that)
+    let mut kz = key(&z);
+    kz.0 = kz.0.min((1 << (8 * w as u32)) - 1);
+    if kz <= key(&x) {
         return (z, unsigned_ok(v, w, env));
     }
     (x, false)
@@ -1090,11 +1196,12 @@ fn and_symbolic(v: &Val, mask: &Val, w: u8, env: &EnvData) -> Option<Val> {
     let e = e.unwrap();
     for (m, low) in [(mk + 1, true), (full - wide, false)] {
         if 2 <= m && m <= 1 << 32 && m & (m - 1) == 0 {
-            let name = dsym(e, m); // e mod m: the low bits of the machine word
-            if name.chars().count() > MAX_NAME {
-                return None;
-            }
-            let rem = Aff::var(sym(&name), 1);
+            // e mod m: the low bits of the machine word (under its canonical name)
+            let rem = match low_bits(e, m) {
+                Low::Int(c) => Aff::num(c),
+                Low::Name(n) => Aff::var(n, 1),
+                Low::TooLong => return None,
+            };
             if low {
                 return Some(num(rem));
             }
@@ -1118,11 +1225,11 @@ fn bit_test(v: &Val, mask: &Val, w: u8) -> Option<Par> {
     if !(0 < mk && mk < 256) {
         return None;
     }
-    let name = dsym(e, m);
-    if name.chars().count() > MAX_NAME {
-        return None;
+    // (the canonical name of e mod m)
+    match low_bits(e, m) {
+        Low::Name(name) => Some(Par::Bits(name, mk, e.clone())),
+        _ => None,
     }
-    Some(Par::Bits(sym(&name), mk, e.clone()))
 }
 
 /// Assume (e & mask == 0) == zero, where the item describes e mod m. Returns env or None.
@@ -1748,6 +1855,7 @@ fn do_call(ins: &Insn, st: &mut State, cx: &Ctx, callee: Option<Rc<Contract>>) -
     }
     st.flags = None;
     st.bools.clear();
+    st.lanes.clear(); // (the vector registers are the callee's to use)
     Ok(())
 }
 
@@ -1842,6 +1950,11 @@ fn rb(o: &Op) -> Option<u8> {
 pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
     let (m, ops, w) = (ins.mnem, &ins.ops, ins.w);
     let env = st.env.clone();
+    // (what the vector registers hold is known only across vector moves)
+    let vec = std::mem::take(&mut st.vec);
+    if !is_sse(m) && !KEEPS_LANES.contains(&m) {
+        st.lanes.clear();
+    }
     match m {
         "nop" | "endbr64" => return Ok(vec![(None, st)]),
         "jmp" => {
@@ -2003,6 +2116,7 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
         "add" | "or" | "adc" | "sbb" | "and" | "sub" | "xor" | "inc" | "dec" | "neg" => {
             let a = read(&mut st, cx, &ops[0])?;
             let mut par: Vec<Par> = Vec::new();
+            let mut quot = None;
             let mut r;
             if m == "inc" || m == "dec" {
                 r = vadd(&a, &vconst(if m == "inc" { 1 } else { -1 }));
@@ -2013,6 +2127,16 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
                 r = alu(m, &a, &b, w, ops[0] == ops[1] && ops[0].is_reg(), &env);
                 if m == "and" && ops[0] != ops[1] {
                     par = bit_flags(&a, &b, w);
+                }
+                if let (true, Op::R { i, .. }, Some(c)) = (m == "and" && w >= 4, ops[0], const_of(&b)) {
+                    if unsigned_ok(&a, w, &env) {
+                        let mask = c.rem_euclid(1 << (8 * w as u32));
+                        if mask & (mask + 1) == 0 && amax(a.iv.hi.as_ref().unwrap(), &env) <= mask {
+                            // low bits kept, and a has no others: nothing changes, nor what it is a quotient of
+                            r = a.clone();
+                            quot = get(&st.quot, &i).cloned().map(|q| (i, q));
+                        }
+                    }
                 }
                 if m == "sub" {
                     par = vec![Par::Sub(narrow(&a, w, &env).0, narrow(&b, w, &env).0)];
@@ -2040,6 +2164,9 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
                 None
             };
             write(&mut st, cx, &ops[0], &r, w)?;
+            if let Some((i, q)) = quot {
+                set(&mut st.quot, i, q);
+            }
             if let Some((dst_entry, src_val)) = before {
  if let Some(s) = rb(&ops[1]) {
                 let src_entry = get(&st.table, &s).cloned();
@@ -2437,7 +2564,7 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
             }
             st.flags = None;
         }
-        _ if is_sse(m) => return sse_step(ins, st, cx),
+        _ if is_sse(m) => return sse_step(ins, st, cx, vec),
         _ if is_x87(m) => return x87_step(ins, st, cx),
         _ => return Err(format!("instruction not allowed by the policy: {}", m)),
     }
@@ -2474,16 +2601,432 @@ fn x87_step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
 /// An SSE instruction. XMM registers are not tracked: what is checked is the memory it reads or
 /// writes, at the size it does; a general register it writes becomes unknown (or the range of a
 /// sign mask); a floating-point comparison leaves flags that are not modelled.
-fn sse_step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
+/// Instructions on general registers and memory that cannot touch a vector register (those that write a
+/// general register go through set_reg, which drops the lanes that speak of it).
+const KEEPS_LANES: [&str; 28] = [
+    "nop", "endbr64", "jmp", "jcc", "mov", "lea", "add", "sub", "cmp", "test", "inc", "dec", "and", "or", "xor",
+    "neg", "not", "shl", "shr", "sar", "movzx", "movsx", "movsxd", "imul", "set", "cmov", "push", "pop",
+];
+const SIGN: Int = -(1 << 63);
+
+fn lane0() -> Option<Lane> {
+    Some(Lane::E(Aff::num(0), false))
+}
+
+/// The number a lane holds, as a signed 64-bit one, if that is what is known of it.
+fn lane_const(t: &Option<Lane>) -> Option<Int> {
+    match t {
+        Some(Lane::E(a, false)) if a.t.is_empty() => Some(a.c),
+        _ => None,
+    }
+}
+
+fn signed64(c: Int) -> Int {
+    (c + (1 << 63)).rem_euclid(1 << 64) - (1 << 63)
+}
+
+fn lane_xor(p: &Option<Lane>, q: &Option<Lane>) -> Option<Lane> {
+    let (cp, cq) = (lane_const(p), lane_const(q));
+    if let (Some(a), Some(b)) = (cp, cq) {
+        return Some(Lane::E(Aff::num(signed64(a ^ b)), false));
+    }
+    for (x, c) in [(p, cq), (q, cp)] {
+        match (x, c) {
+            // the sign bit flipped: what turns a signed comparison into an unsigned one
+            (Some(Lane::E(a, b)), Some(SIGN)) => return Some(Lane::E(a.clone(), !b)),
+            (Some(Lane::R(i, k, b)), Some(SIGN)) => return Some(Lane::R(*i, *k, !b)),
+            // every bit flipped: the comparison's opposite
+            (Some(Lane::C { x, y, greater, unsigned }), Some(-1)) => {
+                return Some(Lane::C { x: x.clone(), y: y.clone(), greater: !greater, unsigned: *unsigned })
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// p | q where one is a small number and the other has those bits clear: their sum.
+fn lane_or(st: &State, p: &Option<Lane>, q: &Option<Lane>) -> Option<Lane> {
+    for (x, c) in [(p, lane_const(q)), (q, lane_const(p))] {
+        if let (Some(Lane::E(a, false)), Some(SIGN)) = (x, c) {
+            if leq(&Aff::num(0), a, &st.env) {
+                // (the sign bit set in a number that is not negative: flipped)
+                return Some(Lane::E(a.clone(), true));
+            }
+        }
+        let c = match c {
+            Some(c) if (0..256).contains(&c) => c,
+            _ => continue,
+        };
+        let k: Int = 1 << bit_length(c);
+        match x {
+            Some(Lane::E(_, false)) | Some(Lane::R(_, _, false)) if c == 0 => return x.clone(),
+            Some(Lane::E(a, false)) => {
+                if divisible(a, k, &st.env) {
+                    return Some(Lane::E(a.add(&Aff::num(c)), false));
+                }
+            }
+            Some(Lane::R(i, off, false)) => {
+                let v = &st.regs[*i as usize];
+                if v.reg.is_none() && v.iv.lo.is_some() {
+                    let o = Aff::num(*off);
+                    let fits = v.iv.st == 0 && divisible(&v.iv.lo.as_ref().unwrap().add(&o), k, &st.env)
+                        || v.iv.st > 1 && v.iv.st % k == 0 && divisible(&v.iv.an.as_ref().unwrap().add(&o), k, &st.env);
+                    if fits {
+                        return Some(Lane::R(*i, off + c, false));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The four lanes of the vector register ins writes, where it is one of the few instructions followed
+/// (the ones a compiler makes a mask of loop indices with); None otherwise.
+fn lane_result(ins: &Insn, st: &State, cx: &Ctx) -> Res<Option<Lanes>> {
+    let (m, ops) = (ins.mnem, &ins.ops);
+    let get = |o: &Op| -> Lanes {
+        match o {
+            Op::X(i) | Op::Y(i) => get(&st.lanes, i).cloned().unwrap_or(NO_LANES),
+            _ => NO_LANES,
+        }
+    };
+    let zip = |f: &dyn Fn(&Option<Lane>, &Option<Lane>) -> Option<Lane>, a: &Lanes, b: &Lanes| -> Lanes {
+        [f(&a[0], &b[0]), f(&a[1], &b[1]), f(&a[2], &b[2]), f(&a[3], &b[3])]
+    };
+    Ok(match (m, &ops[..]) {
+        ("vmovq", [Op::X(_), Op::R { i, s: 8 }]) if *i != RSP => {
+            // (the upper lanes are cleared)
+            let v = &st.regs[*i as usize];
+            let first = if v.reg.is_none() && v.iv.st == 0 && v.iv.lo.is_some() {
+                Lane::E(v.iv.lo.clone().unwrap(), false)
+            } else {
+                Lane::R(*i, 0, false)
+            };
+            Some([Some(first), lane0(), lane0(), lane0()])
+        }
+        ("vpbroadcastq", [Op::Y(_), src @ Op::X(_)]) => {
+            let t = get(src)[0].clone();
+            Some([t.clone(), t.clone(), t.clone(), t])
+        }
+        ("vpbroadcastq", [Op::Y(_), src @ Op::M { size, .. }]) | ("vpmovsxbq", [Op::Y(_), src @ Op::M { size, .. }]) => {
+            // (known if it is read-only data)
+            match const_of(&load(st, cx, &ea(st, src, cx), *size as Int)?) {
+                None => None,
+                Some(c) if m == "vpbroadcastq" => {
+                    let t = Some(Lane::E(Aff::num(signed64(c)), false));
+                    Some([t.clone(), t.clone(), t.clone(), t])
+                }
+                Some(c) => {
+                    let w = c.rem_euclid(1 << 32);
+                    let byte = |k: u32| Some(Lane::E(Aff::num((((w >> (8 * k)) & 255) ^ 128) - 128), false));
+                    Some([byte(0), byte(1), byte(2), byte(3)])
+                }
+            }
+        }
+        ("vpxor", [Op::Y(_), a @ Op::Y(_), b @ Op::Y(_)]) | ("vpxor", [Op::X(_), a @ Op::X(_), b @ Op::X(_)])
+            if a == b =>
+        {
+            Some([lane0(), lane0(), lane0(), lane0()])
+        }
+        ("vpcmpeqd", [Op::Y(_), a @ Op::Y(_), b @ Op::Y(_)]) if a == b => {
+            let t = Some(Lane::E(Aff::num(-1), false));
+            Some([t.clone(), t.clone(), t.clone(), t])
+        }
+        ("vpxor", [Op::Y(_), a @ Op::Y(_), b @ Op::Y(_)]) => Some(zip(&lane_xor, &get(a), &get(b))),
+        ("vpor", [Op::Y(_), a @ Op::Y(_), b @ Op::Y(_)]) => Some(zip(&|p, q| lane_or(st, p, q), &get(a), &get(b))),
+        ("vpcmpgtq", [Op::Y(_), a @ Op::Y(_), b @ Op::Y(_)]) => {
+            let side = |t: &Option<Lane>| match t {
+                Some(Lane::E(a, b)) => Some((Term::E(a.clone()), *b)),
+                Some(Lane::R(i, k, b)) => Some((Term::R(*i, *k), *b)),
+                _ => None,
+            };
+            // (a number is itself with the sign bit flipped, flipped)
+            let flipped = |t: &Option<Lane>| lane_const(t).map(|c| (Term::E(Aff::num(signed64(c ^ SIGN))), true));
+            Some(zip(
+                &|p, q| match (side(p), side(q)) {
+                    (Some((x, bx)), Some((y, by))) if bx == by => Some(Lane::C { x, y, greater: true, unsigned: bx }),
+                    (Some(_), Some((y, true))) if flipped(p).is_some() => {
+                        Some(Lane::C { x: flipped(p).unwrap().0, y, greater: true, unsigned: true })
+                    }
+                    (Some((x, true)), Some(_)) if flipped(q).is_some() => {
+                        Some(Lane::C { x, y: flipped(q).unwrap().0, greater: true, unsigned: true })
+                    }
+                    _ => None,
+                },
+                &get(a),
+                &get(b),
+            ))
+        }
+        ("vmovdqa" | "vmovdqu", [Op::Y(_), src @ Op::Y(_)]) => Some(get(src)),
+        ("vpsrlq", [Op::Y(_), src @ Op::Y(_), Op::I(imm)]) => {
+            // a number that is not negative, less its remainder, divided
+            let k = *imm & 0xFF;
+            let shifted = |t: &Option<Lane>| -> Option<Lane> {
+                let a = match t {
+                    Some(Lane::E(a, false)) if 0 < k && k < 64 && leq(&Aff::num(0), a, &st.env) => a,
+                    _ => return None,
+                };
+                let d = residue(a, 1 << k, &st.env)?;
+                let e = a.addc(-d);
+                if !e.divisible(1 << k) {
+                    return None;
+                }
+                let t = e.t.iter().map(|(x, q)| (*x, fdiv(*q, 1 << k))).collect();
+                Some(Lane::E(Aff { c: fdiv(e.c, 1 << k), t }, false))
+            };
+            let s = get(src);
+            Some([shifted(&s[0]), shifted(&s[1]), shifted(&s[2]), shifted(&s[3])])
+        }
+        ("vextracti128", [Op::X(_), src @ Op::Y(_), Op::I(imm)]) => {
+            // one half, the upper lanes cleared
+            let s = get(src);
+            let k = 2 * (*imm & 1) as usize;
+            Some([s[k].clone(), s[k + 1].clone(), lane0(), lane0()])
+        }
+        ("vpackssdw", [Op::X(_), a @ Op::X(_), b @ Op::X(_)]) => {
+            // Four lanes that are each all ones or zero, as eight halves, each narrowed to 16 bits: all ones
+            // stay so and zero stays zero, so the four 32-bit words of the result are those four lanes.
+            let (a, b) = (get(a), get(b));
+            let four = [&a[0], &a[1], &b[0], &b[1]];
+            let mask = |t: &Option<Lane>| matches!(t, Some(Lane::C { .. })) || matches!(lane_const(t), Some(0 | -1));
+            if four.iter().all(|t| mask(t)) {
+                let pair = |x: &Option<Lane>, y: &Option<Lane>| {
+                    Some(Lane::P(Box::new(x.clone().unwrap()), Box::new(y.clone().unwrap())))
+                };
+                Some([pair(four[0], four[1]), pair(four[2], four[3]), lane0(), lane0()])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })
+}
+
+enum Assumed {
+    Never,
+    Same,
+    New(Box<State>),
+}
+
+/// The state in which the mask lane t has its top bit set, for what that tells: Never if it cannot be set,
+/// Same if nothing is learnt.
+fn lane_assume(st: &State, t: &Option<Lane>) -> Assumed {
+    if let Some(c) = lane_const(t) {
+        return if c < 0 { Assumed::Same } else { Assumed::Never };
+    }
+    let (x, y, unsigned) = match t {
+        Some(Lane::C { x, y, greater: false, unsigned }) => (x, y, *unsigned), // x <= y
+        _ => return Assumed::Same,
+    };
+    if unsigned {
+        // x <= y as unsigned numbers is x <= y, and 0 <= x, if y is not negative
+        let low = match y {
+            Term::E(e) => Some(e.clone()),
+            Term::R(i, c) => {
+                let v = &st.regs[*i as usize];
+                if v.reg.is_none() { v.iv.lo.as_ref().map(|lo| lo.add(&Aff::num(*c))) } else { None }
+            }
+        };
+        match low {
+            Some(low) if leq(&Aff::num(0), &low, &st.env) => {}
+            _ => return Assumed::Same,
+        }
+    }
+    let y = match y {
+        Term::E(e) => e,
+        _ => return Assumed::Same,
+    };
+    match x {
+        Term::E(x) => {
+            let mut env = constrain_le0(&x.sub(y), &st.env);
+            if let (Some(e), true) = (&env, unsigned) {
+                env = constrain_le0(&x.neg(), e);
+            }
+            match env {
+                None => Assumed::Never,
+                Some(env) => {
+                    let mut new = st.clone();
+                    new.env = env;
+                    Assumed::New(Box::new(new))
+                }
+            }
+        }
+        Term::R(r, c) => {
+            let v = &st.regs[*r as usize];
+            if v.reg.is_some() || v.iv.lo.is_none() {
+                return Assumed::Same;
+            }
+            let mut i = with_hi(&v.iv, tighter_hi(&v.iv.hi, &Some(y.add(&Aff::num(-*c))), &st.env));
+            if unsigned {
+                i = with_lo(&i, tighter_lo(&i.lo, &Some(Aff::num(-*c)), &st.env));
+            }
+            let mut new = st.clone();
+            new.regs[*r as usize] = Val { reg: None, iv: i };
+            Assumed::New(Box::new(new))
+        }
+    }
+}
+
+/// vpmaskmovq, vmaskmovpd, vpmaskmovd, vmaskmovps: each element (of 8 bytes, or of 4) is read or written
+/// only if the top bit of its lane of the mask is set. Where the lanes are known, each element is checked
+/// under what its lane says, and one whose lane cannot be set not at all. Returns false if this does not
+/// apply: the whole operand is then checked as for any other instruction.
+fn masked_move(ins: &Insn, st: &mut State, cx: &Ctx) -> Res<bool> {
+    let ops = &ins.ops;
+    let to_mem = matches!(ops[0], Op::M { .. });
+    let mem = if to_mem { ops[0] } else { ops[2] };
+    let bytes = match mem {
+        Op::M { size, .. } => size as usize,
+        _ => return Ok(false),
+    };
+    let all = match ops[1] {
+        Op::X(i) | Op::Y(i) => get(&st.lanes, &i).cloned().unwrap_or(NO_LANES),
+        _ => NO_LANES,
+    };
+    let mut lanes: Vec<Option<Lane>> = all[..(bytes / 8).min(4)].to_vec();
+    let mut size: Int = 8;
+    if ins.mnem == "vpmaskmovd" || ins.mnem == "vmaskmovps" {
+        // two elements to a lane
+        size = 4;
+        lanes = lanes
+            .iter()
+            .flat_map(|t| match t {
+                Some(Lane::P(a, b)) => [Some((**a).clone()), Some((**b).clone())],
+                _ => [None, None],
+            })
+            .collect();
+    }
+    let base = ea(st, &mem, cx).reg;
+    if lanes.iter().all(|t| t.is_none()) || base.is_none() || base == Some(stack()) {
+        return Ok(false);
+    }
+    for (k, t) in lanes.iter().enumerate() {
+        // (what the access does to the state is taken below, once, for all lanes)
+        let mut when = match lane_assume(st, t) {
+            Assumed::Never => continue,
+            Assumed::Same => st.clone(),
+            Assumed::New(s) => *s,
+        };
+        let a = vadd(&ea(&when, &mem, cx), &vconst(size * k as Int));
+        if to_mem {
+            store(&mut when, cx, &a, size, &top())?;
+        } else {
+            load(&when, cx, &a, size)?;
+        }
+    }
+    if to_mem {
+        forget_mem(st, None);
+    }
+    Ok(true)
+}
+
+const VEC_MOVES: [&str; 6] = ["movdqu", "movdqa", "movups", "movaps", "movupd", "movapd"];
+const VEC_SHUFFLES: [&str; 6] = ["pshufd", "permilps", "permilpd", "shufps", "shufpd", "palignr"];
+type Words = (Val, Val);
+
+/// The two 8-byte words of the 16 bytes of operand o (an xmm register or memory), as far as known.
+fn lanes(st: &State, cx: &Ctx, o: &Op, vec: &[(u8, Words)]) -> Res<Words> {
+    match o {
+        Op::M { .. } => {
+            let a = ea(st, o, cx);
+            Ok((load(st, cx, &a, 8)?, load(st, cx, &vadd(&a, &vconst(8)), 8)?))
+        }
+        Op::X(i) => Ok(get(vec, i).cloned().unwrap_or((top(), top()))),
+        _ => Ok((top(), top())),
+    }
+}
+
+/// The words of the result of shuffle b (its name without the v) with immediate imm on first source p
+/// and second source q: a word of the result is known where the shuffle takes one whole word of a source.
+fn shuffle(b: &str, imm: i64, p: &Words, q: &Words) -> Words {
+    // two dwords: one word, or not
+    let half = |src: &Words, n: i64| match n {
+        0b0100 => src.0.clone(),
+        0b1110 => src.1.clone(),
+        _ => top(),
+    };
+    let word = |src: &Words, n: i64| if n == 0 { src.0.clone() } else { src.1.clone() };
+    match b {
+        "pshufd" | "permilps" => (half(p, imm & 15), half(p, imm >> 4)),
+        "shufps" => (half(p, imm & 15), half(q, imm >> 4)),
+        "permilpd" => (word(p, imm & 1), word(p, imm >> 1 & 1)),
+        "shufpd" => (word(p, imm & 1), word(q, imm >> 1 & 1)),
+        // palignr: first:second shifted right by imm bytes
+        _ if imm == 8 => (q.1.clone(), p.0.clone()),
+        _ => (top(), top()),
+    }
+}
+
+fn sse_step(ins: &Insn, mut st: State, cx: &Ctx, mut vec: Vec<(u8, Words)>) -> Res<Succ> {
     let (m, ops) = (ins.mnem, &ins.ops);
     if ops.is_empty() {
+        st.lanes.clear();
         return Ok(vec![(None, st)]); // vzeroupper, vzeroall
     }
     let compare = COMPARES.contains(&m);
     let dst = ops[0];
+    if matches!(m, "vpmaskmovq" | "vmaskmovpd" | "vpmaskmovd" | "vmaskmovps") && masked_move(ins, &mut st, cx)? {
+        if let Op::X(i) | Op::Y(i) = dst {
+            del(&mut st.lanes, &i);
+        }
+        return Ok(vec![(None, st)]);
+    }
+    let found = lane_result(ins, &st, cx)?;
+    if let Op::X(i) | Op::Y(i) = dst {
+        // (whatever it writes there: the lanes found above, or nothing known)
+        del(&mut st.lanes, &i);
+        if let Some(ls) = found {
+            if ls.iter().any(|t| t.is_some()) {
+                set(&mut st.lanes, i, ls);
+            }
+        }
+    }
+    if m.ends_with("strm") {
+        del(&mut st.lanes, &0); // pcmpestrm, pcmpistrm: the mask goes to xmm0
+    }
     for o in if compare { &ops[..] } else { &ops[1..] } {
         if let Op::M { size, .. } = o {
             load(&st, cx, &ea(&st, o, cx), *size as Int)?;
+        }
+    }
+    let b = m.strip_prefix('v').unwrap_or(m);
+    // 16 bytes, of xmm registers or memory
+    if ops.iter().all(|o| matches!(o, Op::X(_) | Op::I(_) | Op::M { size: 16, .. })) {
+        if VEC_MOVES.contains(&b) && ops.len() == 2 {
+            let words = lanes(&st, cx, &ops[1], &vec)?;
+            match dst {
+                Op::M { .. } => {
+                    // what is stored is those two words
+                    let a = ea(&st, &dst, cx);
+                    if !(is_top(&words.0) && is_top(&words.1)) {
+                        store(&mut st, cx, &a, 8, &words.0)?;
+                        store(&mut st, cx, &vadd(&a, &vconst(8)), 8, &words.1)?;
+                        st.vec = vec;
+                        return Ok(vec![(None, st)]);
+                    }
+                }
+                Op::X(i) => {
+                    set(&mut vec, i, words);
+                    st.vec = vec;
+                    return Ok(vec![(None, st)]);
+                }
+                _ => {}
+            }
+        } else if let (true, Op::X(i), Some(Op::I(imm)), 3 | 4) =
+            (VEC_SHUFFLES.contains(&b), dst, ops.last(), ops.len())
+        {
+            // (with two operands and the immediate, the destination is also the first source, except
+            // where there is only one source)
+            let one = matches!(b, "pshufd" | "permilps" | "permilpd");
+            let first = if ops.len() == 4 || one { ops[1] } else { dst };
+            let p = lanes(&st, cx, &first, &vec)?;
+            let q = lanes(&st, cx, &ops[ops.len() - 2], &vec)?;
+            set(&mut vec, i, shuffle(b, *imm & 0xFF, &p, &q));
+            st.vec = vec;
+            return Ok(vec![(None, st)]);
         }
     }
     if compare {

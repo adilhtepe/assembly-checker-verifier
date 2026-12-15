@@ -17,7 +17,7 @@ instruction executed in between passed the policy checks in semantics.step.
 A wrong or malicious certificate can only cause rejection.
 """
 from .domain import val_from_json, parse_aff, FULL, TOP, ZERO, Symbols, MAX_FACTS, LOOP_SYMS, loop_syms
-from .semantics import State, Ctx, Violation, initial_state, entails, step, STACK
+from .semantics import State, Ctx, Violation, initial_state, entails, step, STACK, YMM
 from .x86 import REGS, CC, decode, Unsupported, fmt
 
 
@@ -87,15 +87,26 @@ def state_from_json(j, cx):
             raise ValueError('bad condition byte')
         t = REGS.index(b[1])
         bools[REGS.index(name)] = (CC.index(b[0]), (b[2], t, regs[t], None, ZERO, 'cmp', None))
+    lanes = {}  # vector register -> four lanes, each null or [expression, is its sign bit flipped]
+    for name, ls in j.get('lanes', {}).items():
+        if name not in YMM or not isinstance(ls, list) or len(ls) != 4:
+            raise ValueError('bad vector lanes')
+        out = []
+        for t in ls:
+            if t is not None and not (isinstance(t, list) and len(t) == 2 and type(t[1]) is bool):
+                raise ValueError('bad vector lanes')
+            out.append(None if t is None else ('e', parse_aff(t[0], SYMS), t[1]))
+        lanes[YMM.index(name)] = tuple(out)
     defs = j.get('def', {})  # loop symbol -> the register that defines it
     if not isinstance(defs, dict) or any(v not in LOOP_SYMS or r not in REGS for v, r in defs.items()):
         raise ValueError('bad definition')
     used = {x for v in regs + [v for _, v in stack.values()] for e in (v.iv.lo, v.iv.hi, v.iv.an) if e is not None
             for x, _ in e.t}
     used |= set(env) | {x for f in env.get('<=', ()) for x, _ in f.t}
+    used |= {x for ls in lanes.values() for t in ls if t is not None for x, _ in t[1].t}  # (a lane may speak of them too)
     if not {y for x in used if x != '<=' and not x.endswith('%') for y in loop_syms(x)} <= set(defs):
         raise ValueError('loop symbol without a definition')
-    return State(regs, stack, env, bools=bools), {v: REGS.index(r) for v, r in defs.items()}
+    return State(regs, stack, env, bools=bools, lanes=lanes), {v: REGS.index(r) for v, r in defs.items()}
 
 
 def verify_function(fn, contract, callees, cert):

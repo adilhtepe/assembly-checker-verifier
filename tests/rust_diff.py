@@ -22,7 +22,7 @@ from mcv.x86 import decode, fmt, Unsupported  # noqa: E402
 
 RUST = os.environ.get('MCV_RUST') or os.path.join(os.path.dirname(HERE), 'rust', 'target', 'release', 'mcv-verify')
 C = ['good', 'nest', 'narrow', 'globals', 'rel', 'heap', 'fnptr', 'switch', 'fields', 'cold', 'clamp']
-S = ['bad', 'hist', 'half', 'data', 'ptrs', 'calls', 'vec', 'jt', 'extra', 'fields', 'cold', 'clamp', 'reload', 'bits', 'str', 'avx', 'bmi', 'x87']
+S = ['bad', 'hist', 'half', 'data', 'ptrs', 'calls', 'vec', 'jt', 'extra', 'fields', 'cold', 'clamp', 'reload', 'bits', 'str', 'avx', 'bmi', 'x87', 'mask']
 
 
 def rust_binary():
