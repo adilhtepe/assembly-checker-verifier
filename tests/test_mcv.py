@@ -1068,6 +1068,88 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(_exclude(iv(Aff(1), Aff(9), 2, Aff(1)), Aff(9), {}).hi, Aff(7))
         self.assertEqual(_exclude(iv(Aff(1), Aff(8), 2, Aff(1)), Aff(8), {}).hi, Aff(8))
 
+    def test_condition_bytes_on_every_path(self):
+        """Comparisons, setcc bytes, tests of them, cmov and branches, with what they spoke of overwritten in between:
+        what a path knows holds of every run that takes it."""
+        from emu import Cpu, Mem, execute
+        from mcv.contract import Contract
+        from mcv.domain import Aff, Val, TOP, iv, exact, derived
+        from mcv.semantics import Ctx, initial_state, step
+        rnd, contract = random.Random(11), Contract('f', {'args': {'rsi': {'int': [0, 700]}, 'rdi': {'ptr': 16, 'write': True}}})
+        conds, told, decided = (2, 3, 4, 5, 6, 7, 12, 13, 14, 15), 0, 0
+
+        def code():
+            """One instruction about rax, rcx and rdx."""
+            a, b, k, cc = rnd.randrange(3), rnd.randrange(3), rnd.randrange(12), rnd.choice(conds)
+            rm = 0xC0 | b << 3 | a
+            if k < 2:
+                return bytes([0x48, 0x81, 0xF8 | a]) + rnd.choice((0, 1, 200, 500)).to_bytes(4, 'little')
+            if k == 2:
+                return bytes([0x48, 0x39, rm])
+            if k < 5:
+                return bytes([0x0F, 0x90 | cc, 0xC0 | a])
+            if k < 7:
+                return bytes([rnd.choice((0x84, 0x84, 0x20, 0x08)), 0xC0 | a << 3 | a if rnd.random() < .6 else rm])
+            if k == 7:
+                return bytes([0xB8 | a]) + rnd.choice((0, 1, 300)).to_bytes(4, 'little')
+            if k == 8:
+                return bytes([0x48, 0x0F, 0xB6, 0xC0 | a << 3 | b])
+            if k == 9:
+                return bytes([0x48, 0x0F, 0x40 | cc, 0xC0 | a << 3 | b])
+            if k == 10:
+                return rnd.choice((bytes([0x48, 0x89, rm]), bytes([0x48, 0x3B, 0x07 | a << 3]), bytes([0x48, 0x89, 0x07 | a << 3])))
+            return bytes([0x70 | rnd.choice((4, 5, 4, 5, cc)), 0x10])
+        for _ in range(6000):
+            insns = [decode(c, 0, 0) for c in [code() for _ in range(rnd.randint(3, 8))] + [bytes([0x70 | rnd.choice((4, 5)), 0x10])]]
+            cx, st, start = Ctx(contract, {}), initial_state(contract), []
+            cx.split = rnd.random() < .5
+            for r in range(3):
+                kind, hi = rnd.randrange(4), rnd.choice((1, 255, 600, 1000))
+                st.regs[r] = TOP if not kind else Val(None, exact(Aff.of(0, {'rsi': 1}))) if kind == 1 else Val(None, iv(Aff(0), Aff(hi)))
+                start.append((kind, hi))
+            states = [((), st)]  # (which way each branch went, the state there)
+            for i in insns:
+                out = []
+                for way, s in states:
+                    for target, s2 in step(i, s, cx):
+                        out.append((way + ((target is not None),) if i.mnem == 'jcc' else way, s2))
+                states = out
+            for _ in range(12):
+                cpu, mem, way = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem(), ()
+                cpu.r[6] = rnd.choice((0, 1, 200, 500, 700, rnd.randint(0, 700)))
+                cpu.r[7], cpu.r[4] = 0x10000, 0x20000
+                mem.add(0x10000, rnd.choice((0, 1, 200, 500)).to_bytes(8, 'little') + bytes(8), True)
+                for r, (kind, hi) in enumerate(start):
+                    cpu.r[r] = cpu.r[6] if kind == 1 else rnd.choice((0, 1, 500, 256)) if not kind else rnd.choice((0, hi, min(500, hi), rnd.randint(0, hi)))
+                rsi = cpu.r[6]
+                for i in insns:
+                    cpu.rip = 0
+                    if i.mnem == 'jcc':
+                        way += (cpu.cond(i.cc),)
+                    else:
+                        execute(i, cpu, mem)
+
+                def sym(x):
+                    d = derived(x)
+                    return value(d[0]) % d[1] if d else {'rsi': rsi}[x]
+
+                def value(e):
+                    return e.c + sum(k * sym(x) for x, k in e.t)
+
+                def holds(s):
+                    if any(sym(x[:-1]) % v[0] != v[1] if x[-1] == '%' else not v[0] <= sym(x) <= v[1]
+                           for x, v in s.env.items() if 'rsi' in x) or \
+                            any(value(f) > 0 for f in s.env.get('<=', ())):
+                        return False
+                    return all(v.reg is None and any((v.iv.lo is None or value(v.iv.lo) <= g) and (v.iv.hi is None or g <= value(v.iv.hi))
+                                                     for g in (cpu.r[r], cpu.r[r] - (1 << 64))) for r, v in enumerate(s.regs[:3]))
+                here = [s for w, s in states if w == way]
+                self.assertTrue(any(map(holds, here)), ([fmt(i) for i in insns], start, way, rsi, cpu.r[:3], [(s.env, s.regs[:3]) for s in here]))
+                told += any(v.iv.hi is not None for s in here for v in s.regs[:3])
+                decided += len({w for w, _ in states}) < 1 << len(way)
+        self.assertGreater(told, 30000)
+        self.assertGreater(decided, 10000)
+
 
 # ------------------------------------------------------------------ verification
 
@@ -1975,7 +2057,7 @@ class ReloadTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 7)
+        self.assertEqual(len(results), 8)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))
@@ -2099,7 +2181,7 @@ class ClampTest(PairTest):
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 5)
+        self.assertEqual(len(results), 8)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))

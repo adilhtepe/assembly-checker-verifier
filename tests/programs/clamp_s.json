@@ -3,5 +3,8 @@
  "bad_head":     {"args": {"rdi": {"ptr": 256}, "rsi": {"int": [0, 1000]}}},
  "bad_head_max": {"args": {"rdi": {"ptr": 256}, "rsi": {"int": [0, 1000]}}},
  "ok_neg":       {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [1, 1000]}}},
- "bad_neg_zero": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}}
+ "bad_neg_zero": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}},
+ "ok_byte": {"args": {"rdi": {"ptr": 501}, "rsi": {"int": [0, 1000]}}},
+ "bad_byte_own": {"args": {"rdi": {"ptr": 996}, "rsi": {"int": [0, 1000]}}},
+ "bad_byte_late": {"args": {"rdi": {"ptr": 996}, "rsi": {"int": [0, 1000]}}}
 }}

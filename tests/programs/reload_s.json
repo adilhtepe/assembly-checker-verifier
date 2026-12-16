@@ -5,5 +5,6 @@
  "ok_poke":           {"args": {"rdi": {"ptr": 1, "write": true}}, "frame": 16},
  "bad_reload_called": {"args": {"rdi": {"ptr": 2, "write": true}, "rsi": {"ptr": 7}}},
  "bad_reload_wider":  {"args": {"rdi": {"ptr": 2, "write": true}, "rsi": {"ptr": 7}}},
- "bad_reload_flags":  {"args": {"rdi": {"ptr": 2, "write": true}, "rsi": {"ptr": 7}}}
+ "bad_reload_flags":  {"args": {"rdi": {"ptr": 2, "write": true}, "rsi": {"ptr": 7}}},
+ "bad_reload_flags_moved": {"args": {"rdi": {"ptr": 2, "write": true}, "rsi": {"ptr": 7}}}
 }}

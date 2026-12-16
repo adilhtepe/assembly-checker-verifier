@@ -389,7 +389,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 123 tests in about half an hour
+`python3 -m unittest discover -s tests` runs 130 tests in about half an hour
 (five of them compare the Python verifier with the Rust one, and are skipped
 where `cargo` is not installed):
 
@@ -543,7 +543,8 @@ where `cargo` is not installed):
   × the same 9 configurations: all 27 verify and are run.
   `tests/programs/reload.s` adds pairs for the second read: after a store,
   after the address register changed, after a call to a function that stores
-  there, at a greater width, and with a store between the test and its branch.
+  there, at a greater width, and with a store or a change of the address
+  between the test and its branch.
   `tests/programs/bmi.s` adds 43 functions for BMI1, BMI2, `movbe`, `crc32` and FMA:
   an index bounded by a mask next to one that is not, a branch on the flags a
   BMI instruction left or replaced, and memory operands of each size. The
@@ -588,7 +589,7 @@ where `cargo` is not installed):
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
 least one test fail (the comparison with the Rust verifier is left out of
-these runs: the Python tests alone must catch each). All 429 on the list do; a weekly GitHub Actions run
+these runs: the Python tests alone must catch each). All 434 on the list do; a weekly GitHub Actions run
 (`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.

@@ -87,3 +87,14 @@ FN bad_reload_flags             # the store comes between the test and its branc
 1:  xor eax, eax
     ret
 END bad_reload_flags
+
+FN bad_reload_flags_moved       # the address register changes between the test and its branch
+    cmp byte ptr [rdi], 6
+    lea rdi, [rdi+1]
+    ja 1f
+    movzx eax, byte ptr [rdi]
+    movzx eax, byte ptr [rsi+rax]
+    ret
+1:  xor eax, eax
+    ret
+END bad_reload_flags_moved

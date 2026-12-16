@@ -401,12 +401,32 @@ def set_reg(st, cx, r, v):
     st.quot.pop(r, None)
     st.table.pop(r, None)
     forget_lanes(st, r)
-    f = st.flags
-    if f is not None and (f[1] == r or f[3] == r):
-        st.flags = (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6])
+
+
+def forgotten(f, gone):
+    """The flags f, no longer speaking of the registers and memory operands x that have changed: gone(x). The
+    flags that a setcc byte tested there stands for are part of them, and may be older than the change."""
+    a, b, par = f[1], f[3], f[6]
+    if par and any(item[0] in ('bool', 'both') for item in par):
+        par = tuple((item[0], item[1], forgotten(item[2], gone), item[3]) if item[0] in ('bool', 'both') else item for item in par)
+    elif (a is None or not gone(a)) and (b is None or not gone(b)):
+        return f
+    return (f[0], None if gone(a) else a, f[2], None if gone(b) else b, f[4], f[5], par)
+
+
+def flags_forget(st, gone):
+    if st.flags is not None:
+        st.flags = forgotten(st.flags, gone)
     for b, (cc, f) in list(st.bools.items()):  # (flags kept by setcc forget a register once it changes)
-        if f[1] == r or f[3] == r:
-            st.bools[b] = (cc, (f[0], None if f[1] == r else f[1], f[2], None if f[3] == r else f[3], f[4], f[5], f[6]))
+        st.bools[b] = (cc, forgotten(f, gone))
+
+
+def kept_flags(f, depth=3):
+    """The flags f as a setcc byte remembers them: with bytes of bytes of bytes, but no
+    deeper (each may stand for two, so what is kept could double at every step)."""
+    par = tuple(item if item[0] not in ('bool', 'both') else (item[0], item[1], kept_flags(item[2], depth - 1), item[3])
+                for item in f[6] or () if depth or item[0] not in ('bool', 'both'))
+    return f[:6] + (par or None,)
 
 
 def forget_mem(st, r=None):
@@ -414,15 +434,7 @@ def forget_mem(st, r=None):
     through such operands is no longer known, and flags no longer speak of them."""
     for k in [k for k in st.mem if r is None or r in k[1:3]]:
         del st.mem[k]
-
-    def strip(f):
-        if f is None or not (isinstance(f[1], tuple) or isinstance(f[3], tuple)):
-            return f
-        gone = lambda x: isinstance(x, tuple) and (r is None or r in x[1:3])
-        return (f[0], None if gone(f[1]) else f[1], f[2], None if gone(f[3]) else f[3]) + f[4:]
-    st.flags = strip(st.flags)
-    for b, (cc, f) in list(st.bools.items()):
-        st.bools[b] = (cc, strip(f))
+    flags_forget(st, (lambda x: isinstance(x, tuple)) if r is None else lambda x: r in x[1:3] if isinstance(x, tuple) else x == r)
 
 
 def forget_lanes(st, r):
@@ -1428,8 +1440,8 @@ def step(ins, st, cx):
     if m == 'set':
         f = st.flags
         write(st, cx, ops[0], Val(None, rng(0, 1)), 1)
-        if f is not None and ops[0][0] == 'r':  # (set_reg drops a register from them once it changes)
-            st.bools[ops[0][1]] = (ins.cc, f)
+        if f is not None and ops[0][0] == 'r':  # (the flags as they are now: they may have spoken of this register)
+            st.bools[ops[0][1]] = (ins.cc, kept_flags(st.flags))
         return nxt
     if m == 'xchg':
         a, b = read(st, cx, ops[0]), read(st, cx, ops[1])

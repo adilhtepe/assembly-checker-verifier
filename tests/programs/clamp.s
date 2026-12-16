@@ -74,3 +74,38 @@ FN bad_neg_zero                 # the same where n may be 0: then -n is 0, below
 1:  xor eax, eax
     ret
 END bad_neg_zero
+
+FN ok_byte                      # a setcc byte, tested later: the branch knows what its condition said
+    cmp rsi, 500
+    setge al
+    test al, al
+    je 1f
+    movzx eax, byte ptr [rdi+rsi-500]
+    ret
+1:  xor eax, eax
+    ret
+END ok_byte
+
+FN bad_byte_own                 # the byte is written into the register compared: 5 becomes 1
+    mov rax, rsi
+    cmp rax, 5
+    setge al
+    test al, al
+    je 1f
+    movzx eax, byte ptr [rdi+rax-5]
+    ret
+1:  xor eax, eax
+    ret
+END bad_byte_own
+
+FN bad_byte_late                # the register compared changes between the test of the byte and the branch
+    cmp rsi, 5
+    setge al
+    test al, al
+    mov esi, 0
+    je 1f
+    movzx eax, byte ptr [rdi+rsi-5]
+    ret
+1:  xor eax, eax
+    ret
+END bad_byte_late

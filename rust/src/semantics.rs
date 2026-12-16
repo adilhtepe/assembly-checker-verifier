@@ -662,18 +662,37 @@ fn sp_off(st: &State) -> Res<Int> {
     Err("stack pointer is not known exactly".into())
 }
 
-fn strip_reg(f: &Rc<Flags>, r: u8) -> Rc<Flags> {
-    if f.ra == Loc::Reg(r) || f.rb == Loc::Reg(r) {
-        let mut g = (**f).clone();
-        if g.ra == Loc::Reg(r) {
-            g.ra = Loc::None;
-        }
-        if g.rb == Loc::Reg(r) {
-            g.rb = Loc::None;
-        }
-        return Rc::new(g);
+/// The flags f, no longer speaking of the registers and memory operands that have changed. The flags that
+/// a setcc byte tested there stands for are part of them, and may be older than the change.
+fn forgotten(f: &Rc<Flags>, gone: &dyn Fn(&Loc) -> bool) -> Rc<Flags> {
+    if !gone(&f.ra) && !gone(&f.rb) && !f.par.iter().any(|p| matches!(p, Par::Bool { .. })) {
+        return f.clone();
     }
-    f.clone()
+    let mut g = (**f).clone();
+    for x in [&mut g.ra, &mut g.rb] {
+        if gone(x) {
+            *x = Loc::None;
+        }
+    }
+    for p in g.par.iter_mut() {
+        if let Par::Bool { flags, .. } = p {
+            *flags = forgotten(flags, gone);
+        }
+    }
+    Rc::new(g)
+}
+
+/// The flags f as a setcc byte remembers them: with bytes of bytes of bytes,
+/// but no deeper (each may stand for two, so what is kept could double at every step).
+fn kept_flags(f: &Rc<Flags>, depth: u8) -> Rc<Flags> {
+    let mut g = (**f).clone();
+    g.par.retain(|p| depth > 0 || !matches!(p, Par::Bool { .. }));
+    for p in g.par.iter_mut() {
+        if let Par::Bool { flags, .. } = p {
+            *flags = kept_flags(flags, depth - 1);
+        }
+    }
+    Rc::new(g)
 }
 
 fn set_reg(st: &mut State, cx: &Ctx, r: u8, v: Val) -> Res<()> {
@@ -696,12 +715,6 @@ fn set_reg(st: &mut State, cx: &Ctx, r: u8, v: Val) -> Res<()> {
     del(&mut st.copies, &r);
     del(&mut st.quot, &r);
     del(&mut st.table, &r);
-    if let Some(f) = &st.flags {
-        st.flags = Some(strip_reg(f, r));
-    }
-    for e in st.bools.iter_mut() {
-        e.1 .1 = strip_reg(&e.1 .1, r); // (flags kept by setcc forget a register once it changes)
-    }
     Ok(())
 }
 
@@ -738,25 +751,16 @@ fn forget_lanes(st: &mut State, r: u8) {
 
 fn forget_mem(st: &mut State, r: Option<u8>) {
     st.mem.retain(|e| !(r.is_none() || uses(&e.0, r.unwrap())));
-    let gone = |x: &Loc| matches!(x, Loc::Mem(o) if r.is_none() || uses(o, r.unwrap()));
-    let strip = |f: &Rc<Flags>| -> Rc<Flags> {
-        if !(matches!(f.ra, Loc::Mem(_)) || matches!(f.rb, Loc::Mem(_))) {
-            return f.clone();
-        }
-        let mut g = (**f).clone();
-        if gone(&g.ra) {
-            g.ra = Loc::None;
-        }
-        if gone(&g.rb) {
-            g.rb = Loc::None;
-        }
-        Rc::new(g)
+    let gone = |x: &Loc| match x {
+        Loc::Mem(o) => r.is_none() || uses(o, r.unwrap()),
+        Loc::Reg(q) => Some(*q) == r,
+        Loc::None => false,
     };
     if let Some(f) = &st.flags {
-        st.flags = Some(strip(f));
+        st.flags = Some(forgotten(f, &gone));
     }
     for e in st.bools.iter_mut() {
-        e.1 .1 = strip(&e.1 .1);
+        e.1 .1 = forgotten(&e.1 .1, &gone); // (flags kept by setcc forget a register once it changes)
     }
 }
 
@@ -2326,11 +2330,10 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
             }
         }
         "set" => {
-            let f = st.flags.clone();
             write(&mut st, cx, &ops[0], &Val { reg: None, iv: rng(0, 1) }, 1)?;
-            if let (Some(f), Some(r)) = (f, rb(&ops[0])) {
-                // (set_reg drops a register from them once it changes)
-                set(&mut st.bools, r, (ins.cc.unwrap(), f));
+            if let (Some(f), Some(r)) = (st.flags.clone(), rb(&ops[0])) {
+                // (the flags as they are now: they may have spoken of this register)
+                set(&mut st.bools, r, (ins.cc.unwrap(), kept_flags(&f, 3)));
             }
         }
         "xchg" => {

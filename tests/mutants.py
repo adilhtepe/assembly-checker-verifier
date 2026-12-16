@@ -16,7 +16,7 @@ M = [
  ('x86.py', 'disp = imm(1)\n        elif mod == 2', 'disp = imm(1) & 0xFF\n        elif mod == 2'),
  ('semantics.py', 'amax(i.hi, env) + size > 0', 'amax(i.hi, env) + size > 8'),
  ('verifier.py', '            why = entails(st, *inv)\n            if not why:\n                return', '            why = entails(st, *inv)\n            return'),
- ('semantics.py', '    if f is not None and (f[1] == r or f[3] == r):', '    if False:'),
+ ('semantics.py', 'if isinstance(x, tuple) else x == r)', 'if isinstance(x, tuple) else False)'),
  ('semantics.py', '    for r in CALLER_SAVED:\n        st.regs[r] = TOP', '    for r in ():\n        st.regs[r] = TOP'),
  ('semantics.py', '    if v.reg is None and within(v.iv, -h, h - 1, env):\n        return v\n    if v.reg is None:\n        z = fit(v, size, env)', '    return v\n    if v.reg is None:\n        z = fit(v, size, env)'),
  ('semantics.py', '            if w != 8:\n                return st\n            A = iv(Aff(0), None)', '            A = iv(Aff(0), None)'),
@@ -143,7 +143,6 @@ M = [
  ('semantics.py', '    if typed(va.reg) or typed(vb.reg):\n        return null_test(st, rel, w, ra, va, rb, vb)', '    if False:\n        return null_test(st, rel, w, ra, va, rb, vb)'),
  ('semantics.py', '        elif s is not None and not points_to(v, *s, cx):', '        elif False:'),
  ('semantics.py', "        elif s == 'part':\n            cx.fail('store over part of a pointer field')", "        elif False:\n            cx.fail('store over part of a pointer field')"),
- ('semantics.py', '        if f[1] == r or f[3] == r:\n            st.bools[b] =', '        if False:\n            st.bools[b] ='),
  ('domain.py', "    if b.reg is not None and b.reg[0] == '?' and a.reg in (None, '*' + b.reg[1:]):", "    if b.reg is not None and b.reg[0] == '?' and (a.reg is None or typed(a.reg)):"),
  ('domain.py', '    if len(names) == 1 and all(r is None or typed(r) for r in (r1, r2)):', '    if names and all(r is None or typed(r) for r in (r1, r2)):'),
  ('domain.py', '    if typed(b.reg):\n        return TOP', '    if False:\n        return TOP'),
@@ -207,7 +206,7 @@ M = [
  ('semantics.py', '    st.regs[r] = v\n    forget_mem(st, r)', '    st.regs[r] = v'),
  ('semantics.py', '    forget_mem(st)  # (the callee may store anywhere it may)', '    pass'),
  ('semantics.py', '    return op[:6]', '    return op[:5]'),
- ('semantics.py', '        return (f[0], None if gone(f[1]) else f[1], f[2], None if gone(f[3]) else f[3]) + f[4:]', '        return f'),
+ ('semantics.py', 'else lambda x: r in x[1:3] if isinstance(x, tuple) else x == r)', 'else lambda x: x == r)'),
  ('semantics.py', '                v = st.mem[mkey(o)] = fit(v, w, env)', '                v = st.mem[mkey(o)] = v'),
  ('domain.py', '        return Val(None, iv_add(i, exact(Aff.of(0, {x: 1}))))  # (base + offset with -base in it: a number)', '        return Val(None, iv_add(i, exact(Aff.of(0, {x: 2}))))  # (base + offset with -base in it: a number)'),
  ('semantics.py', '                    if d is not None and (a.iv.lo - Aff(d)).divisible(1 << k):', '                    if d is not None:'),
@@ -438,6 +437,12 @@ M = [
  ('semantics.py', '    if v.reg is None and word_is(iv_add(v.iv, exact(Aff(x[2]))), st.env):', '    if v.reg is None:'),
  ('semantics.py', "    if y[0] != 'e' or not word_is(exact(y[1]), st.env, 0 if unsigned else -1 << 63):", "    if y[0] != 'e' or not word_is(exact(y[1]), st.env, -1 << 63):"),
  ('semantics.py', "    if y[0] != 'e' or not word_is(exact(y[1]), st.env, 0 if unsigned else -1 << 63):", "    if y[0] != 'e' or not leq(Aff(0 if unsigned else -1 << 63), y[1], st.env):"),
+ ('semantics.py', 'par = tuple((item[0], item[1], forgotten(item[2], gone), item[3])', 'par = tuple((item[0], item[1], item[2], item[3])'),
+ ('semantics.py', 'None if gone(a) else a, f[2],', 'a, f[2],'),
+ ('semantics.py', 'None if gone(b) else b, f[4],', 'b, f[4],'),
+ ('semantics.py', 'st.bools[b] = (cc, forgotten(f, gone))', 'pass'),
+ ('semantics.py', 'isinstance(x, tuple)) if r is None', 'False) if r is None'),
+ ('semantics.py', '(ins.cc, kept_flags(st.flags))', '(ins.cc, kept_flags(f))'),
 ]
 from concurrent.futures import ThreadPoolExecutor
 
