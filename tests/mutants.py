@@ -405,8 +405,7 @@ M = [
  ('semantics.py', "    if t is None or t[0] != 'c' or t[3]:\n        return st", "    if t is None or t[0] != 'c':\n        return st"),
  ('semantics.py', "                    v.iv.st > 1 and v.iv.st % k == 0 and divisible(v.iv.an + Aff(x[2]), k, st.env)):", "                    v.iv.st > 1):"),
  ('semantics.py', "            if divisible(x[1], k, st.env):\n                return ('e', x[1] + Aff(c), False)", "            if True:\n                return ('e', x[1] + Aff(c), False)"),
- ('semantics.py', "        if low is None or not leq(Aff(0), low, st.env):\n            return st", "        if low is None:\n            return st"),
- ('semantics.py', "    i = with_hi(v.iv, tighter_hi(v.iv.hi, y[1] + Aff(-x[2]), st.env))", "    i = with_hi(v.iv, tighter_hi(v.iv.hi, y[1] + Aff(-x[2] - 1), st.env))"),
+ ('semantics.py', "    lo, hi = Aff(-x[2]) if unsigned else None, y[1] + Aff(-x[2])", "    lo, hi = Aff(-x[2]) if unsigned else None, y[1] + Aff(-x[2] - 1)"),
  ('semantics.py', "        env = constrain_le0(x[1] - y[1], st.env)", "        env = constrain_le0(x[1] - y[1] + Aff(1), st.env)"),
  ('semantics.py', "        a = vadd(ea(when, mem, cx), vconst(size * k))", "        a = vadd(ea(when, mem, cx), vconst(0))"),
  ('semantics.py', "        four = get(ops[1])[:2] + get(ops[2])[:2]", "        four = get(ops[1])[:2] + get(ops[1])[2:]"),
@@ -432,6 +431,13 @@ M = [
  ('semantics.py', "            e = e - Aff(0, ((b, k),))\n            if within(exact(e), 0, m - 1, env):", "            e = e - Aff(0, ((b, k),))\n            if within(exact(e), 0, m, env):"),
  ('semantics.py', "        e = Aff(v.iv.lo.c, ((b, 1),))\n        for x, c in v.iv.lo.t:", "        e = Aff(v.iv.lo.c, ())\n        for x, c in v.iv.lo.t:"),
  ('semantics.py', "    if (min(kz[0], (1 << (8 * w)) - 1), kz[1]) <= key(x):\n        return z, unsigned_ok(v, w, env)", "    if (min(kz[0], (1 << (8 * w)) - 1), kz[1]) <= key(x):\n        return z, True"),
+ ('semantics.py', '    return within(i, least, (1 << 63) - 1, env)', '    return within(i, least, (1 << 64) - 1, env)'),
+ ('semantics.py', "x[0] == 'e' and not x[2] and word_is(exact(x[1]), st.env, 0):", "x[0] == 'e' and not x[2] and leq(Aff(0), x[1], st.env):"),
+ ('semantics.py', 'not 0 < k < 64 or not word_is(exact(t[1]), st.env, 0):', 'not 0 < k < 64 or not leq(Aff(0), t[1], st.env):'),
+ ('semantics.py', '        if not word_is(exact(x[1]), st.env):\n            return st', '        if False:\n            return st'),
+ ('semantics.py', '    if v.reg is None and word_is(iv_add(v.iv, exact(Aff(x[2]))), st.env):', '    if v.reg is None:'),
+ ('semantics.py', "    if y[0] != 'e' or not word_is(exact(y[1]), st.env, 0 if unsigned else -1 << 63):", "    if y[0] != 'e' or not word_is(exact(y[1]), st.env, -1 << 63):"),
+ ('semantics.py', "    if y[0] != 'e' or not word_is(exact(y[1]), st.env, 0 if unsigned else -1 << 63):", "    if y[0] != 'e' or not leq(Aff(0 if unsigned else -1 << 63), y[1], st.env):"),
 ]
 from concurrent.futures import ThreadPoolExecutor
 

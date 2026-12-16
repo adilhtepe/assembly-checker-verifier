@@ -2616,13 +2616,19 @@ fn lane0() -> Option<Lane> {
 /// The number a lane holds, as a signed 64-bit one, if that is what is known of it.
 fn lane_const(t: &Option<Lane>) -> Option<Int> {
     match t {
-        Some(Lane::E(a, false)) if a.t.is_empty() => Some(a.c),
+        Some(Lane::E(a, false)) if a.t.is_empty() => Some(signed64(a.c)),
         _ => None,
     }
 }
 
 fn signed64(c: Int) -> Int {
     (c + (1 << 63)).rem_euclid(1 << 64) - (1 << 63)
+}
+
+/// Is a word that holds some value in i, which says so only modulo 2**64, that value itself, read as a
+/// signed number? (8*n need not be, for a large n: it wraps round.)
+fn word_is(i: &Interval, env: &EnvData, least: Int) -> bool {
+    within(i, least, (1 << 63) - 1, env)
 }
 
 fn lane_xor(p: &Option<Lane>, q: &Option<Lane>) -> Option<Lane> {
@@ -2649,7 +2655,7 @@ fn lane_xor(p: &Option<Lane>, q: &Option<Lane>) -> Option<Lane> {
 fn lane_or(st: &State, p: &Option<Lane>, q: &Option<Lane>) -> Option<Lane> {
     for (x, c) in [(p, lane_const(q)), (q, lane_const(p))] {
         if let (Some(Lane::E(a, false)), Some(SIGN)) = (x, c) {
-            if leq(&Aff::num(0), a, &st.env) {
+            if word_is(&exact(a.clone()), &st.env, 0) {
                 // (the sign bit set in a number that is not negative: flipped)
                 return Some(Lane::E(a.clone(), true));
             }
@@ -2766,7 +2772,7 @@ fn lane_result(ins: &Insn, st: &State, cx: &Ctx) -> Res<Option<Lanes>> {
             let k = *imm & 0xFF;
             let shifted = |t: &Option<Lane>| -> Option<Lane> {
                 let a = match t {
-                    Some(Lane::E(a, false)) if 0 < k && k < 64 && leq(&Aff::num(0), a, &st.env) => a,
+                    Some(Lane::E(a, false)) if 0 < k && k < 64 && word_is(&exact(a.clone()), &st.env, 0) => a,
                     _ => return None,
                 };
                 let d = residue(a, 1 << k, &st.env)?;
@@ -2817,30 +2823,19 @@ fn lane_assume(st: &State, t: &Option<Lane>) -> Assumed {
     if let Some(c) = lane_const(t) {
         return if c < 0 { Assumed::Same } else { Assumed::Never };
     }
+    // x <= y, as signed words; as unsigned ones if so: then 0 <= x too, if y is not negative
     let (x, y, unsigned) = match t {
-        Some(Lane::C { x, y, greater: false, unsigned }) => (x, y, *unsigned), // x <= y
+        Some(Lane::C { x, y: Term::E(y), greater: false, unsigned }) => (x, y, *unsigned),
         _ => return Assumed::Same,
     };
-    if unsigned {
-        // x <= y as unsigned numbers is x <= y, and 0 <= x, if y is not negative
-        let low = match y {
-            Term::E(e) => Some(e.clone()),
-            Term::R(i, c) => {
-                let v = &st.regs[*i as usize];
-                if v.reg.is_none() { v.iv.lo.as_ref().map(|lo| lo.add(&Aff::num(*c))) } else { None }
-            }
-        };
-        match low {
-            Some(low) if leq(&Aff::num(0), &low, &st.env) => {}
-            _ => return Assumed::Same,
-        }
+    if !word_is(&exact(y.clone()), &st.env, if unsigned { 0 } else { -(1 << 63) }) {
+        return Assumed::Same;
     }
-    let y = match y {
-        Term::E(e) => e,
-        _ => return Assumed::Same,
-    };
     match x {
         Term::E(x) => {
+            if !word_is(&exact(x.clone()), &st.env, -(1 << 63)) {
+                return Assumed::Same;
+            }
             let mut env = constrain_le0(&x.sub(y), &st.env);
             if let (Some(e), true) = (&env, unsigned) {
                 env = constrain_le0(&x.neg(), e);
@@ -2856,13 +2851,17 @@ fn lane_assume(st: &State, t: &Option<Lane>) -> Assumed {
         }
         Term::R(r, c) => {
             let v = &st.regs[*r as usize];
-            if v.reg.is_some() || v.iv.lo.is_none() {
+            let lo = if unsigned { Some(Aff::num(-*c)) } else { None };
+            let hi = Some(y.add(&Aff::num(-*c)));
+            let i = if v.reg.is_none() && word_is(&iv_add(&v.iv, &exact(Aff::num(*c))), &st.env, -(1 << 63)) {
+                let i = with_hi(&v.iv, tighter_hi(&v.iv.hi, &hi, &st.env));
+                if unsigned { with_lo(&i, tighter_lo(&i.lo, &lo, &st.env)) } else { i }
+            } else if unsigned {
+                // (whatever was known of the register: its word plus the number is one from 0 to y)
+                iv(lo, hi, 1, None)
+            } else {
                 return Assumed::Same;
-            }
-            let mut i = with_hi(&v.iv, tighter_hi(&v.iv.hi, &Some(y.add(&Aff::num(-*c))), &st.env));
-            if unsigned {
-                i = with_lo(&i, tighter_lo(&i.lo, &Some(Aff::num(-*c)), &st.env));
-            }
+            };
             let mut new = st.clone();
             new.regs[*r as usize] = Val { reg: None, iv: i };
             Assumed::New(Box::new(new))

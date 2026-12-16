@@ -6,6 +6,9 @@
 .balign 8
 sign:   .quad 0x8000000000000000
 steps:  .byte 0, 1, 2, 3
+.balign 8
+seven:  .quad 7
+zero:   .quad 0
 .text
 .macro FN name
 .globl \name
@@ -410,4 +413,89 @@ FN bad_tails                    # with the bound n - i: one element past the end
     vzeroupper
     ret
 END bad_tails
+
+# A lane holds a word, and an expression for it says so only modulo 2**64: a multiple of a large number wraps round,
+# and then neither its order nor its shift is what it would be for the number.
+.macro SMALL reg, than          # ymm5: all lanes set if reg <= the number at than, as signed words
+    vmovq xmm0, \reg
+    vpbroadcastq ymm0, xmm0
+    vpbroadcastq ymm1, qword ptr [rip+\than]
+    vpcmpgtq ymm5, ymm0, ymm1
+    vpcmpeqd ymm3, ymm3, ymm3
+    vpxor ymm5, ymm5, ymm3
+.endm
+.macro TAKE at
+    vpmaskmovq ymm4, ymm5, [rdi+\at]
+    vmovq rax, xmm4
+    vzeroupper
+    ret
+.endm
+
+FN ok_scaled                    # 8*n <= 7 for an n that is at most 1000: n is 0
+    lea rax, [rsi*8]
+    SMALL rax, seven
+    TAKE rsi
+END ok_scaled
+
+FN bad_scaled_wraps             # ... for n = 2**61: 8*n is 0 too
+    lea rax, [rsi*8]
+    SMALL rax, seven
+    TAKE rsi
+END bad_scaled_wraps
+
+FN bad_doubled_is_negative      # 2*n for n = 2**62 does not wrap round, but as a signed word it is negative
+    lea rax, [rsi*2]
+    SMALL rax, seven
+    TAKE rsi
+END bad_doubled_is_negative
+
+FN bad_bound_is_negative        # the bound 2*n + 1 is nearly 2**64: -8 is below it as an unsigned word
+    lea rcx, [rsi*2+1]
+    BOUND rcx
+    mov rax, -8
+    MASK rax
+    TAKE rsi
+END bad_bound_is_negative
+
+FN bad_scaled_unsigned          # the same compared as unsigned numbers
+    mov ecx, 7
+    BOUND rcx
+    lea rax, [rsi*8]
+    MASK rax
+    TAKE rsi
+END bad_scaled_unsigned
+
+FN bad_shift_wraps              # 8*n shifted back by 3 is not n
+    lea rax, [rsi*8]
+    vmovq xmm0, rax
+    vpbroadcastq ymm0, xmm0
+    vpsrlq ymm0, ymm0, 3
+    vpbroadcastq ymm1, qword ptr [rip+zero]
+    vpcmpgtq ymm5, ymm0, ymm1
+    vpcmpeqd ymm3, ymm3, ymm3
+    vpxor ymm5, ymm5, ymm3
+    TAKE rsi
+END bad_shift_wraps
+
+FN bad_sign_is_set              # 2*n for n = 2**62 has its top bit set already: setting it flips nothing
+    mov ecx, 7
+    BOUND rcx
+    lea rax, [rsi*2]
+    vmovq xmm5, rax
+    vpbroadcastq ymm5, xmm5
+    vpor ymm5, ymm5, ymm1
+    vpcmpgtq ymm5, ymm5, ymm2
+    vpxor ymm5, ymm5, ymm3
+    TAKE rsi
+END bad_sign_is_set
+
+FN bad_inexact_is_negative      # 8*(n + 0..3) for n = 2**60, not known exactly: a negative word, less than 7
+    movzx eax, byte ptr [rdi]
+    and eax, 3
+    add rax, rsi
+    shl rax, 3
+    SMALL rax, seven
+    TAKE rax
+END bad_inexact_is_negative
+
 .section .note.GNU-stack,"",@progbits

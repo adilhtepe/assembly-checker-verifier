@@ -1847,10 +1847,19 @@ class MaskTest(PairTest):
         self.elf = build('mask', ['mask.s'], ['gcc'])
         self.contracts, self.funcs, self.callees = load(self.elf, 'mask.json')
 
+    def test_sign_bit_set_is_flipped(self):
+        """... only where it was clear: in a number below 2**63."""
+        from types import SimpleNamespace
+        from mcv.domain import Aff
+        from mcv.semantics import lane_or, SIGN
+        x, sign = Aff.of(0, {'rsi': 2}), ('e', Aff(SIGN), False)
+        for least, most, want in ((0, (1 << 62) - 1, ('e', x, True)), (0, 1 << 62, None), (-1, 7, None)):
+            self.assertEqual(lane_or(SimpleNamespace(env={'rsi': (least, most)}, regs=None), ('e', x, False), sign), want)
+
     def test_safe_accepted_unsafe_rejected(self):
         cert = certify_all(self.contracts, self.funcs, self.callees)
         results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
-        self.assertEqual(len(results), 24)
+        self.assertEqual(len(results), 32)
         for name, why in results.items():
             if name.startswith('ok_'):
                 self.assertIsNone(why, '%s: %s' % (name, why))

@@ -300,6 +300,9 @@ shifted right (`vpsrlq`); and for
 32-bit elements packed (`vextracti128`, `vpackssdw`). A lane is then "all ones
 if index + k <= bound, as unsigned numbers", each element is checked under
 what its lane says, and one whose lane cannot be set is not checked at all. A
+lane holds a 64-bit word, and an expression says what it is only modulo 2^64
+(`8*n` wraps round for a large `n`): an order, a shift or a flipped sign bit is
+taken to say something of the expression only where its range fits the word. A
 lane that speaks of a general register is forgotten when the register changes,
 and all lanes at a call. What the vector registers set up before a loop hold
 (the bound, the steps, the sign bit) is part of the loop's invariant: a
@@ -585,7 +588,7 @@ where `cargo` is not installed):
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
 least one test fail (the comparison with the Rust verifier is left out of
-these runs: the Python tests alone must catch each). All 423 on the list do; a weekly GitHub Actions run
+these runs: the Python tests alone must catch each). All 429 on the list do; a weekly GitHub Actions run
 (`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.

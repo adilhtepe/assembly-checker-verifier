@@ -12,7 +12,7 @@ Policy enforced here, per instruction:
   * ret happens with rsp restored and callee-saved registers restored
 """
 from math import gcd
-from .domain import (base_sym, loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty,
+from .domain import (base_sym, loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty, iv_add,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
                      derived, dsym, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
@@ -1619,11 +1619,17 @@ LANE0 = ('e', Aff(0), False)
 
 def lane_const(t):
     """The number a lane holds, as a signed 64-bit one, if that is what is known of it."""
-    return t[1].c if t is not None and t[0] == 'e' and not t[1].t and not t[2] else None
+    return signed64(t[1].c) if t is not None and t[0] == 'e' and not t[1].t and not t[2] else None
 
 
 def signed64(c):
     return (c + (1 << 63)) % (1 << 64) - (1 << 63)
+
+
+def word_is(i, env, least=-1 << 63):
+    """Is a word that holds some value in i, which says so only modulo 2**64, that value itself, read as a
+    signed number? (8*n need not be, for a large n: it wraps round.)"""
+    return within(i, least, (1 << 63) - 1, env)
 
 
 def lane_xor(p, q):
@@ -1641,7 +1647,7 @@ def lane_xor(p, q):
 def lane_or(st, p, q):
     """p | q where one is a small number and the other has those bits clear: their sum."""
     for x, c in ((p, lane_const(q)), (q, lane_const(p))):
-        if x is not None and c == SIGN and x[0] == 'e' and not x[2] and leq(Aff(0), x[1], st.env):
+        if x is not None and c == SIGN and x[0] == 'e' and not x[2] and word_is(exact(x[1]), st.env, 0):
             return ('e', x[1], True)  # (the sign bit set in a number that is not negative: flipped)
         if x is None or c is None or not 0 <= c < 256 or x[0] not in 'er' or x[-1]:
             continue
@@ -1701,7 +1707,7 @@ def lane_result(ins, st, cx):
         return get(ops[1])
     if m == 'vpsrlq' and kinds == 'yyi':
         def shifted(t, k=ops[2][1] & 0xFF):  # a number that is not negative, less its remainder, divided
-            if t is None or t[0] != 'e' or t[2] or not 0 < k < 64 or not leq(Aff(0), t[1], st.env):
+            if t is None or t[0] != 'e' or t[2] or not 0 < k < 64 or not word_is(exact(t[1]), st.env, 0):
                 return None
             d = residue(t[1], 1 << k, st.env)
             if d is None or not (t[1] - Aff(d)).divisible(1 << k):
@@ -1728,29 +1734,30 @@ def lane_assume(st, t):
         return st if c < 0 else None
     if t is None or t[0] != 'c' or t[3]:
         return st
-    _, x, y, _, unsigned = t  # x <= y
-    if unsigned:  # x <= y as unsigned numbers is x <= y, and 0 <= x, if y is not negative
-        low = y[1] if y[0] == 'e' else st.regs[y[1]].iv.lo + Aff(y[2]) if st.regs[y[1]].reg is None and st.regs[y[1]].iv.lo is not None else None
-        if low is None or not leq(Aff(0), low, st.env):
-            return st
-    if y[0] != 'e':
+    _, x, y, _, unsigned = t  # x <= y, as signed words; as unsigned ones if so: then 0 <= x too, if y is not negative
+    if y[0] != 'e' or not word_is(exact(y[1]), st.env, 0 if unsigned else -1 << 63):
         return st
+    new = st.copy()
     if x[0] == 'e':
+        if not word_is(exact(x[1]), st.env):
+            return st
         env = constrain_le0(x[1] - y[1], st.env)
         if env is not None and unsigned:
             env = constrain_le0(Aff(0) - x[1], env)
         if env is None:
             return None
-        new = st.copy()
         new.env = env
         return new
     v = st.regs[x[1]]
-    if v.reg is not None or v.iv.lo is None:
+    lo, hi = Aff(-x[2]) if unsigned else None, y[1] + Aff(-x[2])
+    if v.reg is None and word_is(iv_add(v.iv, exact(Aff(x[2]))), st.env):
+        i = with_hi(v.iv, tighter_hi(v.iv.hi, hi, st.env))
+        if unsigned:
+            i = with_lo(i, tighter_lo(i.lo, lo, st.env))
+    elif unsigned:  # (whatever was known of the register: its word plus the number is one from 0 to y)
+        i = iv(lo, hi)
+    else:
         return st
-    new = st.copy()
-    i = with_hi(v.iv, tighter_hi(v.iv.hi, y[1] + Aff(-x[2]), st.env))
-    if unsigned:
-        i = with_lo(i, tighter_lo(i.lo, Aff(-x[2]), st.env))
     new.regs[x[1]] = Val(None, i)
     return new
 
