@@ -250,6 +250,8 @@ pub struct Contract {
     /// name -> {offset: name of the record its pointer field there points to}
     pub children: Vec<(String, Vec<(Int, String)>)>,
     pub frame: Int,
+    /// At entry rsp is 8 more than a multiple of 16.
+    pub aligned: bool,
     pub globals: Vec<(String, bool)>,
     pub ret: Option<(Int, Int)>,
 }
@@ -282,6 +284,7 @@ impl Contract {
             fieldsyms: vec![],
             children: vec![],
             frame: 256,
+            aligned: false,
             globals: vec![],
             ret: None,
         };
@@ -385,6 +388,11 @@ impl Contract {
             Some(Json::Int(f)) if 0 <= *f && *f <= MAX_FRAME => c.frame = *f,
             Some(Json::Bool(b)) => c.frame = *b as Int,
             Some(_) => return Err(format!("{}: bad frame", name)),
+        }
+        match spec.get("aligned") {
+            None => {}
+            Some(Json::Bool(b)) => c.aligned = *b,
+            Some(_) => return Err(format!("{}: bad aligned", name)),
         }
         let g = match spec.get("globals") {
             None => &empty,

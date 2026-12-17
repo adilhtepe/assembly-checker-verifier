@@ -119,7 +119,8 @@ def canon_mine(ins):  # (objdump prints no size for the operand of vlddqu)
         else:
             size = '' if ins.mnem in ('lea', 'vlddqu', 'lddqu') else {1: 'byte', 2: 'word', 4: 'dword', 8: 'qword', 10: 'tbyte', 16: 'xmmword', 28: '', 32: 'ymmword', 108: ''}[o[5]]
             base = o[1] if o[1] in (None, 'rip') else REGS[o[1]]
-            ops.append(('m', size, base, REGS[o[2]] if o[2] is not None else None, o[3],
+            ops.append(('m', size, base, '%smm%d' % (o[6], o[2]) if o[0] == 'v' else
+                        REGS[o[2]] if o[2] is not None else None, o[3],
                         0 if o[1] == 'rip' else o[4] & M64))
     if ins.target is not None:
         ops.append(ins.target)
@@ -165,6 +166,18 @@ def avx_lines(rnd):
                 continue
             if form == 'z':
                 out.append('.byte 0xc5,0x%02x,0x77' % (0xF8 | L << 2))
+                continue
+            if form == 'vsib':  # destination 0 or 8, masks 3 and 9, every base and index, each displacement
+                for rxb in range(8):
+                    for modrm, tail in ((0x04, []), (0x44, [0x88]), (0x84, [0x78, 0x56, 0x34, 0x92])):
+                        for v in (3, 9):
+                            for k in range(0, 64):
+                                idx = k >> 3 | (0 if rxb & 2 else 8)
+                                if idx in (v, 0 if rxb & 4 else 8):  # (a register used twice: not an instruction)
+                                    continue
+                                more = [0x10, 0, 0, 0x80] if modrm == 4 and k & 7 == 5 else tail
+                                head = [0xC4, rxb << 5 | mp, w << 7 | (~v & 15) << 3 | L << 2 | pp[pfx], op, modrm]
+                                out.append('.byte ' + ','.join('0x%02x' % b for b in head + [rnd.randrange(4) << 6 | k] + more))
                 continue
             imm = lambda: [rnd.randrange(256)] if form in ('xxi', 'mxi', 'ri', 'xri') else \
                 [rnd.randrange(16) << 4] if form == 'xx4' else []
@@ -498,6 +511,54 @@ class DomainTest(unittest.TestCase):
         self.assertIs(constrain_mod(env, 'rsi', 2, 0), env)
         self.assertEqual(constrain_mod(env, 'rsi', 4, 2)['rsi%'], (4, 2))
         self.assertIsNone(constrain_mod(env, 'rsi', 4, 1))       # odd contradicts even
+
+    def test_quotients(self):
+        """div8(rsi+3) names (rsi + 3) / 8 rounded down: its names, its values, and what is concluded of it."""
+        from mcv.domain import Aff, Symbols, leq, amin, amax, parse_aff, divided, loop_syms, add_fact
+        syms = Symbols(REGS, ('v0',))
+        for good in ('div8(rsi)', 'div4(rsi+3)', 'div4(-rdi+rsi)', 'div2(-mod2(div8(rdi))+rsi)', 'mod4(3*div4(rdi))'):
+            self.assertIn(good, syms)
+        for bad in ('div3(rsi)', 'div8(rsi+8)', 'div8(rsi-1)', 'div4(rdi+4*rsi)', 'div8(5)', 'div08(rsi)', 'div1(rsi)', 'div8(x)',
+                    'div8(rsi)x', 'div8589934592(rsi)', 'div8(rdi+rsi', 'div8(' * 60 + 'rsi' + ')' * 60):
+            self.assertNotIn(bad, syms)
+        self.assertEqual(loop_syms('div4(rsi+v0)'), {'v0'})
+        rnd = random.Random(8)
+
+        def value(e, m):  # (worked out here from the names, not by the code under test)
+            total = e.c
+            for x, k in e.t:
+                if x not in m:
+                    n, inner = re.fullmatch(r'...(\d+)\((.*)\)', x).groups()
+                    v = value(parse_aff(inner, syms), m)
+                    m[x] = v // int(n) if x.startswith('div') else v % int(n)
+                total += k * m[x]
+            return total
+        true = claimed = 0
+        for _ in range(300):
+            hi = rnd.choice((7, 12, 20))
+            env = {'rsi': (rnd.randrange(-5, 4), hi), 'rdi': (0, 9)}
+            m = rnd.choice((2, 4, 8))
+            e = Aff.of(rnd.randrange(-9, 9), {'rsi': rnd.choice((1, 1, 2, 4, -1)), 'rdi': rnd.choice((0, 0, 1, -1, 4))})
+            q, r = divided(e, m), parse_aff('mod%d(rsi)' % m, syms)
+            d = q.scale(rnd.choice((m, m, 1, -m, 2 * m))) + e.scale(rnd.choice((-1, 0, 1))) + r.scale(rnd.choice((0, 0, 1))) + rnd.randrange(-9, 9)
+            f = q + Aff.of(rnd.randrange(-6, 3), {'rdi': rnd.choice((0, -1))})
+            if rnd.random() < 0.5:
+                env = add_fact(env, f)
+            points = [p for p in ({'rsi': a, 'rdi': b} for a in range(env['rsi'][0], hi + 1) for b in range(10))
+                      if all(value(g, dict(p)) <= 0 for g in env.get('<=', ()))]
+            for p in points:
+                self.assertEqual(value(q, dict(p)), value(e, dict(p)) // m, (e, m, p))
+                sub = {'rsi': Aff.of(p['rsi'], {'v0': m})}  # (another multiple of m more: as many more in the quotient)
+                self.assertEqual(value(q.subst(sub), {'v0': 3, **p}), (value(e, {**p, 'rsi': p['rsi'] + 3 * m})) // m)
+            most = max((value(d, dict(p)) for p in points), default=0)
+            true += most <= 0
+            if leq(d, Aff(0), env):
+                claimed += 1
+                self.assertLessEqual(most, 0, (d, env))
+            if points and '<=' not in env:
+                self.assertTrue(amin(q, env) <= min(value(q, dict(p)) for p in points) and
+                                max(value(q, dict(p)) for p in points) <= amax(q, env), (q, env))
+        self.assertGreater(claimed, true // 2)  # (and it is not for want of claiming anything)
 
     def test_derived_symbols(self):
         """mod8(rsi+3) names (rsi + 3) mod 8; the expression inside may be any affine one."""
@@ -1068,88 +1129,6 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(_exclude(iv(Aff(1), Aff(9), 2, Aff(1)), Aff(9), {}).hi, Aff(7))
         self.assertEqual(_exclude(iv(Aff(1), Aff(8), 2, Aff(1)), Aff(8), {}).hi, Aff(8))
 
-    def test_condition_bytes_on_every_path(self):
-        """Comparisons, setcc bytes, tests of them, cmov and branches, with what they spoke of overwritten in between:
-        what a path knows holds of every run that takes it."""
-        from emu import Cpu, Mem, execute
-        from mcv.contract import Contract
-        from mcv.domain import Aff, Val, TOP, iv, exact, derived
-        from mcv.semantics import Ctx, initial_state, step
-        rnd, contract = random.Random(11), Contract('f', {'args': {'rsi': {'int': [0, 700]}, 'rdi': {'ptr': 16, 'write': True}}})
-        conds, told, decided = (2, 3, 4, 5, 6, 7, 12, 13, 14, 15), 0, 0
-
-        def code():
-            """One instruction about rax, rcx and rdx."""
-            a, b, k, cc = rnd.randrange(3), rnd.randrange(3), rnd.randrange(12), rnd.choice(conds)
-            rm = 0xC0 | b << 3 | a
-            if k < 2:
-                return bytes([0x48, 0x81, 0xF8 | a]) + rnd.choice((0, 1, 200, 500)).to_bytes(4, 'little')
-            if k == 2:
-                return bytes([0x48, 0x39, rm])
-            if k < 5:
-                return bytes([0x0F, 0x90 | cc, 0xC0 | a])
-            if k < 7:
-                return bytes([rnd.choice((0x84, 0x84, 0x20, 0x08)), 0xC0 | a << 3 | a if rnd.random() < .6 else rm])
-            if k == 7:
-                return bytes([0xB8 | a]) + rnd.choice((0, 1, 300)).to_bytes(4, 'little')
-            if k == 8:
-                return bytes([0x48, 0x0F, 0xB6, 0xC0 | a << 3 | b])
-            if k == 9:
-                return bytes([0x48, 0x0F, 0x40 | cc, 0xC0 | a << 3 | b])
-            if k == 10:
-                return rnd.choice((bytes([0x48, 0x89, rm]), bytes([0x48, 0x3B, 0x07 | a << 3]), bytes([0x48, 0x89, 0x07 | a << 3])))
-            return bytes([0x70 | rnd.choice((4, 5, 4, 5, cc)), 0x10])
-        for _ in range(6000):
-            insns = [decode(c, 0, 0) for c in [code() for _ in range(rnd.randint(3, 8))] + [bytes([0x70 | rnd.choice((4, 5)), 0x10])]]
-            cx, st, start = Ctx(contract, {}), initial_state(contract), []
-            cx.split = rnd.random() < .5
-            for r in range(3):
-                kind, hi = rnd.randrange(4), rnd.choice((1, 255, 600, 1000))
-                st.regs[r] = TOP if not kind else Val(None, exact(Aff.of(0, {'rsi': 1}))) if kind == 1 else Val(None, iv(Aff(0), Aff(hi)))
-                start.append((kind, hi))
-            states = [((), st)]  # (which way each branch went, the state there)
-            for i in insns:
-                out = []
-                for way, s in states:
-                    for target, s2 in step(i, s, cx):
-                        out.append((way + ((target is not None),) if i.mnem == 'jcc' else way, s2))
-                states = out
-            for _ in range(12):
-                cpu, mem, way = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem(), ()
-                cpu.r[6] = rnd.choice((0, 1, 200, 500, 700, rnd.randint(0, 700)))
-                cpu.r[7], cpu.r[4] = 0x10000, 0x20000
-                mem.add(0x10000, rnd.choice((0, 1, 200, 500)).to_bytes(8, 'little') + bytes(8), True)
-                for r, (kind, hi) in enumerate(start):
-                    cpu.r[r] = cpu.r[6] if kind == 1 else rnd.choice((0, 1, 500, 256)) if not kind else rnd.choice((0, hi, min(500, hi), rnd.randint(0, hi)))
-                rsi = cpu.r[6]
-                for i in insns:
-                    cpu.rip = 0
-                    if i.mnem == 'jcc':
-                        way += (cpu.cond(i.cc),)
-                    else:
-                        execute(i, cpu, mem)
-
-                def sym(x):
-                    d = derived(x)
-                    return value(d[0]) % d[1] if d else {'rsi': rsi}[x]
-
-                def value(e):
-                    return e.c + sum(k * sym(x) for x, k in e.t)
-
-                def holds(s):
-                    if any(sym(x[:-1]) % v[0] != v[1] if x[-1] == '%' else not v[0] <= sym(x) <= v[1]
-                           for x, v in s.env.items() if 'rsi' in x) or \
-                            any(value(f) > 0 for f in s.env.get('<=', ())):
-                        return False
-                    return all(v.reg is None and any((v.iv.lo is None or value(v.iv.lo) <= g) and (v.iv.hi is None or g <= value(v.iv.hi))
-                                                     for g in (cpu.r[r], cpu.r[r] - (1 << 64))) for r, v in enumerate(s.regs[:3]))
-                here = [s for w, s in states if w == way]
-                self.assertTrue(any(map(holds, here)), ([fmt(i) for i in insns], start, way, rsi, cpu.r[:3], [(s.env, s.regs[:3]) for s in here]))
-                told += any(v.iv.hi is not None for s in here for v in s.regs[:3])
-                decided += len({w for w, _ in states}) < 1 << len(way)
-        self.assertGreater(told, 30000)
-        self.assertGreater(decided, 10000)
-
 
 # ------------------------------------------------------------------ verification
 
@@ -1192,9 +1171,47 @@ class GoodTest(unittest.TestCase):
                 if (tag, name) not in KNOWN_GAPS:
                     self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
                     total += 1
-                    nested += any(len(p.get('def', ())) > 1 for p in cert['functions'][name]['points'].values())
+                    nested += any(len(c.get('def', ())) > 1 for p in cert['functions'][name]['points'].values()
+                                  for c in (p if isinstance(p, list) else [p]))
         self.assertGreater(total, 7)
         self.assertGreater(nested, total // 3)                   # points that speak about two loops at once
+
+    def test_early_exits_are_verified(self):
+        """search.c: loops that end early, plain and vectorized."""
+        for tag, cmd in configs().items():
+            for extra in ([], ['-march=x86-64-v2'], ['-march=x86-64-v3']):
+                contracts, funcs, callees = load(build('search-%s%s' % (tag, ''.join(extra)), ['search.c'], cmd + extra, FP_BASE), 'search.json')
+                cert = json.loads(json.dumps(certify_all(contracts, funcs, callees)))
+                for name, why in verify_all(contracts, funcs, callees, cert, out=None).items():
+                    if name.startswith('bad_'):
+                        self.assertIn('outside region', (why or 'accepted').replace('unbounded offset', 'outside region'), (tag, extra, name))
+                    else:
+                        self.assertIsNone(why, '%s%s/%s: %s' % (tag, extra, name, why))
+
+    def test_related_counters_are_verified(self):
+        """relate.c: loops with several counters, and indices that come from a division."""
+        for tag, cmd in configs().items():
+            contracts, funcs, callees, cert = related(tag, cmd)
+            for name, why in verify_all(contracts, funcs, callees, cert, out=None).items():
+                if name.startswith('bad_'):
+                    self.assertRegex(why or 'accepted', 'outside region|unbounded offset|may violate the callee', (tag, name))
+                else:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
+
+    def test_cheap_attempts_come_first(self):
+        """nest.c's pairs: the first attempt settles it, and its outer loop is not taken for one that soon ends (the
+        turns of the loop inside were once not looked at, and a minute spent on them)."""
+        from mcv.analyzer import analyze, _HELPERS
+        from mcv.relations import counted
+        seen = 0
+        for tag, cmd in configs().items():
+            contracts, funcs, callees = load(build('nest-' + tag, ['nest.c'], cmd), 'nest.json')
+            job = funcs['pairs'], contracts['pairs'], callees
+            self.assertEqual(counted(*job, frozenset(), _HELPERS), frozenset(), tag)
+            if tag in ('clang-O1', 'clang-O2', 'clang-Os'):
+                self.assertTrue(analyze(*job, bold=False)[1].get('accepted'), tag)
+                seen += 1
+        self.assertTrue(seen or not any(t.startswith('clang') for t in configs()))
 
     def test_32bit_arguments_are_verified(self):
         """narrow.c: int and unsigned arguments, of which only the low half of the register is defined."""
@@ -1420,6 +1437,343 @@ class PairTest(unittest.TestCase):
                 self.assertEqual(faults, 0, name)
             elif name not in self.NEVER_FAULT:
                 self.assertGreater(faults, 0, '%s never went wrong in 60 runs' % name)
+
+
+class WordTest(unittest.TestCase):
+    """Shifts and masks of numbers and addresses, and what a branch on bits tells, run next to the emulator."""
+
+    def test_random_programs(self):
+        from emu import Syms, SoundnessBug, _covers, _eval, execute
+        from mcv.contract import Contract
+        from mcv.domain import Aff, Val, exact
+        from mcv.semantics import Ctx, initial_state, step
+        rnd = random.Random(21)
+        contract = Contract('f', {'args': {'rdi': {'ptr': 4096}, 'rsi': {'int': [-40, 1 << 20]}, 'rdx': {'int': [0, 100]}}})
+        told = exact_shifts = 0
+        for _ in range(3000):
+            st, cx = initial_state(contract), Ctx(contract, {}, strict=False)
+            entry = {'rdi': rnd.choice((0, 1 << 40, M64 - 5000)) + rnd.randrange(300), 'rdx': rnd.randrange(101),
+                     'rsi': rnd.choice((rnd.randrange(-40, 60), rnd.randrange(1 << 20)))}
+            cpu = Cpu([entry.get(r, rnd.getrandbits(64)) & M64 for r in REGS])
+            syms = Syms({r: (v + (1 << 63)) % (1 << 64) - (1 << 63) for r, v in zip(REGS, cpu.r)})
+            e = Aff.of(rnd.randrange(-20, 20), {'rsi': rnd.choice((0, 1, 1, 4, 8, -1)), 'rdx': rnd.choice((0, 0, 1, 8))})
+            reg = rnd.choice((None, 'rdi'))
+            for r in (0, 1):  # rax and rcx start out the same
+                st.regs[r] = Val(reg, exact(e))
+                cpu.r[r] = (_eval(e, syms) + (entry['rdi'] if reg else 0)) & M64
+            for _ in range(rnd.randrange(2, 8)):
+                r, wide = rnd.randrange(2), rnd.random() < .7
+                op = rnd.choice(('shr', 'shr', 'sar', 'shl', 'and', 'and', 'and', 'test', 'or', 'neg'))
+                k = rnd.choice((1, 2, 3, 3, 4, 5, 31, 63 if wide else 7))
+                mask = rnd.choice((1, 2, 3, 4, 7, 8, 12, 15, 16, 24, 31, 48, 255, -2, -4, -8, -16, -32, 5, 0x7FFFFFF8))
+                code = {'shr': bytes((0xC1, 0xE8 + r, k)), 'sar': bytes((0xC1, 0xF8 + r, k)), 'shl': bytes((0xC1, 0xE0 + r, k)),
+                        'and': bytes((0x81, 0xE0 + r)) + struct.pack('<i', mask), 'test': bytes((0xF7, 0xC0 + r)) + struct.pack('<i', mask),
+                        'or': bytes((0x83, 0xC8 + r, rnd.choice((1, 3, 7, 5, 8)))), 'neg': bytes((0xF7, 0xD8 + r))}[op]
+                ins = decode((b'\x48' if wide else b'') + code, 0, 0x1000)
+                (_, st), = step(ins, st, cx)
+                execute(ins, cpu, Mem())
+                before = dict(st.env)
+                _covers(st, cpu, Mem(), {'rdi': entry['rdi'], 'stack': cpu.r[RSP]}, syms, repr(ins))
+                exact_shifts += op == 'shr' and st.regs[r].iv.st == 0 and bool(st.regs[r].iv.lo.t)
+                if op in ('and', 'test') and rnd.random() < .8:
+                    jump = decode(b'\x74\x10', 0, 0x1000)
+                    taken = {t is not None: s for t, s in step(jump, st, cx)}
+                    self.assertIn(cpu.zf, taken, (fmt(ins), before))  # (the way it goes is not called impossible)
+                    st = taken[cpu.zf]
+                    _covers(st, cpu, Mem(), {'rdi': entry['rdi'], 'stack': cpu.r[RSP]}, syms, 'after %r' % ins)
+                    told += st.env != before
+        self.assertGreater(told, 1000)
+        self.assertGreater(exact_shifts, 200)  # (the others give a number)
+
+    def test_divisions(self):
+        """What a division leaves and gives, and a right shift of what is only bounded, against the arithmetic."""
+        from emu import Cpu, Mem, Fault, execute, Syms, _eval
+        from mcv.contract import Contract
+        from mcv.domain import Aff, Val, exact, iv, rng
+        from mcv.semantics import Ctx, State, initial_state, step
+        rnd = random.Random(5)
+        contract = Contract('f', {'args': {'rsi': {'int': [-9, 50]}, 'rcx': {'int': [-3, 12]}}})
+        # div and idiv by rcx and by ecx; shr and sar of rax by 1 and by 3, and of eax by 2
+        codes = [bytes.fromhex(x) for x in ('48f7f1', 'f7f1', '48f7f9', 'f7f9', '48d1e8', '48c1e803', '48c1f803', '48d1f8', 'c1e802', 'c1f802')]
+        told = {0: 0, 2: 0}
+        for _ in range(12000):
+            code = rnd.choice(codes)
+            ins = decode(code, 0, 0)
+            rsi = (rnd.randrange(-9, 3), rnd.randrange(3, 51))
+            env = dict(initial_state(contract).env, rsi=rsi, rcx=(rnd.choice((-3, 0, 1, 2)), 12))
+            x = Aff.of(rnd.randrange(-4, 9), {'rsi': rnd.choice((0, 1, 1, 2, 4))})
+            a = rnd.choice((exact(x), iv(Aff(rnd.randrange(-2, 2)), x), iv(x, x + rnd.randrange(1, 9)), iv(None, x), iv(Aff(0), x)))
+            y = Aff.of(0, {'rcx': 1})
+            d = rnd.choice((exact(y), exact(Aff(rnd.choice((1, 2, 3, 4, 7, 8, -2)))), iv(Aff(rnd.randrange(-1, 3)), y), iv(Aff(1), Aff(9))))
+            top = rnd.choice((exact(Aff(0)), exact(Aff(0)), exact(Aff(1)), iv(None, None)))
+            m = Syms({'rsi': rnd.randint(*env['rsi']), 'rcx': rnd.randint(*env['rcx'])})
+            cpu, regs = Cpu([rnd.getrandbits(64) for _ in range(16)]), {}
+            for r, i in ((0, a), (1, d), (2, top)):
+                lo = _eval(i.lo, m) if i.lo is not None else -20
+                hi = _eval(i.hi, m) if i.hi is not None else lo + 20
+                if lo > hi:
+                    break
+                cpu.r[r], regs[r] = rnd.randint(lo, hi) & M64, Val(None, i)
+            else:
+                st = initial_state(contract)
+                st.env = env
+                for r, v in regs.items():
+                    st.regs[r] = v
+                was = (list(cpu.r), regs)
+                try:
+                    execute(ins, cpu, Mem())
+                except Fault:
+                    continue
+                (_, st), = step(ins, st, Ctx(contract, {}))
+                for r in (0, 2):
+                    i = st.regs[r].iv
+                    self.assertIsNone(st.regs[r].reg)
+                    told[r] += i.hi is not None and bool(i.hi.t)
+                    got = cpu.r[r]
+                    self.assertTrue(any((i.lo is None or _eval(i.lo, m) <= v) and (i.hi is None or v <= _eval(i.hi, m)) and
+                                        (i.st <= 1 or (v - _eval(i.an, m)) % i.st == 0) for v in (got, got - (1 << 64))),
+                                    (code.hex(), was, m, r, st.regs[r], got))
+        self.assertGreater(min(told.values()), 500)
+
+    def test_high_halves_of_products(self):
+        """What mul and mulx leave above the low half, and a quotient of any word by a constant, against the arithmetic."""
+        from emu import Cpu, Mem, Fault, execute
+        from mcv.contract import Contract
+        from mcv.domain import Aff, Val, TOP, iv, exact
+        from mcv.semantics import Ctx, initial_state, step
+        rnd, told, num = random.Random(8), 0, lambda c: Val(None, exact(Aff(c)))
+        contract = Contract('f', {'args': {'rsi': {'int': [0, 9]}}})
+        # mul rcx, mul ecx; imul rcx, imul ecx (signed: another high half); mulx rbx, rax, rcx and the same of 32 bits; div rcx, div ecx
+        codes = {'48f7e1': (0, 2, 2, 8), 'f7e1': (0, 2, 2, 4),
+                 '48f7e9': (0, 2, 2, 8), 'f7e9': (0, 2, 2, 4), 'c4e2fbf6d9': (2, 3, 3, 8), 'c4e27bf6d9': (2, 3, 3, 4),
+                 '48f7f1': (0, 2, 0, 8), 'f7f1': (0, 2, 0, 4)}
+
+        def operand():
+            """A range of words (or any, or one), and a word in it."""
+            kind, size = rnd.randrange(4), 1 << rnd.choice((3, 8, 31, 32, 33, 62, 63))
+            if kind == 0:
+                return TOP, rnd.choice((rnd.getrandbits(64), M64, 1 << 63))
+            if kind == 1:
+                c = rnd.choice((0xCCCCCCCCCCCCCCCD, 0xCCCCCCCD, 10, 1, 0, 3, M64, rnd.getrandbits(64)))
+                return Val(None, exact(Aff(c - (1 << 64) if c >> 63 else c))), c
+            lo = rnd.randrange(size) if kind == 2 else -rnd.randrange(1, 5)
+            hi = min(lo + rnd.randrange(size), (1 << 63) - 1)
+            return Val(None, iv(Aff(lo), Aff(hi))), rnd.choice((lo, hi, rnd.randint(lo, hi))) & M64
+        for _ in range(15000):
+            code = rnd.choice(sorted(codes))
+            one, scratch, out, w = codes[code]
+            st, cpu = initial_state(contract), Cpu([rnd.getrandbits(64) for _ in range(16)])
+            (a, x), (b, y) = operand(), operand()
+            st.regs[one], cpu.r[one], st.regs[1], cpu.r[1] = a, x, b, y
+            if 'f7f1' in code:
+                st.regs[2], cpu.r[2] = rnd.choice(((num(0), 0), (num(0), 0), (num(1), 1), (TOP, 2)))
+            try:
+                execute(decode(bytes.fromhex(code), 0, 0), cpu, Mem())
+            except Fault:
+                continue
+            (_, st), = step(decode(bytes.fromhex(code), 0, 0), st, Ctx(contract, {}))
+            v, got = st.regs[out], cpu.r[out]
+            self.assertIsNone(v.reg)
+            lo, hi = v.iv.lo, v.iv.hi
+            if lo is not None and hi is not None:
+                told += hi.c < (1 << (8 * w - 1))
+                self.assertTrue(any(lo.c <= g <= hi.c for g in (got, got - (1 << 64))), (code, a, x, b, y, v, got))
+        self.assertGreater(told, 4000)
+
+    def test_condition_bytes_on_every_path(self):
+        """Comparisons, setcc bytes, tests of them, cmov and branches, with what they spoke of overwritten in between:
+        what a path knows holds of every run that takes it."""
+        from emu import Cpu, Mem, execute
+        from mcv.contract import Contract
+        from mcv.domain import Aff, Val, TOP, iv, exact, derived, quotient
+        from mcv.semantics import Ctx, initial_state, step
+        rnd, contract = random.Random(11), Contract('f', {'args': {'rsi': {'int': [0, 700]}, 'rdi': {'ptr': 16, 'write': True}}})
+        conds, told, decided = (2, 3, 4, 5, 6, 7, 12, 13, 14, 15), 0, 0
+
+        def code():
+            """One instruction about rax, rcx and rdx."""
+            a, b, k, cc = rnd.randrange(3), rnd.randrange(3), rnd.randrange(12), rnd.choice(conds)
+            rm = 0xC0 | b << 3 | a
+            if k < 2:
+                return bytes([0x48, 0x81, 0xF8 | a]) + rnd.choice((0, 1, 200, 500)).to_bytes(4, 'little')
+            if k == 2:
+                return bytes([0x48, 0x39, rm])
+            if k < 5:
+                return bytes([0x0F, 0x90 | cc, 0xC0 | a])
+            if k < 7:
+                return bytes([rnd.choice((0x84, 0x84, 0x20, 0x08)), 0xC0 | a << 3 | a if rnd.random() < .6 else rm])
+            if k == 7:
+                return bytes([0xB8 | a]) + rnd.choice((0, 1, 300)).to_bytes(4, 'little')
+            if k == 8:
+                return bytes([0x48, 0x0F, 0xB6, 0xC0 | a << 3 | b])
+            if k == 9:
+                return bytes([0x48, 0x0F, 0x40 | cc, 0xC0 | a << 3 | b])
+            if k == 10:
+                return rnd.choice((bytes([0x48, 0x89, rm]), bytes([0x48, 0x3B, 0x07 | a << 3]), bytes([0x48, 0x89, 0x07 | a << 3])))
+            return bytes([0x70 | rnd.choice((4, 5, 4, 5, cc)), 0x10])
+        for _ in range(6000):
+            insns = [decode(c, 0, 0) for c in [code() for _ in range(rnd.randint(3, 8))] + [bytes([0x70 | rnd.choice((4, 5)), 0x10])]]
+            cx, st, start = Ctx(contract, {}), initial_state(contract), []
+            cx.split, cx.fork = rnd.random() < .5, rnd.random() < .5
+            for r in range(3):
+                kind, hi = rnd.randrange(4), rnd.choice((1, 255, 600, 1000))
+                st.regs[r] = TOP if not kind else Val(None, exact(Aff.of(0, {'rsi': 1}))) if kind == 1 else Val(None, iv(Aff(0), Aff(hi)))
+                start.append((kind, hi))
+            states = [((), st)]  # (which way each branch went, the state there)
+            for i in insns:
+                out = []
+                for way, s in states:
+                    for target, s2 in step(i, s, cx):
+                        out.append((way + ((target is not None),) if i.mnem == 'jcc' else way, s2))
+                states = out
+            for _ in range(12):
+                cpu, mem, way = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem(), ()
+                cpu.r[6] = rnd.choice((0, 1, 200, 500, 700, rnd.randint(0, 700)))
+                cpu.r[7], cpu.r[4] = 0x10000, 0x20000
+                mem.add(0x10000, rnd.choice((0, 1, 200, 500)).to_bytes(8, 'little') + bytes(8), True)
+                for r, (kind, hi) in enumerate(start):
+                    cpu.r[r] = cpu.r[6] if kind == 1 else rnd.choice((0, 1, 500, 256)) if not kind else rnd.choice((0, hi, min(500, hi), rnd.randint(0, hi)))
+                rsi = cpu.r[6]
+                for i in insns:
+                    cpu.rip = 0
+                    if i.mnem == 'jcc':
+                        way += (cpu.cond(i.cc),)
+                    else:
+                        execute(i, cpu, mem)
+
+                def sym(x):
+                    d, q = derived(x), quotient(x)
+                    return value(d[0]) % d[1] if d else value(q[0]) // q[1] if q else {'rsi': rsi}[x]
+
+                def value(e):
+                    return e.c + sum(k * sym(x) for x, k in e.t)
+
+                def holds(s):
+                    if any(sym(x[:-1]) % v[0] != v[1] if x[-1] == '%' else not v[0] <= sym(x) <= v[1]
+                           for x, v in s.env.items() if 'rsi' in x) or \
+                            any(value(f) > 0 for f in s.env.get('<=', ())):
+                        return False
+                    return all(v.reg is None and any((v.iv.lo is None or value(v.iv.lo) <= g) and (v.iv.hi is None or g <= value(v.iv.hi))
+                                                     for g in (cpu.r[r], cpu.r[r] - (1 << 64))) for r, v in enumerate(s.regs[:3]))
+                here = [s for w, s in states if w == way]
+                self.assertTrue(any(map(holds, here)), ([fmt(i) for i in insns], start, way, rsi, cpu.r[:3], [(s.env, s.regs[:3]) for s in here]))
+                told += any(v.iv.hi is not None for s in here for v in s.regs[:3])
+                decided += len({w for w, _ in states}) < 1 << len(way)
+        self.assertGreater(told, 30000)
+        self.assertGreater(decided, 10000)
+        for second in ('0f9dc0', '480f4dc6'):  # (one setcc, or one cmov, parts a walk in two; the next does not)
+            cx, states = Ctx(contract, {}), [initial_state(contract)]
+            cx.split = cx.fork = True
+            for i in ('4881fef4010000', second, '4881fe2c010000', second):  # cmp rsi, 500; setge al; cmp rsi, 300; setge al
+                states = [s2 for s in states for _, s2 in step(decode(bytes.fromhex(i), 0, 0), s, cx)]
+            self.assertEqual(len(states), 2)
+
+    def test_lane_sums_and_reads(self):
+        """What is added to a lane, and what a general register gets from one."""
+        from mcv.contract import Contract
+        from mcv.domain import Aff, Val, exact, TOP
+        from mcv.semantics import Ctx, initial_state, lane_add, step
+        x, y = Aff.of(1, {'rsi': 1}), Aff.of(2, {'rdx': 4})
+        self.assertEqual(lane_add(('e', x, False), ('e', y, False)), ('e', x + y, False))
+        for p, q in ((True, False), (False, True), (True, True)):  # (a flipped sign bit is no part of a sum)
+            self.assertIsNone(lane_add(('e', x, p), ('e', y, q)))
+        self.assertEqual(lane_add(('r', 3, 2, False), ('e', Aff(5), False)), ('r', 3, 7, False))
+        self.assertEqual(lane_add(('e', Aff(-5), False), ('r', 3, 2, False)), ('r', 3, -3, False))
+        self.assertIsNone(lane_add(('r', 3, 2, True), ('e', Aff(5), False)))
+        self.assertIsNone(lane_add(('r', 3, 2, False), ('e', x, False)))
+        contract = Contract('f', {'args': {'rsi': {'int': [0, 9]}}})
+        for code, lane in (('66480f7ec8', 0), ('c4e1f97ec8', 0), ('66480f3a16c800', 0), ('66480f3a16c801', 1), ('c4e3f916c801', 1)):
+            for flipped in (False, True):  # movq rax, xmm1 and pextrq rax, xmm1, 0 or 1, with VEX and without
+                st = initial_state(contract)
+                st.lanes = {1: (('e', x, flipped), ('e', y, flipped), None, None)}
+                (_, st), = step(decode(bytes.fromhex(code), 0, 0), st, Ctx(contract, {}))
+                self.assertEqual(st.regs[0], TOP if flipped else Val(None, exact((x, y)[lane])), (code, flipped))
+
+    def test_split_before_a_point(self):
+        """A cmov right before a certificate point: both outcomes must be what the invariant there says."""
+        from mcv.contract import Contract, Function
+        code = bytes.fromhex('31c0' '4883fe05' '480f47c6' '488b04c7' 'c3')  # rax = rsi > 5 ? rsi : 0; return rdi[rax]
+        fn = Function('f', 0x1000, code)
+        contract = Contract('f', {'args': {'rdi': {'ptr': '8*rsi'}, 'rsi': {'int': [1, 100]}}})
+        zero, same = ({'regs': {'rax': [None, v]}, 'env': {'rsi': [1, 100]}} for v in (0, 'rsi'))
+        wide = Contract('f', {'args': {'rdi': {'ptr': '8*rsi+8'}, 'rsi': {'int': [1, 100]}}})
+        self.assertEqual(verify_function(fn, wide, {}, {'points': {'10': [zero, same]}}), 5)
+        for one in (zero, same):
+            self.assertRaisesRegex(Reject, 'does not imply the invariant', verify_function, fn, wide, {}, {'points': {'10': one}})
+        self.assertRaisesRegex(Reject, 'outside region', verify_function, fn, contract, {}, {'points': {'10': [zero, same]}})
+
+    def test_vector_words(self):
+        """The words of vector registers that moves, shuffles and additions leave, against the emulator."""
+        from emu import execute
+        from types import SimpleNamespace
+        from mcv.domain import Aff
+        from mcv.semantics import word_moves, lane_const
+        rnd, seen = random.Random(5), {}
+        two = ('paddq', 'punpcklqdq', 'punpckhqdq', 'pxor', 'xorps')
+        one = ('movdqa', 'movups', 'movapd', 'movq', 'movddup')
+        for _ in range(6000):
+            vex, wide = rnd.random() < .5, rnd.random() < .4
+            b = rnd.choice(two + one + ('pshufd', 'pbroadcastq'))
+            if b == 'pbroadcastq':
+                vex = True
+            w = 'y' if vex and wide and b not in ('movq', 'movddup') else 'x'
+            d, p, q = rnd.randrange(3), rnd.randrange(3), rnd.randrange(3)
+            ops = [(w, d), ('x' if b == 'pbroadcastq' else w, p)]
+            if b in two:
+                ops = [(w, d), (w, p), (w, q)] if vex else [(w, d), (w, q)]
+            if b == 'pshufd':
+                ops.append(('i', rnd.choice((0x44, 0xEE, 0x4E, 0xE4, 0x1B, 0x40))))
+            words = [[rnd.choice((0, 1, -1, 1 << 62, -(1 << 63), rnd.getrandbits(40))) for _ in range(4)] for _ in range(3)]
+            known = [tuple(('e', Aff(x), False) if rnd.random() < .8 else None for x in ws) for ws in words]
+            c = Cpu([0] * 16)
+            for r, ws in enumerate(words):
+                c.x[r], c.xh[r] = (ws[0] & M64) | (ws[1] & M64) << 64, (ws[2] & M64) | (ws[3] & M64) << 64
+            ins = SimpleNamespace(mnem='v' * vex + b, ops=tuple(ops), w=0, addr=0, size=0, target=None, cc=None)
+            got = word_moves(ins, SimpleNamespace(lanes=dict(enumerate(known)), env={}, regs=None), None)
+            execute(ins, c, Mem())
+            if got is None:
+                continue
+            self.assertEqual(len(got), 4)
+            for k, t in enumerate(got):
+                word = (c.x[d] if k < 2 else c.xh[d]) >> 64 * (k % 2) & M64
+                if t is not None:
+                    self.assertEqual(lane_const(t) & M64, word, (ins.mnem, ops, k))
+                    seen[ins.mnem, k] = True
+        for b in two + one + ('pshufd',):
+            self.assertTrue(all((b, k) in seen for k in range(2)) and ('v' + b, 1) in seen, b)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
+class AlignTest(PairTest):
+    """align.s: pairs for a stack pointer rounded down to a multiple of 32, and for calls of such functions."""
+    NEVER_FAULT = {'bad_no_promise': 'the test enters it with the stack the frame is just enough for',
+                   'bad_too_far': 'the frame is enough: it is the verifier that does not follow it',
+                   'bad_call_off': 'the callee moves the stack pointer by another distance, for which the frame is enough too',
+                   'bad_call_unpromised': 'the same', 'bad_tail_unpromised': 'the same'}
+
+    def setUp(self):
+        self.elf = build('align', ['align.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'align.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 15)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+        for name, text in (('bad_no_promise', 'does not say "aligned"'), ('bad_frame', 'leaves the frame'), ('bad_too_far', 'too far'),
+                           ('bad_return_address', 'outside the frame'), ('bad_old_slot', 'through'), ('bad_branches', 'region rdi'),
+                           ('bad_call_off', 'call with the stack not aligned'), ('bad_call_unpromised', 'call with the stack not aligned'),
+                           ('bad_tail_unpromised', 'tail call with the stack not aligned')):
+            self.assertIn(text, results[name] or 'accepted', name)
+
+    def test_contract(self):
+        from mcv.contract import Contract
+        self.assertFalse(Contract('f', {}).aligned)
+        self.assertEqual(Contract('f', {'aligned': True}).entry_env, {'rsp%': (16, 8)})
+        for bad in (1, 'yes', None, 16):
+            self.assertRaisesRegex(ValueError, 'bad aligned', Contract, 'f', {'aligned': bad})
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
@@ -2020,6 +2374,127 @@ class MaskTest(PairTest):
 
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
+class GatherTest(PairTest):
+    """gather.s: reads of a table at the indices in a vector register, bounded by what made them small."""
+
+    def setUp(self):
+        self.elf = build('gather', ['gather.s'], ['gcc'])
+        self.contracts, self.funcs, self.callees = load(self.elf, 'gather.json')
+
+    def test_safe_accepted_unsafe_rejected(self):
+        cert = certify_all(self.contracts, self.funcs, self.callees)
+        results = verify_all(self.contracts, self.funcs, self.callees, cert, out=None)
+        self.assertEqual(len(results), 34)
+        for name, why in results.items():
+            if name.startswith('ok_'):
+                self.assertIsNone(why, '%s: %s' % (name, why))
+            else:
+                self.assertRegex(why or '%s was accepted' % name, 'gather.*(outside region|unbounded offset)')
+
+    def test_index_is_signed(self):
+        """An index of 4 bytes that may be anything may be negative, so no table is large enough for it."""
+        spec = os.path.join(_dir.name, 'huge.json')
+        for name, table, fine in (('bad_any', 4 << 32, False), ('bad_shift_signed', 4 << 32, False), ('bad_shift', 32, True)):
+            with open(spec, 'w') as f:
+                json.dump({'functions': {name: {'args': {'rdi': {'ptr': table}, 'rsi': {'ptr': 32}}}}}, f)
+            contracts, funcs, callees = load(self.elf, spec)
+            cert = certify_all(contracts, {name: funcs[name]}, callees)
+            why = verify_all(contracts, {name: funcs[name]}, callees, cert, out=None)[name]
+            if fine:
+                self.assertIsNone(why)
+            else:
+                self.assertIn('unbounded offset', why or 'accepted')
+
+    def test_decoding(self):
+        for code, text in (('c4 e2 6d 90 04 8f', 'vpgatherdd ymm0,dword[rdi+ymm1*4],ymm2'),
+                           ('c4 e2 69 90 04 8f', 'vpgatherdd xmm0,dword[rdi+xmm1*4],xmm2'),
+                           ('c4 e2 ed 90 04 cf', 'vpgatherdq ymm0,qword[rdi+xmm1*8],ymm2'),
+                           ('c4 e2 6d 91 04 8f', 'vpgatherqd xmm0,dword[rdi+ymm1*4],xmm2'),
+                           ('c4 e2 ed 93 44 cf 08', 'vgatherqpd ymm0,qword[rdi+ymm1*8+8],ymm2'),
+                           ('c4 e2 ed 92 04 cf', 'vgatherdpd ymm0,qword[rdi+xmm1*8],ymm2'),
+                           ('c4 e2 69 93 04 a7', 'vgatherqps xmm0,dword[rdi+xmm4*4],xmm2'),   # (index 4 is xmm4, not none)
+                           ('c4 02 35 90 04 c8', 'vpgatherdd ymm8,dword[r8+ymm9*8],ymm9'),
+                           ('c4 02 2d 90 04 c8', 'vpgatherdd ymm8,dword[r8+ymm9*8],ymm10'),
+                           ('c4 e2 6d 92 04 8d 10 00 00 00', 'vgatherdps ymm0,dword[ymm1*4+16],ymm2')):
+            code = bytes.fromhex(code)
+            if 'ymm9*8],ymm9' in text:  # one register as index and mask
+                with self.assertRaisesRegex(Unsupported, 'used twice'):
+                    decode(code, 0, 0)
+                continue
+            ins = decode(code, 0, 0)
+            self.assertEqual((fmt(ins), ins.size), (text, len(code)))
+        for code, why in (('c4 e2 75 90 04 8f', 'used twice'), ('c4 e2 7d 90 04 8f', 'used twice'),
+                          ('c4 e2 6d 90 04 87', 'used twice'),                              # the destination as index
+                          ('c4 e2 6d 90 c1', 'without a vector index'), ('c4 e2 6d 90 07', 'without a vector index'),
+                          ('c4 e2 6c 90 04 8f', 'opcode'), ('66 0f 38 90 04 8f', 'opcode')):  # no 66; no VEX
+            with self.assertRaisesRegex(Unsupported, why, msg=code):
+                decode(bytes.fromhex(code), 0, 0)
+
+    def test_bounds(self):
+        """settle, bounds and small_result against registers of small widths, byte by byte."""
+        from types import SimpleNamespace
+        from mcv.domain import Aff
+        from mcv.semantics import settle, bounds, small_result, ANY, WIDTHS
+        rnd = random.Random(3)
+        most = lambda b: tuple(max(int.from_bytes(b[i:i + n], 'little') for i in range(0, len(b), n)) for n in WIDTHS)
+        under = lambda b, bs, msg: self.assertTrue(all(x <= y for x, y in zip(most(b), bs)), (msg, b.hex(), bs))
+        lanes = lambda b: tuple(('e', Aff(int.from_bytes(b[i:i + 8], 'little', signed=True)), False) for i in range(0, 32, 8))
+        reg = lambda: bytes(rnd.choice((0, 0, 1, 3, 15, 127, 128, 255)) for _ in range(32))
+        join = lambda es, n: b''.join(e.to_bytes(n, 'little') for e in es)
+        elems = lambda b, n: [int.from_bytes(b[i:i + n], 'little') for i in range(0, len(b), n)]
+        for _ in range(3000):
+            p, q = reg(), reg()
+            self.assertEqual(bounds(SimpleNamespace(small={}, lanes={1: lanes(p)}), ('y', 1)), most(p))
+            self.assertEqual(bounds(SimpleNamespace(small={}, lanes={1: lanes(p)}), ('x', 1)), most(p[:16]))
+            k = rnd.randrange(4)  # one of the true bounds alone, and what follows from it
+            small = {r: settle([m if j == k else top for j, (m, top) in enumerate(zip(most(b), ANY))]) for r, b in ((1, p), (2, q))}
+            under(p, small[1], 'settle')
+            st = SimpleNamespace(small=small, lanes={})
+            run = lambda m, *ops: small_result(SimpleNamespace(mnem=m, ops=ops), st)
+            under(bytes(x & y for x, y in zip(p, q)), run('vpand', ('y', 0), ('y', 1), ('y', 2)), 'vpand')
+            under(p[16:], run('vextracti128', ('x', 0), ('y', 1), ('i', 1)), 'vextracti128')
+            for m, a, b in (('bw', 1, 2), ('bd', 1, 4), ('bq', 1, 8), ('wd', 2, 4), ('wq', 2, 8), ('dq', 4, 8)):
+                under(join(elems(p[:32 * a // b], a), b), run('vpmovzx' + m, ('y', 0), ('x', 1)), m)
+            for m, n in (('w', 2), ('d', 4), ('q', 8)):
+                c = rnd.choice((0, 1, 7, 8, 8 * n - 1, 8 * n, 200))
+                under(join([x >> c for x in elems(p, n)], n), run('vpsrl' + m, ('y', 0), ('y', 1), ('i', c)), (m, c))
+        self.assertEqual(bounds(SimpleNamespace(small={}, lanes={}), ('m', 7, None, 1, 0, 32)), ANY)
+        # the others against the emulator (which test_fuzz holds against qemu)
+        import emu_avx
+        two = ['vpunpck%s%s' % (h, n) for h in 'lh' for n in ('bw', 'wd', 'dq', 'qdq')] + \
+              ['vpor', 'vpxor', 'vpaddb', 'vpaddw', 'vpaddd', 'vpaddq']
+        imm = ['vpshuflw', 'vpshufhw', 'vpshufd', 'vpsrldq', 'vpslldq', 'vpsllw', 'vpslld', 'vpsllq']
+        useful = set()
+        for _ in range(120):
+            p, q = (bytes(x & rnd.choice((0, 1, 7, 127, 255)) if i % n == 0 else 0 for i, x in enumerate(reg()))
+                    for n in (rnd.choice((1, 2, 4, 8)),) * 2)
+            for w, size in (('x', 16), ('y', 32)):
+                a, b = p[:size], q[:size]
+                forms = [(m, (w, 0), (w, 1), (w, 2)) for m in two]
+                forms += [(m, (w, 0), (w, 1), ('i', rnd.choice((0, 1, 2, 4, 6, 8, 12, 16, 27, 78, 200, 255)))) for m in imm]
+                forms += [(m, (w, 0), (w, 1), (w, 2), ('i', rnd.choice((0, 2, 4, 8, 12, 15, 20, 24, 33, 170)))) for m in ('vpalignr', 'vpblendd')]
+                if w == 'y':
+                    forms += [('vpermq', ('y', 0), ('y', 1), ('i', rnd.randrange(256))),
+                              ('vinserti128', ('y', 0), ('y', 1), ('x', 2), ('i', rnd.randrange(2)))]
+                for m, *ops in forms:
+                    c = SimpleNamespace(x=[0] * 3, xh=[0] * 3)
+                    for r, v in ((1, a), (2, b)):
+                        c.x[r], c.xh[r] = int.from_bytes(v[:16], 'little'), int.from_bytes(v[16:], 'little')
+                    ins = SimpleNamespace(mnem=m, ops=tuple(ops), w=0, addr=0, size=0)
+                    emu_avx.execute(ins, c, None, None, None, None, None)
+                    k = rnd.randrange(4)
+                    st = SimpleNamespace(lanes={}, small={r: settle([x if j == k else top for j, (x, top) in enumerate(zip(most(v), ANY))])
+                                                          for r, v in ((1, a), (2, b))})
+                    got = small_result(ins, st)
+                    under(c.x[0].to_bytes(16, 'little') + c.xh[0].to_bytes(16, 'little'), got, (m, ops))
+                    if got != ANY:
+                        useful.add(m)
+        self.assertEqual(useful, set(two + imm) | {'vpalignr', 'vpblendd', 'vpermq', 'vinserti128'})
+        for m in ('vpaddsb', 'vpsubd', 'vpsrad', 'vpmovsxbd', 'pand', 'vpandn', 'por', 'vpermd'):
+            self.assertIsNone(small_result(SimpleNamespace(mnem=m, ops=(('y', 0), ('y', 1), ('i', 1))), st), m)
+
+
+@unittest.skipUnless(have('gcc'), 'needs gcc')
 class TableTest(PairTest):
     """jt.s: pairs for jumps through tables of relative offsets and of addresses (and bit tests)."""
     NEVER_FAULT = {'bad_writable_table': 'the table is as written; the point is that it might not have been',
@@ -2216,11 +2691,13 @@ class ClampTest(PairTest):
                     needed += 1
         self.assertGreaterEqual(needed, 4)  # (some are implied by another, at the returns)
         for k, cases in many.items():
-            for bad, text in (([], 'too many cases'), (cases * 9, 'too many cases'), ([cases[0], 7], 'malformed')):
+            for bad, text in (([], 'too many cases'), ((cases * 33)[:33], 'too many cases'), ([cases[0], 7], 'malformed')):
                 forged = copy.deepcopy(cert)
                 forged['points'][k] = bad
                 with self.assertRaisesRegex(Reject, text):
                     verify_function(fn, c, callees, forged)
+            forged['points'][k] = (cases * 32)[:32]  # (as many as there may be)
+            verify_function(fn, c, callees, forged)
         k = next(iter(many))  # a case that is not true is harmless only if nothing has to imply it: adding a
         forged = copy.deepcopy(cert)  # false one (an impossible range) changes nothing, as no state implies it
         false = copy.deepcopy(many[k][0])
@@ -2625,6 +3102,20 @@ def reaches(funcs, name):
     return out
 
 
+_RELATED = {}
+
+
+def related(tag, cmd):
+    """relate.c built by cmd and certified, once for all tests: without the known gaps, and with the unsafe
+    functions at two settings only (a rejection is what takes the analyzer long)."""
+    if tag not in _RELATED:
+        contracts, funcs, callees = load(build('relate-' + tag, ['relate.c'], cmd), 'relate.json')
+        contracts = {n: c for n, c in contracts.items()
+                     if (tag, n) not in KNOWN_GAPS and (not n.startswith('bad_') or tag in ('gcc-O2', 'clang-O2'))}
+        _RELATED[tag] = contracts, funcs, callees, json.loads(json.dumps(certify_all(contracts, funcs, callees, jobs=min(16, os.cpu_count() or 1))))
+    return _RELATED[tag]
+
+
 def make_run(contracts, funcs, name, rnd, small=24):
     """Random concrete entry state satisfying the contract. Returns (cpu, mem, buffers, ints)."""
     c = contracts[name]
@@ -2697,7 +3188,7 @@ def make_run(contracts, funcs, name, rnd, small=24):
             if a is not None and sec.addr <= a < sec.addr + sec.size:
                 o = a - sec.addr
                 mem.add(a, sec.data[o:o + size] if sec.data else bytes(size), w)
-    top = 0x7fff0000
+    top = 0x7fff0000 + (8 + 16 * rnd.randrange(2) if c.aligned else 0)
     mem.add(top - c.frame, bytes(c.frame) + SENTINEL.to_bytes(8, 'little'), True)  # exactly the frame + return address
     cpu.r[RSP] = top
     return cpu, mem, bufs, ints
@@ -2705,10 +3196,11 @@ def make_run(contracts, funcs, name, rnd, small=24):
 
 @unittest.skipUnless(have('gcc'), 'needs gcc')
 class SoundnessTest(unittest.TestCase):
-    def run_all(self, prog, tag, cmd, runs=40, base=None):
-        contracts, funcs, callees = load(build('%s-%s' % (prog, tag), [prog + '.c'], cmd, *([base] if base else [])),
-                                         prog + '.json')
-        cert = certify_all(contracts, funcs, callees)
+    def run_all(self, prog, tag, cmd, runs=40, base=None, given=None):
+        if given is None:
+            given = load(build('%s-%s' % (prog, tag), [prog + '.c'], cmd, *([base] if base else [])), prog + '.json')
+            given += (certify_all(*given),)
+        contracts, funcs, callees, cert = given
         results = verify_all(contracts, funcs, callees, cert, out=None)
         by_addr = {f.addr: f for f in funcs.values()}
         points = parsed(cert, contracts, funcs, callees)
@@ -2775,6 +3267,68 @@ class SoundnessTest(unittest.TestCase):
             t = sum(words('rdx', 8))
             self.assertEqual(out(8)[::2], [wrap(x + t) for x in words('rsi', 8)])
             self.assertEqual(out(8)[1::2], words('rdi', 8)[1::2])
+        elif name in ('find4', 'find8', 'find1'):
+            size, low = int(name[4]), 15 if name == 'find4' else (1 << 8 * int(name[4])) - 1
+            a = [x & low for x in words('rdi', size, False)] + [before[2] & low]
+            self.assertEqual(rax, a.index(before[2] & low))
+        elif name == 'last8':
+            a = [before[2]] + words('rdi', 8, False)
+            self.assertEqual(rax, (len(a) - a[::-1].index(before[2]) - 2) & M64)
+        elif name == 'eq4':
+            self.assertEqual(rax & 0xFFFFFFFF, words('rdi', 4) == words('rsi', 4))
+        elif name == 'sorted':
+            self.assertEqual(rax & 0xFFFFFFFF, words('rdi', 4) == sorted(words('rdi', 4)))
+        elif name in ('lower', 'bsearch4'):  # (the data are in no order: the search still goes one way)
+            a, x, lo, hi = words('rdi', 8 if name == 'lower' else 4), before[2], 0, ints['rsi']
+            x = x - (1 << 64) * (x >> 63) if name == 'lower' else (x & 0xFFFFFFFF) - (1 << 32) * (x >> 31 & 1)
+            if name == 'lower':
+                while lo < hi:
+                    m = lo + (hi - lo) // 2
+                    lo, hi = (m + 1, hi) if a[m] < x else (lo, m)
+            else:
+                hi, found = hi - 1, -1
+                while lo <= hi and found < 0:
+                    m = (lo + hi) // 2
+                    lo, hi, found = (lo, hi, m) if a[m] == x else (m + 1, hi, -1) if a[m] < x else (lo, m - 1, -1)
+                lo = found
+            self.assertEqual(rax, lo & M64)
+        elif name == 'merge':
+            a, b, want = words('rsi', 8), words('rdx', 8), []
+            while a and b:
+                want.append(a.pop(0) if a[0] <= b[0] else b.pop(0))
+            self.assertEqual(out(8), want + a + b)
+        elif name == 'dedupe':
+            a = words('rdi', 8)
+            want = [x for i, x in enumerate(a) if not i or x != a[i - 1]]
+            self.assertEqual((rax, out(8)[:len(want)]), (len(want), want))
+        elif name == 'keep_pos':
+            want = [x for x in words('rsi', 4) if x > 0]
+            self.assertEqual((rax, out(4)[:len(want)]), (len(want), want))
+        elif name == 'hex':
+            self.assertEqual(bytes(mem.regions[0][1]).decode(), bufs['rsi'][1].hex())
+        elif name == 'rev1':
+            self.assertEqual(bytes(mem.regions[0][1]), bufs['rdi'][1][::-1])
+        elif name in ('bubble', 'selsort'):
+            size = 4 if name == 'bubble' else 8
+            self.assertEqual(out(size), sorted(words('rdi', size)))
+        elif name == 'popc':
+            self.assertEqual(rax, int.from_bytes(bufs['rdi'][1], 'little').bit_count())
+        elif name in ('xorkey', 'xorkey2'):
+            d, k = bufs['rdi'][1], bufs['rdx'][1]
+            self.assertEqual(bytes(mem.regions[0][1]), bytes(x ^ k[i % len(k)] for i, x in enumerate(d)) if k else d)
+        elif name == 'memfind':
+            h, p = bufs['rdi'][1], bufs['rdx'][1]
+            at = h.find(p)
+            self.assertEqual(rax, at if at >= 0 else len(h))
+        elif name == 'adler':
+            import zlib
+            self.assertEqual(rax & 0xFFFFFFFF, zlib.adler32(bufs['rdi'][1]))
+        elif name == 'rot':
+            a = words('rdi', 8)
+            self.assertEqual(out(8), a[1:] + a[:1])
+        elif name == 'upto':
+            a = words('rsi', 4) + [0]
+            self.assertEqual(out(4)[:a.index(0)], a[:a.index(0)])
         elif name == 'block4':
             self.assertEqual(out(8), [wrap(x + j) for x in words('rsi', 8) for j in range(4)])
         elif name == 'fill_rows':
@@ -2947,6 +3501,17 @@ class SoundnessTest(unittest.TestCase):
             with self.subTest(tag):
                 self.run_all('nest', tag, cmd, runs=25)
 
+    def test_early_exit_runs(self):
+        for tag, cmd in configs().items():
+            for extra in ([], ['-march=x86-64-v2'], ['-march=x86-64-v3']):
+                with self.subTest('%s %s' % (tag, extra)):
+                    self.run_all('search', '%s%s' % (tag, ''.join(extra)), cmd + extra, base=FP_BASE)
+
+    def test_related_counters_run(self):
+        for tag, cmd in configs().items():
+            with self.subTest(tag):
+                self.run_all('relate', tag, cmd, given=related(tag, cmd))
+
     def test_32bit_argument_invariants_hold_in_concrete_runs(self):
         for tag, cmd in configs().items():
             with self.subTest(tag):
@@ -3061,13 +3626,18 @@ class JobsTest(unittest.TestCase):
         for prog, spec in (('extra', 'extra.json'), ('mask', 'mask.json')):
             contracts, funcs, callees = load(build(prog, [prog + '.s'], ['gcc']), spec)
             alone = certify_all(contracts, funcs, callees)
-            self.assertEqual(json.dumps(alone), json.dumps(certify_all(contracts, funcs, callees, jobs=4)))
+            self.assertEqual(json.dumps(alone), json.dumps(certify_all(contracts, funcs, callees, jobs=min(16, os.cpu_count() or 1))))
             self.assertEqual(json.dumps(alone), json.dumps(certify_all(contracts, funcs, callees, jobs=1000)))
         for tag in ('gcc-O3', 'clang-O2'):  # (compiled loops: some need the analyzer's second or third attempt)
             if tag in configs():
                 contracts, funcs, callees = load(build('narrow-fp-' + tag, ['narrow.c'], configs()[tag], FP_BASE), 'narrow.json')
                 self.assertEqual(json.dumps(certify_all(contracts, funcs, callees)),
                                  json.dumps(certify_all(contracts, funcs, callees, jobs=8)), tag)
+        if 'clang-O1' in configs():  # (nor on what was analyzed before: an answer kept from then once saved an attempt its price)
+            contracts, funcs, callees = load(build('nest-v3-clang-O1', ['nest.c'], configs()['clang-O1'] + ['-march=x86-64-v3'], FP_BASE), 'nest.json')
+            one = {'pairs': contracts['pairs']}
+            first = json.dumps(certify_all(one, funcs, callees))
+            self.assertEqual(first, json.dumps(certify_all(one, funcs, callees)))
         elf = build('mask', ['mask.s'], ['gcc'])
         outs = []
         for jobs in ('1', '3'):

@@ -37,6 +37,8 @@ pub enum Op {
     I(i64),
     /// memory; with base Rip the displacement is absolute
     M { base: Base, idx: Option<u8>, scale: u8, disp: i64, size: u8 },
+    /// memory at an index in a vector register (a gather's): size is one element's, kind b'x' or b'y' the index's
+    V { base: Option<u8>, idx: u8, scale: u8, disp: i64, size: u8, kind: u8 },
     /// xmm register
     X(u8),
     /// ymm register
@@ -400,6 +402,12 @@ fn vec(d: &mut Dec, mp: u8, pfx: u8, op: u8, w: u8, l: u8, v: u8, legacy: bool) 
     } else if form == "rx" {
         let (_, rm, reg) = d.modrm(size)?;
         ops = vec![Op::R { i: reg, s: g }, kind(rm, b'x', size, g)];
+    } else if form == "vsib" {
+        let (mem, idx, reg) = vsib(d, sk, size, mnem)?;
+        if reg == v || reg == idx || v == idx {
+            return Err(format!("{} with a register used twice", mnem)); // (an invalid opcode)
+        }
+        ops = vec![vreg(dk, reg), mem, vreg(dk, v)];
     } else {
         let (_, rm, reg) = d.modrm(16)?;
         if rm.is_reg() {
@@ -473,6 +481,26 @@ fn vec(d: &mut Dec, mp: u8, pfx: u8, op: u8, w: u8, l: u8, v: u8, legacy: bool) 
     }
     let width = if matches!(ops.last(), Some(Op::I(_))) { 1 } else { g };
     Ok((mnem, ops, width))
+}
+
+/// A memory operand whose index is a vector register, that register, and the reg field.
+fn vsib(d: &mut Dec, kind: u8, size: u8, mnem: &str) -> Res<(Op, u8, u8)> {
+    let m = d.u8()?;
+    let (md, reg, rm) = (m >> 6, (m >> 3) & 7 | d.xr, m & 7);
+    if md == 3 || rm != 4 {
+        return Err(format!("{} without a vector index", mnem)); // (an invalid opcode)
+    }
+    let sib = d.u8()?;
+    let base = if sib & 7 == 5 && md == 0 { None } else { Some((sib & 7) | d.xb) };
+    let disp = if base.is_none() || md == 2 {
+        d.imm(4)?
+    } else if md == 1 {
+        d.imm(1)?
+    } else {
+        0
+    };
+    let idx = ((sib >> 3) & 7) | d.xx;
+    Ok((Op::V { base, idx, scale: 1 << (sib >> 6), disp, size, kind }, idx, reg))
 }
 
 fn vex_name(s: String) -> &'static str {
@@ -1067,26 +1095,29 @@ pub fn fmt_op(o: &Op) -> String {
                     format!("{}[rip:{:x}]", sz(size), disp)
                 };
             }
-            let mut s = match base {
-                Base::Reg(b) => REGS[b as usize].to_string(),
-                _ => String::new(),
-            };
-            if let Some(i) = idx {
-                if !s.is_empty() {
-                    s.push('+');
-                }
-                s.push_str(&format!("{}*{}", REGS[i as usize], scale));
-            }
-            if disp != 0 || s.is_empty() {
-                if s.is_empty() {
-                    s.push_str(&disp.to_string());
-                } else {
-                    s.push_str(&format!("{:+}", disp));
-                }
-            }
-            format!("{}[{}]", sz(size), s)
+            let b = if let Base::Reg(b) = base { Some(b) } else { None };
+            address(size, b, idx.map(|i| REGS[i as usize].to_string()), scale, disp)
+        }
+        Op::V { base, idx, scale, disp, size, kind } => {
+            address(size, base, Some(format!("{}mm{}", kind as char, idx)), scale, disp)
         }
     }
+}
+
+fn address(size: u8, base: Option<u8>, idx: Option<String>, scale: u8, disp: i64) -> String {
+    let mut s = base.map_or(String::new(), |b| REGS[b as usize].to_string());
+    if let Some(i) = idx {
+        if !s.is_empty() {
+            s.push('+');
+        }
+        s.push_str(&format!("{}*{}", i, scale));
+    }
+    if s.is_empty() {
+        s.push_str(&disp.to_string());
+    } else if disp != 0 {
+        s.push_str(&format!("{:+}", disp));
+    }
+    format!("{}[{}]", sz(size), s)
 }
 
 pub fn fmt(ins: &Insn) -> String {

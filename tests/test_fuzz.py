@@ -575,6 +575,16 @@ def gen_avx(rnd, avx2):
             continue  # (not a VEX form)
         if form == 'z':
             return [m]
+        if form == 'vsib':  # (the indices made -2 to 1, or 0 to 3 where they are 8 bytes: within the red zone)
+            if not avx2:
+                continue
+            size, dk, ik = rnd.choice([l0, l1])
+            dst, mask, idx = rnd.sample(VR, 3)
+            shift = 'vpsrad' if m.split('gather')[1][0] == 'd' else 'vpsrlq'
+            scale = rnd.choice([1, 2, 4, 8])
+            return ['%s ymm%d, ymm%d, %d' % (shift, idx, idx, 30 if shift == 'vpsrad' else 62),
+                    '%s %smm%d, [rsp%+d+%smm%d*%d], %smm%d' % (m, dk, dst, -72 if shift == 'vpsrad' else -88,
+                                                             ik, idx, scale, dk, mask)]
         fp = m in ('vbroadcastss', 'vbroadcastsd', 'vbroadcastf128', 'vpermilps', 'vpermilpd', 'vperm2f128',
                    'vblendps', 'vblendpd', 'vinsertf128', 'vextractf128', 'vextractps', 'vinsertps', 'vblendvps',
                    'vblendvpd', 'vptest', 'vmovddup', 'vmovsldup', 'vmovshdup', 'vlddqu', 'vmaskmovps', 'vmaskmovpd')

@@ -6,8 +6,13 @@ TRUSTED. A contract states what the caller guarantees at entry:
       "args":  {"rdi": {"ptr": "4*rsi", "write": false},   # region size in bytes
                 "rsi": {"int": [0, 1000000]}},            # signed 64-bit range
       "frame": 64,          # stack bytes below the entry rsp the function may use
-      "ret":   [0, 255]     # optional promise about rax
+      "ret":   [0, 255],    # optional promise about rax
+      "aligned": true       # the caller promises the stack alignment of the ABI
   }}}
+
+"aligned": at entry rsp is 8 more than a multiple of 16 (so it was a multiple of 16 before the
+call, as the ABI has it). Only a function that aligns its stack further needs it (and rsp, -32),
+and whoever calls such a function: each call is then checked for it.
 
 "globals": {"counter": {"write": true}, "table": {}} names the data objects (ELF
 symbols) the function may use through their addresses: it may write those marked
@@ -219,6 +224,11 @@ class Contract:
         self.frame = spec.get('frame', 256)
         if not (isinstance(self.frame, int) and 0 <= self.frame <= MAX_FRAME):
             raise ValueError('%s: bad frame' % name)
+        self.aligned = spec.get('aligned', False)
+        if not isinstance(self.aligned, bool):
+            raise ValueError('%s: bad aligned' % name)
+        if self.aligned:
+            self.entry_env['rsp%'] = (16, 8)
         g = spec.get('globals', {})
         if not isinstance(g, dict) or not all(isinstance(k, str) and isinstance(v, dict) and set(v) <= {'write'}
                                               and isinstance(v.get('write', False), bool) for k, v in g.items()):

@@ -111,9 +111,16 @@ pub fn sym(name: &str) -> Sym {
 
 /// (expression, modulus) for a derived symbol name, else None.
 pub fn derived(s: Sym) -> Option<Rc<(Aff, Int)>> {
-    if !s.0.starts_with("mod") {
-        return None;
-    }
+    if s.0.starts_with("mod") { inside(s) } else { None }
+}
+
+/// (expression, divisor) for the name of a quotient, else None.
+pub fn quotient(s: Sym) -> Option<Rc<(Aff, Int)>> {
+    if s.0.starts_with("div") { inside(s) } else { None }
+}
+
+/// The expression and the number in the name of a remainder or a quotient.
+fn inside(s: Sym) -> Option<Rc<(Aff, Int)>> {
     if let Some(d) = s.0.derived.get() {
         return d.clone();
     }
@@ -124,6 +131,21 @@ pub fn derived(s: Sym) -> Option<Rc<(Aff, Int)>> {
     let d = Some(Rc::new((inner, m)));
     let _ = s.0.derived.set(d.clone());
     d
+}
+
+/// e / m rounded down, as an expression (None if a name in it would be too long and short asks for that):
+/// what is a multiple of m in e comes out of the quotient, and what is left of e, if it is no number, has it named.
+pub fn divided(e: &Aff, m: Int, short: bool) -> Option<Aff> {
+    let out = Aff { c: fdiv(e.c, m), t: e.t.iter().filter(|(_, k)| fmod(*k, m) == 0).map(|(s, k)| (*s, fdiv(*k, m))).collect() };
+    let rest = Aff { c: fmod(e.c, m), t: e.t.iter().filter(|(_, k)| fmod(*k, m) != 0).copied().collect() };
+    if rest.t.is_empty() {
+        return Some(out);
+    }
+    let name = format!("div{}({})", m, rest);
+    if short && name.chars().count() > MAX_NAME {
+        return None;
+    }
+    Some(out.add(&Aff::var(sym(&name), 1)))
 }
 
 /// The canonical name of e mod m.
@@ -194,7 +216,7 @@ pub fn loop_syms(s: Sym) -> Rc<Vec<Sym>> {
     let mut out: Vec<Sym> = Vec::new();
     if is_loop_sym(s) {
         out.push(s);
-    } else if let Some(d) = derived(s) {
+    } else if let Some(d) = derived(s).or_else(|| quotient(s)) {
         for (x, _) in &d.0.t {
             for y in loop_syms(*x).iter() {
                 if !out.contains(y) {
@@ -234,8 +256,9 @@ impl Symbols {
         if self.plain {
             return false;
         }
-        // mod(\d{1,10})\((.+)\), the whole name; '.' does not match a newline
-        let Some(rest) = name.strip_prefix("mod") else { return false };
+        // (mod|div)(\d{1,10})\((.+)\), the whole name; '.' does not match a newline
+        let quot = name.starts_with("div");
+        let Some(rest) = name.strip_prefix(if quot { "div" } else { "mod" }) else { return false };
         let nd = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
         if !(1..=10).contains(&nd) || !rest[nd..].starts_with('(') || !rest.ends_with(')') {
             return false;
@@ -249,6 +272,7 @@ impl Symbols {
             return false;
         }
         match parse_aff_str(inner, self) {
+            Ok(e) if quot => divided(&e, m, true) == Some(Aff::var(sym(name), 1)),
             Ok(e) => !e.t.is_empty() && dsym(&e, m) == name, // only the canonical spelling
             Err(_) => false,
         }
@@ -452,7 +476,7 @@ impl Aff {
     /// Replace the symbols in sub by their expressions. A derived symbol built on a replaced one
     /// becomes the remainder of the new expression.
     pub fn subst(&self, sub: &[(Sym, Aff)]) -> Aff {
-        let hit = |x: Sym| sub.iter().any(|(y, _)| *y == x || (x.0.as_bytes()[0] == b'm' && x.0.contains(y.0.name)));
+        let hit = |x: Sym| sub.iter().any(|(y, _)| *y == x || (matches!(x.0.as_bytes()[0], b'm' | b'd') && x.0.contains(y.0.name)));
         if !self.t.iter().any(|(x, _)| hit(*x)) {
             return self.clone();
         }
@@ -471,6 +495,13 @@ impl Aff {
                     } else {
                         out.addc(e.c * *k)
                     };
+                    continue;
+                }
+            }
+            if let Some(d) = quotient(*x) {
+                let e = d.0.subst(sub);
+                if e != d.0 {
+                    out = out.add(&divided(&e, d.1, false).unwrap().scale(*k));
                     continue;
                 }
             }
@@ -654,8 +685,11 @@ pub fn srange(s: Sym, env: &EnvData) -> (Int, Int) {
     if let Some(r) = env.range(s) {
         return r;
     }
-    match derived(s) {
-        Some(d) => (0, d.1 - 1),
+    if let Some(d) = derived(s) {
+        return (0, d.1 - 1);
+    }
+    match quotient(s) {
+        Some(d) => (fdiv(amin(&d.0, env), d.1), fdiv(amax(&d.0, env), d.1)),
         None => FULL,
     }
 }
@@ -756,18 +790,38 @@ pub fn residue(e: &Aff, m: Int, env: &EnvData) -> Option<Int> {
     r
 }
 
-/// An upper bound on d: every fact f is <= 0, so d <= d - f and d <= d - f - g.
+/// The most that an expression of terms `have`, itself at most `most`, can be less f: only the terms of f change.
+fn less(have: &[(Sym, Int)], mut most: Int, f: &Aff, ranges: &[(Int, Int)]) -> Int {
+    let end = |k: Int, (lo, hi): (Int, Int)| k * if k > 0 { hi } else { lo };
+    most -= f.c;
+    for ((s, k), r) in f.t.iter().zip(ranges) {
+        let was = have.iter().find(|(x, _)| x == s).map_or(0, |x| x.1);
+        most += end(was - k, *r) - end(was, *r);
+    }
+    most
+}
+
+/// An upper bound on d: every fact f is <= 0, so d <= d - f and d <= d - f - g. (At most 0 says enough.)
 fn slack(d: &Aff, env: &EnvData, facts: &[&Aff]) -> Int {
-    let mut ub = amax(d, env);
-    if ub > 0 {
-        for (i, f) in facts.iter().enumerate() {
-            let e = d.sub(f);
-            ub = ub.min(amax(&e, env));
-            if ub > 0 {
-                for g in &facts[i..] {
-                    ub = ub.min(amax(&e.sub(g), env)); // two facts together (or one fact twice)
-                }
-            }
+    let top = amax(d, env);
+    let mut ub = top;
+    if ub <= 0 || facts.is_empty() {
+        return ub;
+    }
+    // (asked for once, not for each pair)
+    let ranges: Vec<Vec<(Int, Int)>> = facts.iter().map(|f| f.t.iter().map(|(s, _)| srange(*s, env)).collect()).collect();
+    for (i, f) in facts.iter().enumerate() {
+        let one = less(&d.t, top, f, &ranges[i]);
+        ub = ub.min(one);
+        if ub <= 0 {
+            return ub;
+        }
+        let e = d.sub(f);
+        for (g, r) in facts[i..].iter().zip(&ranges[i..]) {
+            ub = ub.min(less(&e.t, one, g, r)); // two facts together (or one fact twice)
+        }
+        if ub <= 0 {
+            return ub;
         }
     }
     ub
@@ -817,7 +871,8 @@ fn le0(d: &Aff, env: &EnvData, facts: &[&Aff]) -> bool {
 }
 
 /// True only if d <= 0 follows from the ranges and some of the facts, each scaled as needed.
-fn combine(d: &Aff, facts: &[&Aff], env: &EnvData, budget: &mut i64) -> bool {
+/// As d is an integer, m*d < m will do: d is at least n times what was asked about, so that d < n is needed.
+fn combine(d: &Aff, facts: &[&Aff], env: &EnvData, budget: &mut i64, n: Int) -> bool {
     for (i, f) in facts.iter().enumerate() {
         for (s, x) in &d.t {
             let y = match f.coef(*s) {
@@ -829,13 +884,14 @@ fn combine(d: &Aff, facts: &[&Aff], env: &EnvData, budget: &mut i64) -> bool {
             }
             *budget -= 1;
             let g = gcd(*x, y);
+            let m = n * (y.abs() / g);
             let e = d.scale(y.abs() / g).sub(&f.scale(x.abs() / g));
             let mut rest: Vec<&Aff> = Vec::with_capacity(facts.len() - 1);
             rest.extend_from_slice(&facts[..i]);
             rest.extend_from_slice(&facts[i + 1..]);
-            if amax(&e, env) <= 0
-                || (e.t.iter().any(|(z, _)| derived(*z).is_some()) && le0(&e, env, &rest))
-                || combine(&e, &rest, env, budget)
+            if amax(&e, env) < m
+                || (e.t.iter().any(|(z, _)| derived(*z).is_some()) && le0(&e.addc(1 - m), env, &rest))
+                || combine(&e, &rest, env, budget, m)
             {
                 return true;
             }
@@ -855,10 +911,44 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
     }
     let base = env.facts();
     let mut more: Vec<Aff> = Vec::new(); // (what the remainders in d and the facts add to them)
+    let mut qs: Vec<Sym> = Vec::new();
+    for e in std::iter::once(&d).chain(base.iter()) {
+        for (x, _) in &e.t {
+            if quotient(*x).is_some() && !qs.contains(x) {
+                qs.push(*x);
+            }
+            // (a remainder of a quotient speaks of it)
+            if let Some(inner) = derived(*x) {
+                for (y, _) in &inner.0.t {
+                    if quotient(*y).is_some() && !qs.contains(y) {
+                        qs.push(*y);
+                    }
+                }
+            }
+        }
+    }
+    qs.sort();
+    let mut budget = if qs.is_empty() { 200 } else { 400 };
+    for x in qs {
+        // m times a quotient is at most what was divided, and less than m below it
+        let dx = quotient(x).unwrap();
+        let (e, m) = (&dx.0, dx.1);
+        let rest = Aff::var(x, m).sub(e);
+        more.push(rest.clone());
+        more.push(rest.neg().addc(1 - m));
+        if let Low::Name(low) = low_bits(e, m) {
+            if env.range(low).is_some() || std::iter::once(&d).chain(base.iter()).chain(more.iter()).any(|f| f.coef(low).is_some()) {
+                let rest = rest.add(&Aff::var(low, 1)); // (below it by the remainder, where that is spoken of)
+                more.push(rest.clone());
+                more.push(rest.neg());
+            }
+        }
+    }
+    let quots = more.len();
     // a remainder is at most the number it was taken from, if that is not negative,
     // and is that number if it is also below the modulus
     let mut ds: Vec<Sym> = Vec::new();
-    for e in std::iter::once(&d).chain(base.iter()) {
+    for e in std::iter::once(&d).chain(base.iter()).chain(more.iter()) {
         for (x, _) in &e.t {
             if derived(*x).is_some() && !ds.contains(x) {
                 ds.push(*x);
@@ -888,11 +978,23 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
         // (what it is congruent to, with small coefficients: n - i - 1 for n + 3*i + 3)
         let near = flat(inner, m, true);
         if near != *inner && !near.t.is_empty() {
-            let given: Vec<&Aff> = base.iter().collect();
+            // (the path's own facts, and what the quotients are)
+            let holds = |f: &Aff| {
+                let given: Vec<&Aff> = base.iter().chain(more[..quots].iter()).collect();
+                le0(f, env, &given) || quots > 0 && combine(f, &given, env, &mut 40, 1)
+            };
             // 0 <= near < m: it is the remainder
-            if le0(&near.neg(), env, &given) && le0(&near.addc(1 - m), env, &given) {
+            if holds(&near.neg()) && holds(&near.addc(1 - m)) {
                 more.push(Aff::var(*x, 1).sub(&near));
                 more.push(near.sub(&Aff::var(*x, 1)));
+            }
+        }
+        for y in ds.iter().chain(named.iter()) {
+            // two remainders by m of what the path knows to be the same, modulo m
+            let dy = derived(*y).unwrap();
+            if dy.1 == m && y != x && residue(&inner.sub(&dy.0), m, env) == Some(0) {
+                more.push(Aff::of(0, vec![(*x, 1), (*y, -1)]));
+                more.push(Aff::of(0, vec![(*x, -1), (*y, 1)]));
             }
         }
         for y in ds.iter().chain(named.iter()) {
@@ -913,7 +1015,18 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
         }
     }
     let facts: Vec<&Aff> = base.iter().chain(more.iter()).collect();
-    le0(&d, env, &facts) || combine(&d, &facts, env, &mut 200)
+    let first = budget;
+    if le0(&d, env, &facts) || combine(&d, &facts, env, &mut budget, 1) {
+        return true;
+    }
+    let g = d.t.iter().fold(0, |g, (_, k)| gcd(g, *k));
+    if g == 1 {
+        return false;
+    }
+    // g*x + c <= 0 for an integer x says x <= floor(-c / g): asked so, the facts need no factor, and may be rounded
+    let d = Aff { c: -fdiv(-d.c, g), t: d.t.iter().map(|(s, k)| (*s, fdiv(*k, g))).collect() };
+    budget = first;
+    le0(&d, env, &facts) || combine(&d, &facts, env, &mut budget, 1)
 }
 
 /// Record that f <= 0 holds on this path.
@@ -955,10 +1068,20 @@ pub fn add_fact(env: &Env, f: &Aff) -> Env {
         f = Aff { c: -fdiv(-f.c, g), t: f.t.iter().map(|(s, k)| (*s, fdiv(*k, g))).collect() };
     }
     let facts = env.facts();
-    if amax(&f, env) <= 0 || facts.contains(&f) || facts.len() >= MAX_FACTS {
+    if amax(&f, env) <= 0 {
         return env.clone();
     }
     let mut v: Vec<Aff> = (*facts).clone();
+    if let Some(i) = v.iter().position(|g| g.t == f.t) {
+        // (the same terms: the one with the larger number says what the other does)
+        if f.c <= v[i].c {
+            return env.clone();
+        }
+        v.remove(i);
+    }
+    if v.len() >= MAX_FACTS {
+        return env.clone();
+    }
     v.push(f);
     env.with(Key::Facts, Entry::Facts(Rc::new(v)))
 }
@@ -1280,7 +1403,15 @@ pub fn constrain_le0(e: &Aff, env: &Env) -> Option<Env> {
         return Some(env.clone());
     }
     if e.t.len() != 1 {
-        return Some(add_fact(env, e));
+        if !env.facts().is_empty() && leq(&Aff::num(1), e, env) {
+            return None; // (the facts together say otherwise)
+        }
+        let env = add_fact(env, e);
+        // (rounded, what is left of it may be a number, which says that this cannot be)
+        if env.facts().iter().any(|f| f.t.is_empty() && f.c > 0) {
+            return None;
+        }
+        return Some(env);
     }
     let (s, k) = e.t[0];
     let (lo, hi) = srange(s, env);

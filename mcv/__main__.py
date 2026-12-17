@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from . import __version__
 from .contract import load_contracts, load_elf
@@ -51,16 +52,54 @@ def _certify_one(name):
 
 
 def _attempt(job):
-    """One of the analyzer's three attempts at a function (plain; with the harder-guessing joins; with
-    cases as well): (certificate, was it accepted), or None if the attempt gave up."""
-    from .analyzer import analyze, _Budget
+    """One of the analyzer's attempts at a function (plain; with the harder-guessing joins; with cases as
+    well; with the turns of a loop as cases; or relating several counters, in so much work, given the targets of
+    the function's tables):
+    (certificate, was it accepted, the targets found), or None if the attempt gave up."""
+    from .analyzer import analyze, by_turns, related, _Budget
     name, bold, cases = job
     contracts, funcs, callees = _WORK
     try:
+        if bold in ('related', 'turns'):
+            found = (related if bold == 'related' else by_turns)(funcs[name], contracts[name], callees, *cases)
+            return found and (found[0], True, None)
         cert, notes = analyze(funcs[name], contracts[name], callees, bold=bold, cases=cases)
     except _Budget:
         return None
-    return cert, bool(notes.get('accepted'))
+    return cert, bool(notes.get('accepted')), None if 'error' in notes else notes.get('targets', frozenset())
+
+
+class _Attempts:
+    """What analyze does for a function, in the same order of preference, with its attempts in the processes of
+    a pool: all but the first side by side where processes are idle. (An attempt's outcome depends on nothing but
+    the function, so when it runs does not matter.)"""
+
+    def __init__(self, pool, size):
+        self.pool, self.idle, self.lock = pool, size, threading.Lock()
+
+    def start(self, *job):
+        with self.lock:
+            self.idle -= 1
+        return self.pool.apply_async(_attempt, (job,), callback=self.ended, error_callback=self.ended)
+
+    def ended(self, _):
+        with self.lock:
+            self.idle += 1
+
+    def certify(self, name):
+        from .analyzer import SHORT, LONG
+        cert, accepted, targets = self.start(name, False, False).get()
+        if accepted or targets is None:
+            return cert
+        rest = [(name, 'related', (targets, SHORT)), (name, True, False), (name, True, True), (name, 'turns', (targets,)),
+                (name, 'related', (targets, LONG))]
+        if self.idle >= len(rest):
+            rest = [self.start(*job) for job in rest]
+        for job in rest:
+            tried = (self.start(*job) if isinstance(job, tuple) else job).get()
+            if tried and tried[1]:
+                return tried[0]
+        return cert
 
 
 def certify_all(contracts, funcs, callees, jobs=1):
@@ -70,27 +109,17 @@ def certify_all(contracts, funcs, callees, jobs=1):
     names = list(contracts)
     _WORK = (contracts, funcs, callees)
     try:
-        pool = None
         if jobs > 1 and len(names) > 1:
             import multiprocessing
             if 'fork' in multiprocessing.get_all_start_methods():
-                pool = multiprocessing.get_context('fork').Pool(min(jobs, len(names)))
-        if pool is None:
-            certs = [_certify_one(n) for n in names]
-        else:
-            # What analyze does for one function, in the same order of preference, but with the second
-            # and third attempts of those the first does not settle running side by side.
-            with pool:
-                plain = pool.map(_attempt, [(n, False, False) for n in names], chunksize=1)
-                again = [n for n, (_, ok) in zip(names, plain) if not ok]
-                more = pool.map(_attempt, [(n, True, c) for n in again for c in (False, True)], chunksize=1)
-            certs = dict(zip(names, (cert for cert, _ in plain)))
-            for k, n in enumerate(again):
-                for tried in more[2 * k:2 * k + 2]:  # (the bolder one first; then the one with cases)
-                    if tried is not None and tried[1]:
-                        certs[n] = tried[0]
-                        break
-            certs = [certs[n] for n in names]
+                from multiprocessing.pool import ThreadPool
+                size = min(jobs, 4 * len(names))
+                # (a thread for each function only waits for its attempts; what is still running once every
+                # function has its certificate is not needed, and is stopped)
+                with multiprocessing.get_context('fork').Pool(size) as pool, ThreadPool(len(names)) as threads:
+                    certs = threads.map(_Attempts(pool, size).certify, names, chunksize=1)
+                return {'version': 2, 'functions': dict(zip(names, certs))}
+        certs = [_certify_one(n) for n in names]
     finally:
         _WORK = None
     return {'version': 2, 'functions': dict(zip(names, certs))}

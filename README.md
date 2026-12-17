@@ -13,12 +13,12 @@ It follows the proof-carrying-code split:
 | Part | Role | Trusted? |
 |---|---|---|
 | `mcv/analyzer.py` | Infers loop invariants and writes a **certificate**. Slow, heuristic. | No |
-| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `sse.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 3,000 lines) |
+| `mcv/verifier.py` + `semantics.py`, `domain.py`, `x86.py`, `sse.py`, `contract.py` | Checks code + certificate against a contract in one linear pass. | Yes (about 3,500 lines of code) |
 
 A wrong, stale or malicious certificate can only make the verifier say
 "REJECT". That is what makes checking both reliable (small trusted core, no
 heuristics in it) and cheap (no fixpoints: each instruction is executed
-abstractly at most twice for each invariant given where its block starts,
+abstractly at most four times for each invariant given where its block starts,
 usually one; the only search is a bounded one inside the comparison of two
 bounds).
 
@@ -55,9 +55,11 @@ the trusted checker and exits non-zero if any function is rejected.
 unless `-j N` says otherwise (the attempts the analyzer makes at a function it
 does not settle at once then run side by side too); the certificate does not
 depend on that. Nearly all of the time goes there: for the 504 functions of
-the six test programs built for `-march=x86-64-v3`, the analyzer takes about
-165 seconds on one processor and 65 on 48, one program after another; the
-Python verifier takes 2.5 seconds and the Rust one 0.4.
+the six test programs built for `-march=x86-64-v3`, the analyzer took
+155 to 180 seconds on one processor and 50 on 48, one program after another (on
+a machine with other work, which is most of the difference between 155 and 180).
+Two loops take about a quarter of it: clang's vectorized `spread_sums` and
+gcc's `isort`.
 `python3 -m mcv dis good.elf sum` shows what the trusted decoder sees.
 
 The same checks, much faster, are in the Rust port of the verifier (see
@@ -148,6 +150,10 @@ A contract is what the caller promises; it is the specification you trust.
 - `frame`: stack bytes below the entry `rsp` the function may use, callees
   included (default 256). Because a call needs the callee's frame to fit inside
   the caller's, recursion cannot be certified.
+- `aligned`: with `true`, the caller promises the stack alignment of the ABI
+  (at entry `rsp` is 8 more than a multiple of 16). Only a function that
+  rounds its stack pointer down further (`and rsp, -32`, as gcc does to spill
+  vectors) needs it, and whoever calls one; each such call is checked for it.
 
 ## How it works
 
@@ -310,15 +316,38 @@ certificate point may state `"lanes": {"ymm2": [["rsi-1", true], ...]}`, four
 lanes each null or an expression and whether its sign bit is flipped, and the
 verifier checks them on every way in like the rest. The expression may speak
 of the loop symbols the point defines (the bound of an inner loop that depends
-on the outer one's counter). The string
+on the outer one's counter). An index that a loop keeps in a vector register,
+with or without AVX, is followed in the same way: the words are traced through
+moves, broadcasts, `punpcklqdq`, `pshufd` and 64-bit additions, and back into
+a general register (`movq`, `pextrq`). That is how gcc `-O3` vectorizes a loop
+that ends early (a search, a comparison). The string
 comparisons of SSE4.2 (`pcmpestri`, `pcmpestrm`, `pcmpistri`, `pcmpistrm`) read
 all 16 bytes of a memory operand, leave an index of at most 16 in `ecx` and
-flags that are not modelled. Gathers and AVX-512 are not decoded: a gather
-reads where a vector register says, which is not tracked. Vector loops count
+flags that are not modelled. A gather (`vpgatherdd`, `vgatherqpd`, …) reads a
+table at the indices in a vector register. What is known of those is the most
+an element of 1, 2, 4 or 8 bytes can be, after what makes elements small:
+widening with zeros (`vpmovzx…`), a mask (`vpand`, with a constant from
+read-only data), a shift by an immediate, moves of such a register or of its
+upper half, and what puts such elements together in another order or pairs
+(`vpshufd`, `vpunpck…`, `vpsrldq`, `vinserti128`, …), ors or adds them. Every element is checked as a read at the base plus an
+index from 0 to that, whatever the gather's own mask says; an index that may
+be negative is not known at all. So `t[b[i]]` for bytes `b[i]`, `t[a[i] & 255]`
+and `t[a[i] >> 24]` verify, vectorized as clang does for `-march=skylake` and
+gcc for `-march=haswell`, where `t` has the 256 entries. These bounds are not
+part of invariants: they last within a block, while the constant of a mask set
+up before the loop is a lane like the others. AVX-512 is not decoded. Vector loops count
 in quotients: within a block, a register shifted right by `k` from a known
 non-negative `e` and scaled back by `2**j >= 2**k` is `2**(j-k) * (e - e mod
 2**k)`, exactly, and a right shift of a non-negative `e` whose remainder modulo
-`2**k` is known is `(e - r) / 2**k`. A pointer into a region whose offset
+`2**k` is known is `(e - r) / 2**k`. Where the remainder is not known the
+shift has a name of its own, `div8(rsi+3)` for `(rsi + 3) / 8` rounded down,
+which invariants may use like a remainder's; the two are tied by
+`8*div8(e) + mod8(e) = e`. So a loop that counts whole vectors (`n >> 2` of
+them) relates its count to `n`. An address has low bits and quotients too, by
+the symbol of where its region starts: `(rdi >> 2) & 3` is
+`mod4(div4(rdi))`, the turns gcc peels off before an aligned loop, and a
+later test of one of those bits of the same address tells more of that
+remainder. A pointer into a region whose offset
 contains minus the region's base symbol (`rdi + (8*rsi - 1 - rdi)`, from `not
 rdi` added to a pointer) is the number it adds up to.
 
@@ -344,20 +373,46 @@ where it did not each go on, refined by the condition, to the next certified
 point, where each must imply the invariant. So `n = min(n, 32)` reaches a
 loop as `n` with `n < 32` on one side and 32 on the other, which the loop's
 invariant can state as a symbol at most both. A later `cmov` in the same walk
-gives the hull of its two values, so no instruction is run more than twice.
+gives the hull of its two values. The first `setcc` splits the walk likewise,
+into one where the byte is 1 and one where it is 0, and on each side the
+condition stays known while the flags do: a `setle` after a `setg` writes the
+other number, whatever was compared. So a loop that adds one of those bytes to
+`i` and the other to `j` moves exactly one of them (clang's merge). No
+instruction is run more than four times.
 
-A certified point may carry several invariants, up to 16: cases. A state
+A certified point may carry several invariants, up to 32: cases. A state
 that reaches the point must imply one of them, and the verifier walks on from
 each. This is what keeps apart the ways into a join whose relations no single
 invariant can state: after `n = min(n, 32)` an unrolled loop has one case
 where its bound is `n` and one where it is 32. The analyzer makes cases at
-joins outside loops and after a `cmov`, as its third attempt.
+joins outside loops and after a `cmov`, late among its attempts, and at joins
+inside a loop where several counters are related (below).
 
 A certificate maps code offsets (every jump target) to such an
 abstract state. The verifier starts at each certified offset, runs the abstract
 semantics forward, checks the policy at each instruction, and when control
 reaches another certified offset checks that the current state implies the
 invariant stored there. By induction every reachable state is covered.
+
+**Several counters.** A binary search, a merge, or a loop that keeps some of
+what it reads is safe because of how its counters compare: `lo <= hi <= n`,
+`kept <= read`, `out = i + j`. Where one symbol for each loop does not do,
+`mcv/relations.py` gives every register that moves on its own a symbol, supposes
+every inequality of the form `x - y + c <= 0` that holds on the way in, between
+them and with the values that stay, and drops those a turn does not preserve
+until the rest is preserved together (Houdini). Ways that join inside the loop
+are kept apart as cases. Like all of the analyzer it only proposes. The verifier
+adds to this that the remainder of a division is below the divisor, that a
+quotient by a constant is known when the dividend is, and that a branch whose
+condition contradicts the facts of the path is not taken.
+
+**Loops that come to an end by themselves.** Writing a number in decimal needs
+20 bytes because it can be divided by ten 19 times before nothing is left of
+it, which no linear relation between the counter and the number says. Where the
+analyzer sees the first loop end within 24 turns whatever the arguments are,
+each turn becomes a case: after 5 divisions the number is at most this. The
+verifier adds the range of the high half of a product (`mul`, `mulx`: compilers
+divide by a constant with them) and of any word divided by a constant.
 
 ## Assumptions (the trusted base beyond the code)
 
@@ -370,6 +425,8 @@ invariant stored there. By induction every reachable state is covered.
   against the calling convention, so its verdict holds only if those functions
   verify too. `mcv verify` reports failure unless every function does.
 - Signal handlers respect the 128-byte red zone.
+- A function whose contract says `aligned` is entered with `rsp` 8 more than a
+  multiple of 16. (For calls between verified functions this is checked.)
 - The direction flag is clear at entry, as the calling convention says (no
   accepted instruction sets it): `rep stos` and `rep movs` go upwards.
 - Every pointer field reachable from the arguments holds what its type says,
@@ -389,7 +446,7 @@ invariant stored there. By induction every reachable state is covered.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 130 tests in about half an hour
+`python3 -m unittest discover -s tests` runs 150 tests in about half an hour
 (five of them compare the Python verifier with the Rust one, and are skipped
 where `cargo` is not installed):
 
@@ -433,10 +490,8 @@ where `cargo` is not installed):
 - **32-bit arguments.** 9 more C functions with `int` and `unsigned`
   arguments (`tests/programs/narrow.c`: sums, fills, bounds-checked reads,
   a reversal with two indices, a call passing `n-1`) × the same 9
-  configurations: 80 of 81 verify, and are run with random upper halves and
-  compared with the C source. The exception is gcc `-O3`'s word-at-a-time
-  fill, whose trip count is a quotient (`(n - k) >> 3`), which the domain cannot
-  express. With the full `int` range, gcc `-Os`'s reversal is rejected, and
+  configurations: all 81 verify, and are run with random upper halves and
+  compared with the C source. With the full `int` range, gcc `-Os`'s reversal is rejected, and
   rightly: it computes `n - 1` before testing `n`, which for `INT_MIN` wraps,
   and the code then faults in the interpreter.
   `tests/programs/half.s` adds hand-written safe and unsafe pairs: an index
@@ -494,7 +549,7 @@ where `cargo` is not installed):
 - **Floating point and vectors.** 8 more C functions (`tests/programs/fp.c`,
   built without `-mgeneral-regs-only`: sums, scaling, counting by comparison,
   integer vector addition, truncation, a float maximum, a byte transform, a dot
-  product) × the same 9 configurations: 70 of 72 verify (see Limits), and are
+  product) × the same 9 configurations: all 72 verify, and are
   run in the interpreter, with random XMM contents, and compared with the C
   source. `tests/programs/vec.s` adds pairs: 16 bytes read from 8, written at
   offset 8 of 16, a branch on a floating-point comparison taken for a bound,
@@ -589,7 +644,7 @@ where `cargo` is not installed):
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
 least one test fail (the comparison with the Rust verifier is left out of
-these runs: the Python tests alone must catch each). All 434 on the list do; a weekly GitHub Actions run
+these runs: the Python tests alone must catch each). All 527 on the list do; a weekly GitHub Actions run
 (`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
@@ -708,35 +763,29 @@ function certified.
   unknown afterwards. An aligned SSE access to an address that is not aligned
   faults before touching memory; that is a crash, like `ud2`, and is not ruled
   out.
-- **Vectorized loops are not all certified.** clang `-O3`'s byte transform
-  in `fp.c` (the remainder first, then an unrolled loop, behind run-time checks
-  that the arrays do not overlap) is rejected though safe: 2 of `fp.c`'s 72
-  cases. So is gcc `-O3`'s byte fill in `narrow.c` built without vector registers
-  (`-mgeneral-regs-only`), whose tail starts at an
-  alignment peel set to a different constant on each of eight paths; its SSE2 build verifies.
-- **Loops vectorized for AVX2 less often than for SSE2.** Of the 504
-  functions of six test programs built with their loops vectorized at the nine
-  compiler settings, 503 verify with SSE2, 502 with `-march=x86-64-v2` (no
-  instruction of those builds is refused) and 502 with `-mavx2` or
-  `-march=x86-64-v3`. clang
-  `-Os` finishes its loops with masked loads and stores (`vpmaskmov`,
-  `vmaskmov`), whose masks are followed (see above). The rest are remainders the analyzer does not follow: after
-  blocks of 32 bytes, unrolled four times by clang, a tail of up to 31
-  elements is itself vectorized or unrolled. What does verify is run in the
-  interpreter like everything else.
+- **The analyzer does not find every invariant.** The 504 functions of six test
+  programs, built at the nine compiler settings, all verify with SSE2, with
+  `-march=x86-64-v2` and with `-march=x86-64-v3`, with gcc 15 and clang 21, but
+  those are the programs it was made with. To see how it does on others, 32
+  everyday functions were written without trying them first (searches, sorts, a
+  merge, filters, parsers, checksums, a small matrix product) and built at the
+  nine settings, with SSE2 and for AVX2. Of those 576 builds 372 verified, and
+  527 once loops with several counters and loops that end by themselves were
+  supported, which those failures led to. So expect a safe function to be rejected now and then. Not followed yet,
+  among others: clang's vectorized merge, a loop entered at two places, an unrolled loop in another. `tests/programs/relate.c` has many of
+  the 32, with the settings that fail listed in `tests/common.py`.
 - **A count kept as the low 32 bits of an address** (gcc `-O2`'s scalar tail
   after a vectorized loop over a 32-bit count: `sub edx, edi` before it,
   `lea eax, [rdx+rdi]` in it) is followed: an address known exactly, cut to
   32 bits, is a number where the start of its region cancels against the
   low half of a count less an address, and the result is in range.
-- **gcc `-O3`'s `tri` and `isort`** of the nested-loop tests are rejected: one
-  is a loop with two ways in around a test for overlap, the other peels
-  iterations by the low bits of an address, which the verifier knows nothing of.
-- **Only the first `cmov`** after a certified point is split; a later one in
+- **Only `and rsp, -16` and `-32`** of the stack alignments are followed, not
+  `-64`, and only where the contract says `aligned`.
+- **Only the first `cmov` and the first `setcc`** after a certified point is split; a later one in
   the same block gives the hull of its two values.
-- **Cases are a last resort and bounded.** The analyzer tries them only after
-  two attempts without, keeps at most 16, and gives up after 30,000 abstract
-  steps, so a function with many independent joins may still be rejected.
+- **Cases are bounded.** The analyzer keeps at most 16 at a point (31
+  when they are the turns of a loop), and gives up
+  after a fixed amount of work, so a function with many independent joins may still be rejected.
 - **A buffer's size is known only for a named record**: a non-null argument,
   or one reached from it through non-null pointer fields of read-only types,
   three deep at most. A record reached through a writable or maybe-null field,
@@ -754,7 +803,7 @@ function certified.
   rejected although safe.
 - **Proof search is bounded.** The trusted comparison uses each inequality
   fact at most once per proof, always to cancel a symbol, gives up after 200
-  steps, and paths keep at most eight facts. It is not a complete decision
+  steps (400 where a quotient is involved), and paths keep at most eight facts. It is not a complete decision
   procedure for linear arithmetic.
 - **Cost.** (For the Rust verifier see [above](#the-rust-verifier).) In Python the verifier checks about 16,500 instructions per second
   on the first test set, 8,900 on the two-variable loops, 6,900 on the nested
@@ -776,6 +825,7 @@ mcv/semantics.py   abstract transfer function and the safety policy     trusted
 mcv/verifier.py    linear certificate checker                           trusted
 mcv/contract.py    contract parsing, ELF loading                        trusted
 mcv/analyzer.py    invariant inference, emits certificates              untrusted
+mcv/relations.py   loops with several counters, for the analyzer        untrusted
 mcv/__main__.py    command line
 rust/              the trusted modules again, in Rust (mcv-verify)      trusted
 tests/             sample programs, emulator oracle, test suite

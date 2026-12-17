@@ -149,6 +149,7 @@ for (_pfx, _op), (_m, _form, _size) in TABLE.items():
 #   xri  xmm <- [vvvv,] r/m (GPR), imm8  xx4  xmm <- vvvv, xmm/m, xmm named by an imm8
 #   xx0  xmm <- xmm/m, by xmm0 (not a VEX form)
 #   mxm  memory <- xmm, by the mask in vvvv (memory only)
+#   vsib xmm <- memory at the indices in a vector register, by the mask in vvvv
 # For ri and xri the size is that of the memory operand; the register is 32 bits, 64 with W.
 AVX = {}
 
@@ -240,6 +241,16 @@ for _op, _m, _w in ((0x2C, 'vmaskmovps', 0), (0x2D, 'vmaskmovpd', 0), (0x8C, 'vp
     _avx(2, _op, _m, 'xm', 1, w=_w)
     _avx(2, _op + 2, _m, 'mxm', 1, w=_w)
 MASKED = {'vmaskmovps', 'vmaskmovpd', 'vpmaskmovd', 'vpmaskmovq'}
+# Gathers: each element is read at base + its index (an element of a vector register) * scale + disp, where
+# the top bit of its element of the mask (vvvv) is set; the mask is then cleared. Form vsib: reg <- memory,
+# by the mask; here the sizes are (one element's, destination and mask kind, index kind).
+GATHERS = {'vpgatherdd', 'vpgatherdq', 'vpgatherqd', 'vpgatherqq', 'vgatherdps', 'vgatherdpd', 'vgatherqps', 'vgatherqpd'}
+for _op, _ms in ((0x90, ('vpgatherdd', 'vpgatherdq')), (0x92, ('vgatherdps', 'vgatherdpd'))):
+    _avx(2, _op, _ms[0], 'vsib', 1, (4, 'x', 'x'), (4, 'y', 'y'))
+    _avx(2, _op, _ms[1], 'vsib', 1, (8, 'x', 'x'), (8, 'y', 'x'), w=1)
+for _op, _ms in ((0x91, ('vpgatherqd', 'vpgatherqq')), (0x93, ('vgatherqps', 'vgatherqpd'))):
+    _avx(2, _op, _ms[0], 'vsib', 1, (4, 'x', 'x'), (4, 'x', 'y'))
+    _avx(2, _op, _ms[1], 'vsib', 1, (8, 'x', 'x'), (8, 'y', 'y'), w=1)
 FMA = {e[0] for e in AVX.values() if e[0].startswith(('vfm', 'vfnm'))}
 
 # (The shifts by an immediate, SHIFTS, take vvvv as the destination, at either L.)
@@ -249,7 +260,7 @@ VEX_ONLY = {'vzeroupper', 'vbroadcastss', 'vbroadcastsd', 'vbroadcastf128', 'vbr
             'vpbroadcastw', 'vpbroadcastd', 'vpbroadcastq', 'vpermps', 'vpermd', 'vpsrlvd', 'vpsrlvq', 'vpsllvd',
             'vpsllvq', 'vpsravd', 'vpermq', 'vpermpd', 'vpermilps', 'vpermilpd', 'vperm2f128', 'vperm2i128',
             'vpblendd', 'vinsertf128', 'vinserti128', 'vextractf128', 'vextracti128', 'vblendvps', 'vblendvpd',
-            'vpblendvb'} | FMA | MASKED
+            'vpblendvb'} | FMA | MASKED | GATHERS
 LEGACY = {k: e for k, e in AVX.items() if e[1] == 'xx0' or e[0] not in VEX_ONLY and e[3] is not None}
 LEGACY_MNEMONICS = {e[0][1:] for e in LEGACY.values()}
 COMPARES |= {'ptest'} | STRINGS

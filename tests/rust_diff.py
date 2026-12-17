@@ -22,7 +22,7 @@ from mcv.x86 import decode, fmt, Unsupported  # noqa: E402
 
 RUST = os.environ.get('MCV_RUST') or os.path.join(os.path.dirname(HERE), 'rust', 'target', 'release', 'mcv-verify')
 C = ['good', 'nest', 'narrow', 'globals', 'rel', 'heap', 'fnptr', 'switch', 'fields', 'cold', 'clamp']
-S = ['bad', 'hist', 'half', 'data', 'ptrs', 'calls', 'vec', 'jt', 'extra', 'fields', 'cold', 'clamp', 'reload', 'bits', 'str', 'avx', 'bmi', 'x87', 'mask']
+S = ['bad', 'hist', 'half', 'data', 'ptrs', 'calls', 'vec', 'jt', 'extra', 'fields', 'cold', 'clamp', 'reload', 'bits', 'str', 'avx', 'bmi', 'x87', 'mask', 'gather', 'align']
 
 
 def rust_binary():
@@ -46,6 +46,9 @@ def elves():
             yield build('%s-%s' % (c, tag), [c + '.c'], cmd)
         for c in ('fp', 'fields', 'ld'):
             yield build('%s-fp-%s' % (c, tag), [c + '.c'], cmd, FP_BASE)
+        yield build('relate-' + tag, ['relate.c'], cmd)
+        yield build('search-v2-' + tag, ['search.c'], cmd + ['-march=x86-64-v2'], FP_BASE)
+        yield build('search-v3-' + tag, ['search.c'], cmd + ['-march=x86-64-v3'], FP_BASE)
 
 
 def py_dis(path):
@@ -84,7 +87,7 @@ def fuzz(count=300000, seed=5):
         if rnd.random() < 0.08:  # BMI and FMA after VEX; movbe and crc32
             tail = bytes(rnd.getrandbits(8) for _ in range(rnd.randint(0, 7)))
             if rnd.random() < 0.7:
-                op = rnd.choice([0xF2, 0xF3, 0xF5, 0xF6, 0xF7, 0xF0, rnd.randrange(0x96, 0xC0), rnd.randrange(0x2C, 0x30), 0x8C, 0x8E])
+                op = rnd.choice([0xF2, 0xF3, 0xF5, 0xF6, 0xF7, 0xF0, rnd.randrange(0x96, 0xC0), rnd.randrange(0x2C, 0x30), 0x8C, 0x8E, rnd.randrange(0x90, 0x94)])
                 b = bytes([0xC4, rnd.getrandbits(3) << 5 | rnd.choice([2, 2, 3]), rnd.getrandbits(8), op]) + tail
             else:
                 b = bytes(rnd.choice([[], [0xF2], [0x48], [0xF2, 0x48], [0x66], [0xF3], [0x66, 0xF2], [0x41], [0xF2, 0x44]])) + \
@@ -183,6 +186,9 @@ def programs():
             yield build('%s-%s' % (c, tag), [c + '.c'], cmd), c + '.json'
         for c in ('fp', 'fields', 'ld'):
             yield build('%s-fp-%s' % (c, tag), [c + '.c'], cmd, FP_BASE), c + '.json'
+        yield build('relate-' + tag, ['relate.c'], cmd), 'relate.json'
+        yield build('search-v2-' + tag, ['search.c'], cmd + ['-march=x86-64-v2'], FP_BASE), 'search.json'
+        yield build('search-v3-' + tag, ['search.c'], cmd + ['-march=x86-64-v3'], FP_BASE), 'search.json'
 
 
 def norm(why):

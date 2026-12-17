@@ -26,16 +26,11 @@ CONFIGS = {
 
 # Safe functions the analyzer cannot yet certify (the verifier rejects them: a
 # false alarm, never a soundness problem), as (configuration, function).
-KNOWN_GAPS = {
-    # narrow.c: the tail index is the alignment peel (set to a constant on each of eight paths, one per
-    # misalignment, and on a separate path for small n) plus 8 * ((n - peel) >> 3)
-    ('gcc-O3', 'ufill'),
-    # fp.c: clang -O3 handles the remainder first, then an unrolled loop, behind run-time checks that the
-    # arrays do not overlap: the relations needed run through several joins and loops
-    ('clang-O2-unroll', 'bcopy16'), ('clang-O3', 'bcopy16'),
-    # ld.c: clang unrolls the search for the largest four times, with the pointer 48 past the element
-    # and the remainder first
-    ('clang-O2-unroll', 'ldmax'), ('clang-O3', 'ldmax'),
+KNOWN_GAPS = {  # (compiler setting, function)
+    # relate.c: a vectorized copy after a merge; loops entered at two places; a loop unrolled inside another
+    ('gcc-O3', 'dedupe'), ('clang-O2-unroll', 'merge'), ('clang-O3', 'merge'),
+    ('clang-O1', 'partition'), ('clang-O2', 'partition'), ('clang-O2-unroll', 'partition'), ('clang-O3', 'partition'),
+    ('clang-O2-unroll', 'selsort'), ('clang-O3', 'selsort'), ('clang-O2-unroll', 'rot'), ('clang-O3', 'rot'),
 }
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')

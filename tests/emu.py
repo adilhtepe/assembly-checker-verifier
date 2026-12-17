@@ -6,7 +6,7 @@ is inside the abstract value the verifier computed, and that no access leaves
 the memory the contract grants.
 """
 from math import gcd
-from mcv.domain import derived, srange, Aff, Val, LOOP_SYMS
+from mcv.domain import derived, quotient, srange, Aff, Val, LOOP_SYMS
 from mcv.semantics import Ctx, initial_state, step, STACK, bool_fact
 from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, decode, Insn, X87_MNEMONICS
 from mcv.sse import MNEMONICS as SSE_MNEMONICS, VEX_MNEMONICS, COMPARES as SSE_COMPARES, LEGACY, LEGACY_MNEMONICS
@@ -357,6 +357,22 @@ def execute(ins, c, mem):
         b = _sx(ops[2][1], 8) if len(ops) == 3 else _sx(get(ops[0]), w)
         c.cf = c.of = _sx(a * b, w) != a * b
         put(ops[0], a * b, w)
+    elif m in ('mul', 'imul1') and w >= 4:
+        s = _sx if m == 'imul1' else lambda v, _: v
+        t = s(get(('r', RAX, w)), w) * s(get(ops[0]), w)
+        put(('r', RAX, w), t & _mask(w), w)
+        put(('r', RDX, w), t >> (8 * w) & _mask(w), w)
+    elif m in ('div', 'idiv') and w >= 4:
+        s = _sx if m == 'idiv' else lambda v, _: v
+        n, d = (c.r[RDX] & _mask(w)) << 8 * w | c.r[RAX] & _mask(w), s(get(ops[0]), w)
+        if m == 'idiv' and n >> (16 * w - 1):
+            n -= 1 << 16 * w
+        q = abs(n) // abs(d) if d else 0
+        q = -q if (n < 0) != (d < 0) else q
+        if not d or not (-(1 << 8 * w - 1) <= q < 1 << 8 * w - 1 if m == 'idiv' else q <= _mask(w)):
+            raise Fault('division error')
+        c.r[RAX], c.r[RDX] = q & _mask(w), (n - q * d) & _mask(w)
+        c.cf = c.of = None  # (undefined)
     elif m in ('cdqe', 'cwde'):
         c.r[RAX] = _sx(c.r[RAX], w // 2) & _mask(w)
     elif m in ('cqo', 'cdq'):
@@ -382,6 +398,9 @@ class Syms(dict):
     """Entry values of the registers; derived symbols are computed on demand."""
 
     def __missing__(self, name):
+        d = quotient(name)
+        if d is not None:
+            return _eval(d[0], self) // d[1]
         expr, m = derived(name)
         return _eval(expr, self) % m
 
@@ -438,6 +457,18 @@ def _covers(st, cpu, mem, bases, syms, where):
     for off, (size, v) in st.stack.items():
         if not contains(v, mem.read((bases[STACK] + off) & M64, size), bases, syms):
             raise SoundnessBug('%s: stack slot %d does not match' % (where, off))
+    for r, ls in st.lanes.items():  # what the vector registers hold, word by word
+        for k, t in enumerate(ls):
+            if t is not None and t[0] in 'er':
+                word = (cpu.x[r] if k < 2 else cpu.xh[r]) >> (64 * (k % 2)) & M64
+                want = _eval(t[1], syms) if t[0] == 'e' else cpu.r[t[1]] + t[2]
+                if word != want & M64 ^ (1 << 63 if t[-1] else 0):
+                    raise SoundnessBug('%s: word %d of ymm%d = %#x is not %r' % (where, k, r, word, t))
+    for r, most in st.small.items():  # ... and what their elements are at most
+        data = (cpu.x[r] | cpu.xh[r] << 128).to_bytes(32, 'little')
+        for n, b in zip((1, 2, 4, 8), most):
+            if max(int.from_bytes(data[i:i + n], 'little') for i in range(0, 32, n)) > b:
+                raise SoundnessBug('%s: an element of %d bytes of ymm%d is more than %d' % (where, n, r, b))
     for r in st.bools:  # a condition byte an invariant states: what test t, t would give now
         f = bool_fact(st, r)
         if f is not None:
@@ -534,6 +565,8 @@ def run_checked(funcs, contracts, name, cpu, mem, steps=None, points=None):
         match = [s for t, s in succ if t == want]
         if ins.mnem == 'cmov' and len(match) == 2:  # a split cmov: the outcome that happened
             match = match[:1] if moved else match[1:]
+        elif len(match) == 2:  # the stack pointer aligned: the distance it was
+            match = [s for s in match if contains(s.regs[RSP], cpu.r[RSP], bases, syms)]
         if not match:
             raise SoundnessBug('%r: concrete execution took a branch the abstraction calls impossible' % ins)
         st, pc = match[0], npc

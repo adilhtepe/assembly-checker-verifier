@@ -66,6 +66,17 @@ def execute(ins, c, read_rm, write_rm, mem_read, mem_write, ea):
                 mem_write(ea(mem) + n * i, n, src[i])
         else:
             setv(d, sum(mem_read(ea(mem) + n * i, n) << (8 * n * i) for i in sel))
+    elif 'gather' in m:
+        # element by element, by the top bit of its element of the mask; the mask is cleared, and what is
+        # above the last element
+        _, base, idx, scale, disp, n, kind = ops[1]
+        k = 4 if m.split('gather')[1][0] == 'd' else 8
+        index = [sx(x, k) for x in L(full((kind, idx)), k, (32 if kind == 'y' else 16) // k)]
+        old, mask = L(full(d), n), L(full(ops[2]), n)
+        at = ea(('m', base, None, 1, disp, n))
+        out = [mem_read((at + i * scale) % (1 << 64), n) if t >> (8 * n - 1) else o for i, o, t in zip(index, old, mask)]
+        setv(d, J(out, n))
+        c.x[ops[2][1]] = c.xh[ops[2][1]] = 0
     elif m == 'vzeroupper':
         c.xh = [0] * 16
     elif m == 'vzeroall':

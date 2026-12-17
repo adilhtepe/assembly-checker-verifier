@@ -139,6 +139,18 @@ def decode(code, off, addr, end=None):
             disp = imm(4)
         return reg, ('m', base, idx, scale, disp, s), reg | xr
 
+    def vsib(kind, s, mnem):
+        """A memory operand whose index is a vector register: ('v', base, index, scale, displacement, size
+        of one element, kind of the index register), and the reg field."""
+        m = u8()
+        mod, reg, rm = m >> 6, (m >> 3) & 7 | xr, m & 7
+        if mod == 3 or rm != 4:
+            raise Unsupported('%s without a vector index' % mnem)  # (an invalid opcode)
+        sib = u8()
+        base = None if sib & 7 == 5 and mod == 0 else (sib & 7) | xb
+        disp = imm(4) if base is None or mod == 2 else imm(1) if mod == 1 else 0
+        return ('v', base, ((sib >> 3) & 7) | xx, 1 << (sib >> 6), disp, s, kind), reg
+
     def sse(op):
         """An SSE instruction 0F op: (mnemonic, operands, width of an immediate or GPR)."""
         if p66 + rep + repne > 1:
@@ -279,6 +291,11 @@ def decode(code, off, addr, end=None):
         elif form == 'rx':
             _, rm, reg = modrm(size)
             ops = (('r', reg, g), K(rm, 'x', size))
+        elif form == 'vsib':
+            mem, reg = vsib(sk, size, mnem)
+            if len({reg, v, mem[2]}) < 3:  # (an invalid opcode)
+                raise Unsupported('%s with a register used twice' % mnem)
+            ops = ((dk, reg), mem, (dk, v))
         else:
             _, rm, reg = modrm(16)
             if rm[0] == 'r':
@@ -577,12 +594,12 @@ def fmt_op(o):
         return 'st' if o[1] is None else 'st(%d)' % o[1]
     if o[0] == 'i':
         return str(o[1])
-    _, base, idx, scale, disp, size = o
+    _, base, idx, scale, disp, size = o[:6]
     if base == 'rip':
         return '%s[rip:%x]' % (_SZ[size], disp)
     s = REGS[base] if base is not None else ''
     if idx is not None:
-        s += ('+' if s else '') + '%s*%d' % (REGS[idx], scale)
+        s += ('+' if s else '') + '%s*%d' % (REGS[idx] if o[0] == 'm' else '%smm%d' % (o[6], idx), scale)
     if disp or not s:
         s += ('%+d' % disp) if s else str(disp)
     return '%s[%s]' % (_SZ[size], s)

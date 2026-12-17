@@ -15,10 +15,10 @@ from math import gcd
 from .domain import (base_sym, loop_syms, LOOP_SYMS, val_subst, Aff, Val, TOP, ZERO, FULL, iv, exact, rng, vconst, const_of, within, empty, iv_add,
                      vadd, vsub, vscale, amin, amax, leq, with_hi, with_lo, tighter_hi, tighter_lo,
                      constrain_le0, constrain_eq0, constrain_ne0, constrain_mod, divisible, val_entails,
-                     derived, dsym, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
+                     derived, dsym, quotient, divided, flat, low_bits, srange, residue, add_fact, _set_range, MAX_NAME,
                      lo_ge, hi_le, typed, meet_reg, is_top)
 from .x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, X87_MNEMONICS
-from .sse import MNEMONICS as _SSE, VEX_MNEMONICS, LEGACY_MNEMONICS, COMPARES as SSE_COMPARES
+from .sse import MNEMONICS as _SSE, VEX_MNEMONICS, LEGACY_MNEMONICS, COMPARES as SSE_COMPARES, GATHERS
 
 SSE = _SSE | VEX_MNEMONICS | LEGACY_MNEMONICS
 
@@ -33,10 +33,10 @@ class Violation(Exception):
 
 
 class State:
-    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot', 'table', 'mem', 'vec', 'lanes')
+    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot', 'table', 'mem', 'vec', 'lanes', 'small')
 
     def __init__(self, regs, stack, env, flags=None, bools=None, copies=None, quot=None, table=None, mem=None,
-                 vec=None, lanes=None):
+                 vec=None, lanes=None, small=None):
         self.regs = regs    # 16 Vals
         self.stack = stack  # entry-rsp-relative offset -> (size, Val)
         self.env = env      # symbol -> (lo, hi)
@@ -73,10 +73,14 @@ class State:
         # This is what a mask is made of, and what a masked move is checked by. Lanes of the first kind
         # may be stated by an invariant; the others last as long as the registers they speak of.
         self.lanes = lanes or {}
+        # vector register -> four numbers: every element of 1, 2, 4 and 8 bytes of it, read as unsigned, is at
+        # most that (what a widening move, a mask or a shift leaves). Not part of invariants.
+        self.small = small or {}
 
     def copy(self):
         return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools), dict(self.copies),
-                     dict(self.quot), dict(self.table), dict(self.mem), dict(self.vec), dict(self.lanes))
+                     dict(self.quot), dict(self.table), dict(self.mem), dict(self.vec), dict(self.lanes),
+                     dict(self.small))
 
 
 class Ctx:
@@ -84,6 +88,7 @@ class Ctx:
         self.contract = contract
         self.bounds = bounds             # [(start, end)] of the function's code (its parts), if known
         self.split = False               # may the next cmov split the walk in two? (the walker says)
+        self.fork = False                # may the next setcc?
         self.frame = contract.frame
         self.regions = dict(contract.own_regions)  # name -> (size Aff in entry symbols, writable)
         self.callees = callees           # address -> Contract
@@ -339,6 +344,24 @@ def fit(v, size, env):
     return Val(None, rng(0, m - 1))
 
 
+def quotients(a, m, lo, env):
+    """The numbers a may be, the least being lo, divided by m and rounded down: between what its ends give."""
+    lo, hi = lo // m, amax(a.iv.hi, env) // m
+    if lo == hi:
+        return vconst(lo)
+    # (only a quotient by a power of two has a name)
+    ends = [None if a.iv.st == 0 or m == 1 or m & (m - 1) or not e.t else divided(e, m) for e in (a.iv.lo, a.iv.hi)]
+    return Val(None, iv(*(Aff(c) if e is None else e for e, c in zip(ends, (lo, hi)))))
+
+
+def number(v):
+    """An expression the word v is equal to modulo 2**64, or None: its value, or for an address where its
+    region starts plus the offset."""
+    if v.iv.st != 0 or v.reg is not None and base_sym(v.reg) is None:
+        return None
+    return v.iv.lo if v.reg is None else v.iv.lo + Aff(0, ((base_sym(v.reg), 1),))
+
+
 def via_known(an, m, env):
     """an mod m in terms of a remainder modulo m that this path has a range for, or None.
 
@@ -422,10 +445,10 @@ def flags_forget(st, gone):
 
 
 def kept_flags(f, depth=3):
-    """The flags f as a setcc byte remembers them: with bytes of bytes of bytes, but no
-    deeper (each may stand for two, so what is kept could double at every step)."""
+    """The flags f as a setcc byte remembers them: not what was assumed of them since, and bytes of bytes of
+    bytes, but no deeper (each may stand for two, so what is kept could double at every step)."""
     par = tuple(item if item[0] not in ('bool', 'both') else (item[0], item[1], kept_flags(item[2], depth - 1), item[3])
-                for item in f[6] or () if depth or item[0] not in ('bool', 'both'))
+                for item in f[6] or () if item[0] != 'cond' and (depth or item[0] not in ('bool', 'both')))
     return f[:6] + (par or None,)
 
 
@@ -670,6 +693,21 @@ def signed_ok(v, w, env):
     return v.reg is None and within(v.iv, -h, h - 1, env)
 
 
+def word_range(v, w, env):
+    """The least and the most the low w bytes of v can be, read without a sign."""
+    most, c = (1 << (8 * w)) - 1, const_of(v)
+    if c is not None:
+        return c & most, c & most
+    return (max(0, amin(v.iv.lo, env)), min(most, amax(v.iv.hi, env))) if unsigned_ok(v, w, env) else (0, most)
+
+
+def high_half(a, b, w, env):
+    """What the product of two w-byte words has above its low w bytes (how a division by a constant is compiled)."""
+    (p, q), (x, y) = word_range(a, w, env), word_range(b, w, env)
+    lo, hi = p * x >> (8 * w), q * y >> (8 * w)
+    return Val(None, iv(Aff(lo), Aff(hi))) if hi < 1 << 63 else TOP
+
+
 def narrow(v, w, env):
     """(value, whole) for an operand of a w-byte comparison: what the flags compare.
 
@@ -730,6 +768,8 @@ def and_symbolic(v, mask, w, env):
             if name is None:
                 return None
             rem = Aff(name) if isinstance(name, int) else Aff.of(0, {name: 1})
+            if rem.t and within(exact(flat(e, m)), 0, m - 1, env):
+                rem = flat(e, m)  # (what it is congruent to, where that is in range: 7*p for -p, p being 0 or 1)
             if low:
                 return Val(None, exact(rem))
             if w == 8 or unsigned_ok(v, w, env):
@@ -737,13 +777,34 @@ def and_symbolic(v, mask, w, env):
     return None
 
 
+def some_bits(v, mask, w):
+    """v & mask as an exact value, where the mask is j ones above k zeros and v is an expression e, or an address
+    at one, modulo 2**64: the low j bits of e / 2**k, rounded down, back in their place."""
+    c, e = const_of(mask), number(v)
+    c = c and c % (1 << (8 * w))
+    if not c or e is None or not e.t:
+        return None
+    k = (c & -c).bit_length() - 1
+    m = (c >> k) + 1  # 2**j
+    if c >> k & m or m > 1 << 32:
+        return None
+    e = divided(e, 1 << k) if k else e
+    low = low_bits(e, m) if e is not None else None
+    if low is None:
+        return None
+    return vconst(low << k) if isinstance(low, int) else Val(None, exact(Aff(0, ((low, 1 << k),))))
+
+
 def bit_test(v, mask, w):
-    """Flag annotation for `v & mask`, when v is a known expression: which remainder symbol decides it."""
-    c, e = const_of(mask), v.iv.lo
-    if c is None or v.reg is not None or v.iv.st != 0 or not e.t:
+    """Flag annotation for `v & mask`, when v is a known expression, or is congruent to one modulo enough:
+    which remainder symbol decides it."""
+    c, e = const_of(mask), v.iv.an
+    if c is None or v.reg is not None or e is None or not e.t:
         return None
     mk = c % (1 << (8 * w))
     m = 1 << mk.bit_length()
+    if v.iv.st % m:
+        return None
     name = low_bits(e, m) if 0 < mk < 256 else None  # (the canonical name of e mod m)
     if not isinstance(name, str):
         return None
@@ -780,7 +841,7 @@ def alu(m, a, b, w, same, env):
     if m == 'and':
         if same:
             return a
-        r = and_symbolic(a, b, w, env) or and_symbolic(b, a, w, env)
+        r = and_symbolic(a, b, w, env) or and_symbolic(b, a, w, env) or some_bits(a, b, w) or some_bits(b, a, w)
         if r is not None:
             return r
         caps = [amax(x.iv.hi, env) for x in (a, b) if unsigned_ok(x, w, env)]
@@ -796,6 +857,10 @@ def alu(m, a, b, w, same, env):
                 if (x.iv.st == 0 and divisible(x.iv.lo, k, env)) or \
                         (x.iv.st > 1 and x.iv.st % k == 0 and divisible(x.iv.an, k, env)):
                     return vadd(x, vconst(c))
+                if m == 'or' and c + 1 == k and x.iv.st == 0 and x.iv.lo.t:  # the low bits, whatever they are, all set
+                    low = low_bits(x.iv.lo, k)
+                    if low is not None:
+                        return Val(None, exact(x.iv.lo - (Aff(low) if isinstance(low, int) else Aff(0, ((low, 1),))) + c))
         if unsigned_ok(a, w, env) and unsigned_ok(b, w, env):
             top = max(amax(a.iv.hi, env), amax(b.iv.hi, env))
             return Val(None, rng(0, (1 << top.bit_length()) - 1))
@@ -822,10 +887,32 @@ def and_parity(v, mask, w):
     return None
 
 
-def bit_flags(a, b, w):
+def named_bits(v, mask, w, env):
+    """The same for bits of v higher up, where the path has a name for some of them: if v is e modulo 2**64 and
+    env speaks of (e / d) mod m, bit i of that is bit i of e / d, the bit d * 2**i of v."""
+    c, e = const_of(mask), number(v)
+    mk = c and c % (1 << (8 * w))
+    if not mk or e is None or not e.t:
+        return []
+    out = []
+    for name in env:
+        if name[0] != 'm' or name.endswith('%') or derived(name) is None:
+            continue
+        inner, m = derived(name)
+        if m > 512:  # (the values left are tried one by one)
+            continue
+        for k in range(1, (mk & -mk).bit_length()):
+            q = divided(e, 1 << k) if mk >> k < m else None
+            if q is not None and flat(q, m) == flat(inner, m):
+                out.append(('bits', name, mk >> k, inner))
+                break
+    return out
+
+
+def bit_flags(a, b, w, env):
     """Annotations for the flags of `a & b`: what a zero or non-zero result says about symbols."""
     items = [f(x, y, w) for f in (and_parity, bit_test) for x, y in ((a, b), (b, a))]
-    return tuple(i for i in items if i is not None)
+    return tuple(i for i in items + named_bits(a, b, w, env) + named_bits(b, a, w, env) if i is not None)
 
 
 # ---------------------------------------------------------------- branches
@@ -840,6 +927,12 @@ def _in_region(cx, reg, i, env):
     return i.lo is not None and i.hi is not None and leq(Aff(0), i.lo, env) and leq(i.hi, cx.regions[reg][0], env)
 
 
+def assumed(f, cc):
+    """The flags f where condition cc is known to have held on them: ('cond', cc) among the annotations.
+    (On the same flags it holds again, and its opposite does not, whatever was compared.)"""
+    return f if f is None else f[:6] + ((f[6] or ()) + (('cond', cc),),)
+
+
 def refine(st, cx, cc):
     """Assume condition cc holds. Returns the refined state, or None if impossible."""
     f = st.flags
@@ -847,8 +940,10 @@ def refine(st, cx, cc):
     if f is None or rel is None:
         return st
     w, ra, va, rb, vb, kind, par = f
+    if ('cond', cc ^ 1) in (par or ()):
+        return None
     for item in (par or ()) if rel in ('eq', 'ne') else ():
-        if item[0] == 'sub':
+        if item[0] in ('sub', 'cond'):
             continue
         if item[0] in ('bool', 'both'):
             # A byte left by setcc is zero: its condition did not hold. It is the only
@@ -956,10 +1051,10 @@ def refine(st, cx, cc):
                 pos, neg = leq(Aff(0), e, env), leq(e, Aff(0), env)
                 if pos and neg:
                     return None  # e is zero after all: this branch is not taken
-                if pos:
-                    env = add_fact(env, Aff(1) - e)
-                elif neg:
-                    env = add_fact(env, e + 1)
+                if pos or neg:
+                    env = constrain_le0(Aff(1) - e if pos else e + 1, env)
+                    if env is None:
+                        return None
         elif B.st == 0:
             A2 = _exclude(A, B.lo, env)
         elif A.st == 0:
@@ -1137,6 +1232,38 @@ def tail_call(ins, st, cx, callee=None):
         cx.fail('tail call would exceed the stack budget')
     if sp_off(st, cx) == 0:
         check_args(st, cx, callee, None)
+        if callee.aligned and stack_low_bits(st, 0, 16) != 8:
+            cx.fail('tail call with the stack not aligned as the callee contract says')
+
+
+def stack_low_bits(st, sp, m):
+    """What the stack pointer is modulo m where it is sp above its entry value, or None."""
+    return residue(Aff(sp, (('rsp', 1),)), m, st.env)
+
+
+def align_stack(st, cx, mask):
+    """and rsp, -m: down to a multiple of m. How far that is depends on the entry value of rsp: where that
+    is known modulo m / 2 only, there are two distances, and the walk goes on apart for each."""
+    m, sp = -mask, sp_off(st, cx)
+    if sp is None:
+        return [(None, st)]
+    known = [stack_low_bits(st, sp, m)] if 2 <= m <= 64 and m & (m - 1) == 0 else []
+    if known == [None]:
+        low = stack_low_bits(st, sp, m // 2)
+        known = [] if low is None else [low, low + m // 2]
+    if not known:
+        cx.fail('stack pointer aligned in a function whose contract does not say "aligned", or too far')
+        set_reg(st, cx, RSP, TOP)
+        return [(None, st)]
+    out = []
+    for low in known:
+        s = st.copy()
+        if len(known) == 2:
+            s.env = dict(s.env, **{'rsp%': (m, (low - sp) % m)})
+        set_reg(s, cx, RSP, Val(STACK, exact(Aff(sp - low))))
+        s.flags = None
+        out.append((None, s))
+    return out
 
 
 def do_call(ins, st, cx, callee=None):
@@ -1149,6 +1276,8 @@ def do_call(ins, st, cx, callee=None):
         if 8 - sp + callee.frame > cx.frame:
             cx.fail('call would exceed the stack budget')
         check_args(st, cx, callee, sp)
+        if callee.aligned and stack_low_bits(st, sp, 16) != 0:
+            cx.fail('call with the stack not aligned as the callee contract says')
     if sp is not None:
         for off in [o for o in st.stack if o < sp]:
             del st.stack[off]
@@ -1164,7 +1293,7 @@ def do_call(ins, st, cx, callee=None):
         st.regs[RAX] = Val(None, rng(*callee.ret))
     st.flags = None
     st.bools = {}
-    st.lanes = {}  # (the vector registers are the callee's to use)
+    st.lanes, st.small = {}, {}  # (the vector registers are the callee's to use)
 
 
 def check_args(st, cx, callee, sp):
@@ -1225,7 +1354,7 @@ def step(ins, st, cx):
     nxt = [(None, st)]
     vec, st.vec = st.vec, {}  # (what the vector registers hold is known only across vector moves)
     if m not in SSE and m not in KEEPS_LANES:
-        st.lanes = {}
+        st.lanes, st.small = {}, {}
     if m in ('nop', 'endbr64'):
         return nxt
     if m == 'jmp':
@@ -1301,8 +1430,10 @@ def step(ins, st, cx):
             r = fit(alu('and', a, b, w, False, env), w, env)
             both = tuple(('both',) + st.bools[o[1]] + (True,) for o in ops if w == 1 and o[0] == 'r' and o[1] in st.bools) \
                 if all(o[0] == 'r' and o[1] in st.bools for o in ops) else ()
-            st.flags = (w, None, r, None, ZERO, 'cmp', bit_flags(a, b, w) + both)
+            st.flags = (w, None, r, None, ZERO, 'cmp', bit_flags(a, b, w, env) + both)
         return nxt
+    if m == 'and' and ops[0] == ('r', RSP, 8) and ops[1][0] == 'i':
+        return align_stack(st, cx, ops[1][1])
     if m in ('add', 'or', 'adc', 'sbb', 'and', 'sub', 'xor', 'inc', 'dec', 'neg'):
         a, par, kept = read(st, cx, ops[0]), None, None
         if m in ('inc', 'dec'):
@@ -1313,7 +1444,7 @@ def step(ins, st, cx):
             b = read(st, cx, ops[1])
             r = alu(m, a, b, w, ops[0] == ops[1] and ops[0][0] == 'r', env)
             if m == 'and' and ops[0] != ops[1]:
-                par = bit_flags(a, b, w)
+                par = bit_flags(a, b, w, env)
             mask = const_of(b) if m == 'and' and w >= 4 and ops[0][0] == 'r' else None
             if mask is not None and unsigned_ok(a, w, env):
                 mask %= 1 << (8 * w)
@@ -1350,17 +1481,26 @@ def step(ins, st, cx):
                 r = scaled(st, ops[0][1], 1 << k) if ops[0][0] == 'r' else vscale(a, 1 << k)
             elif m == 'shr':
                 if unsigned_ok(a, w, env):
-                    r = Val(None, rng(amin(a.iv.lo, env) >> k, amax(a.iv.hi, env) >> k))
+                    r = quotients(a, 1 << k, max(0, amin(a.iv.lo, env)), env)
                     if a.iv.st == 0 and k and ops[0][0] == 'r':
                         quot = (a.iv.lo, k)
                     d = residue(a.iv.lo, 1 << k, env) if a.iv.st == 0 and k else None
                     if d is not None and (a.iv.lo - Aff(d)).divisible(1 << k):  # (e - d) / 2**k exactly, e = d mod 2**k
                         e = a.iv.lo - Aff(d)
                         r = Val(None, exact(Aff(e.c >> k, tuple((x, q >> k) for x, q in e.t))))
+                    elif quot is not None and r.iv.st:
+                        e = divided(a.iv.lo, 1 << k)
+                        r = r if e is None else Val(None, exact(e))
                 else:
                     r = Val(None, rng(0, ((1 << (8 * w)) - 1) >> k))
+                    e = number(a) if w == 8 and k else None
+                    e = divided(e, 1 << k) if e is not None else None
+                    if e is not None:  # (the word is e modulo 2**64, so its upper bits are e / 2**k modulo 2**(64-k))
+                        r = Val(None, iv(r.iv.lo, r.iv.hi, 1 << (64 - k), e))
             elif m == 'sar' and signed_ok(a, w, env):
-                r = Val(None, rng(amin(a.iv.lo, env) >> k, amax(a.iv.hi, env) >> k))
+                r = quotients(a, 1 << k, amin(a.iv.lo, env), env)
+                e = divided(a.iv.lo, 1 << k) if a.iv.st == 0 and k and r.iv.st else None
+                r = r if e is None else Val(None, exact(e))
         write(st, cx, ops[0], fit(r, w, env), w)
         if quot is not None:
             st.quot[ops[0][1]] = quot
@@ -1382,9 +1522,25 @@ def step(ins, st, cx):
         st.flags = None
         return nxt
     if m in ('mul', 'imul1', 'div', 'idiv'):
-        read(st, cx, ops[0])
-        set_reg(st, cx, RAX, TOP)
-        set_reg(st, cx, RDX, TOP)
+        b, a, quot, rest = read(st, cx, ops[0]), fit(st.regs[RAX], w, env), TOP, TOP
+        # What is left of a division is less than what it was by (which is not zero: the processor would have
+        # stopped), where both are read without a sign, or neither is negative.
+        ok = signed_ok if m == 'idiv' else unsigned_ok
+        if m in ('div', 'idiv') and w >= 4 and ok(b, w, env):
+            alone = const_of(fit(st.regs[RDX], w, env)) == 0 and ok(a, w, env) and leq(Aff(0), a.iv.lo, env)
+            if m == 'div' or alone and leq(Aff(1), b.iv.lo, env):
+                rest = Val(None, iv(Aff(0), b.iv.hi - 1))
+            by = const_of(b)
+            if alone and by is not None and by > 0:
+                quot = quotients(a, by, max(0, amin(a.iv.lo, env)), env)
+                e = divided(a.iv.lo, by) if a.iv.st == 0 and quot.iv.st and by & (by - 1) == 0 else None
+                quot = quot if e is None else Val(None, exact(e))
+            elif m == 'div' and by is not None and by > 1 and const_of(fit(st.regs[RDX], w, env)) == 0:
+                quot = Val(None, iv(Aff(0), Aff(((1 << (8 * w)) - 1) // by)))  # (of any word)
+        if m == 'mul' and w >= 4:
+            rest = high_half(a, b, w, env)
+        set_reg(st, cx, RAX, quot)
+        set_reg(st, cx, RDX, rest)
         st.flags = None
         return nxt
     if m in ('cdqe', 'cwde'):
@@ -1429,8 +1585,8 @@ def step(ins, st, cx):
             # where the hull below may lose a relation: the smaller of two bounds is below both).
             cx.split = False
             out = []
-            for s, v in ((taken, vals[0]), (skipped, vals[1])):
-                s.flags = st.flags  # (refine may have narrowed what it records; cmov leaves the flags)
+            for s, v, cc in ((taken, vals[0], ins.cc), (skipped, vals[1], ins.cc ^ 1)):
+                s.flags = assumed(st.flags, cc)  # (refine may have narrowed what it records; cmov leaves the flags)
                 write(s, cx, ops[0], v, w)
                 out.append((None, s))
             return out
@@ -1439,10 +1595,19 @@ def step(ins, st, cx):
         return nxt
     if m == 'set':
         f = st.flags
-        write(st, cx, ops[0], Val(None, rng(0, 1)), 1)
-        if f is not None and ops[0][0] == 'r':  # (the flags as they are now: they may have spoken of this register)
-            st.bools[ops[0][1]] = (ins.cc, kept_flags(st.flags))
-        return nxt
+        ways = [(st, Val(None, rng(0, 1)))]
+        if f is not None and (cx.fork or any(item[0] == 'cond' for item in f[6] or ())):
+            taken, skipped = refine(st.copy(), cx, ins.cc), refine(st.copy(), cx, ins.cc ^ 1)
+            if taken is None or skipped is None or cx.fork:  # (the first of a walk: as at a cmov)
+                cx.fork = cx.fork and (taken is None or skipped is None)
+                ways = [(s, vconst(v)) for s, v in ((taken, 1), (skipped, 0)) if s is not None]
+                for s, v in ways:
+                    s.flags = assumed(f, ins.cc ^ 1 ^ const_of(v))
+        for s, v in ways:
+            write(s, cx, ops[0], v, 1)
+            if f is not None and ops[0][0] == 'r':  # (the flags as they are now: they may have spoken of this register)
+                s.bools[ops[0][1]] = (ins.cc, kept_flags(s.flags))
+        return [(None, s) for s, _ in ways]
     if m == 'xchg':
         a, b = read(st, cx, ops[0]), read(st, cx, ops[1])
         write(st, cx, ops[0], b, w)  # (a memory operand first: its address may use the register)
@@ -1535,9 +1700,9 @@ def step(ins, st, cx):
             st.flags = None  # (the others leave the flags)
         return nxt
     if m == 'mulx':  # rdx times the operand: the low half, then the high one (which stays, of one register)
-        read(st, cx, ops[2])
+        high = high_half(fit(st.regs[RDX], w, env), read(st, cx, ops[2]), w, env)
         write(st, cx, ops[1], fit(TOP, w, env), w)
-        write(st, cx, ops[0], fit(TOP, w, env), w)
+        write(st, cx, ops[0], high, w)
         return nxt
     if m == 'movbe':  # a move with the bytes reversed: any value of the width
         read(st, cx, ops[1])
@@ -1678,25 +1843,84 @@ def lane_or(st, p, q):
     return None
 
 
+def lane_add(p, q):
+    """p + q, as words."""
+    for x, c in ((p, lane_const(q)), (q, lane_const(p))):
+        if x is not None and c is not None and x[0] == 'r' and not x[3]:
+            return ('r', x[1], x[2] + c, False)
+    if p is None or q is None or p[0] != 'e' or q[0] != 'e' or p[2] or q[2]:
+        return None
+    return ('e', p[1] + q[1], False)
+
+
+def lane_of(v):
+    """The lane that holds the word v, if v is known exactly (a number as a signed one)."""
+    if v.reg is not None or v.iv.st != 0:
+        return None
+    return ('e', v.iv.lo if v.iv.lo.t else Aff(signed64(v.iv.lo.c)), False)
+
+
+def lane_words(st, cx, o, n):
+    """The first n 8-byte words of operand o, as lanes: of memory, those of a stack slot or of read-only data."""
+    if o[0] != 'm':
+        return st.lanes.get(o[1], (None,) * 4)[:n]
+    a = ea(st, o, cx)
+    if a.reg != STACK and a.reg not in cx.data:
+        return (None,) * n
+    return tuple(lane_of(load(st, cx, vadd(a, vconst(8 * k)), 8)) for k in range(n))
+
+
+def word_moves(ins, st, cx):
+    """The lanes of the vector register ins writes, where it only moves 8-byte words about or adds them up:
+    what a loop counts in a vector with. An instruction without VEX leaves the upper two lanes as they were,
+    one with VEX that writes 16 bytes clears them. None for the others."""
+    m, ops = ins.mnem, ins.ops
+    vex = m[0] == 'v'
+    b, wide = m[1:] if vex else m, ops[0][0] == 'y'
+    if ops[0][0] not in 'xy':
+        return None
+    n = 4 if wide else 2
+    srcs = ops[1:] if vex else ops  # (of an instruction with two sources)
+    if b == 'movq' and not wide and ops[1][0] == 'r' and ops[1][2] == 8 and ops[1][1] != RSP:
+        out = (lane_of(st.regs[ops[1][1]]) or ('r', ops[1][1], 0, False), LANE0)
+    elif b == 'movq' and not wide and ops[1][0] in 'xm':
+        out = lane_words(st, cx, ops[1], 1) + (LANE0,)
+    elif b == 'movddup' and not wide or b == 'pbroadcastq':
+        out = lane_words(st, cx, ops[1], 1) * n
+    elif b in VEC_MOVES and len(ops) == 2:
+        out = lane_words(st, cx, ops[1], n)
+    elif b in ('pxor', 'xorps', 'xorpd') and srcs[0] == srcs[1]:
+        out = (LANE0,) * n
+    elif b == 'paddq':
+        out = tuple(lane_add(p, q) for p, q in zip(lane_words(st, cx, srcs[0], n), lane_words(st, cx, srcs[1], n)))
+    elif b in ('punpcklqdq', 'punpckhqdq') and not wide:
+        out = tuple(lane_words(st, cx, o, 2)[b == 'punpckhqdq'] for o in srcs)
+    elif b == 'pshufd' and not wide:
+        two, imm = lane_words(st, cx, ops[1], 2), ops[2][1]
+        out = tuple({0b0100: two[0], 0b1110: two[1]}.get(half) for half in (imm & 15, imm >> 4 & 15))
+    else:
+        return None
+    return out if wide else out + ((LANE0, LANE0) if vex else st.lanes.get(ops[0][1], (None,) * 4)[2:])
+
+
 def lane_result(ins, st, cx):
     """The four lanes of the vector register ins writes, where it is one of the few instructions followed
     (the ones a compiler makes a mask of loop indices with); None otherwise."""
     m, ops = ins.mnem, ins.ops
     kinds = ''.join(o[0] for o in ops)
     get = lambda o: st.lanes.get(o[1], (None,) * 4)
-    if m == 'vmovq' and kinds == 'xr' and ops[1][2] == 8 and ops[1][1] != RSP:
-        v = st.regs[ops[1][1]]  # (the upper lanes are cleared)
-        first = ('e', v.iv.lo, False) if v.reg is None and v.iv.st == 0 and v.iv.lo is not None else ('r', ops[1][1], 0, False)
-        return (first, LANE0, LANE0, LANE0)
-    if m == 'vpbroadcastq' and kinds == 'yx':
-        return (get(ops[1])[0],) * 4
-    if m == 'vpbroadcastq' and kinds == 'ym' or m == 'vpmovsxbq' and kinds == 'ym':
+    moved = word_moves(ins, st, cx)
+    if moved is not None:
+        return moved
+    if m == 'vpmovsxbq' and kinds == 'ym':
         c = const_of(load(st, cx, ea(st, ops[1], cx), ops[1][5]))  # (known if it is read-only data)
         if c is None:
             return None
-        if m == 'vpbroadcastq':
-            return (('e', Aff(signed64(c)), False),) * 4
         return tuple(('e', Aff((b ^ 128) - 128), False) for b in (c % (1 << 32)).to_bytes(4, 'little'))
+    if m == 'vpbroadcastd' and kinds in ('ym', 'xm'):  # (twice in each lane; the upper lanes of an xmm are cleared)
+        c = const_of(load(st, cx, ea(st, ops[1], cx), 4))
+        one = None if c is None else ('e', Aff(signed64(c * ((1 << 32) + 1))), False)
+        return (one, one) + ((one, one) if kinds == 'ym' else (LANE0, LANE0))
     if m == 'vpxor' and kinds in ('yyy', 'xxx') and ops[1] == ops[2]:
         return (LANE0,) * 4
     if m == 'vpcmpeqd' and kinds == 'yyy' and ops[1] == ops[2]:
@@ -1715,8 +1939,6 @@ def lane_result(ins, st, cx):
                     p, q = (x, y) if y is q else (y, x)
             return ('c', p[:-1], q[:-1], True, p[-1]) if p[-1] == q[-1] else None
         return tuple(compare(p, q) for p, q in zip(get(ops[1]), get(ops[2])))
-    if m in ('vmovdqa', 'vmovdqu') and kinds == 'yy':
-        return get(ops[1])
     if m == 'vpsrlq' and kinds == 'yyi':
         def shifted(t, k=ops[2][1] & 0xFF):  # a number that is not negative, less its remainder, divided
             if t is None or t[0] != 'e' or t[2] or not 0 < k < 64 or not word_is(exact(t[1]), st.env, 0):
@@ -1803,6 +2025,90 @@ def masked_move(ins, st, cx):
     return True
 
 
+WIDTHS = (1, 2, 4, 8)
+ANY = tuple((1 << (8 * n)) - 1 for n in WIDTHS)
+WIDENING = {'b': 0, 'w': 1, 'd': 2, 'q': 3}
+
+
+def settle(bs):
+    """Bounds bs on the elements of 1, 2, 4 and 8 bytes, each made as small as the others allow: an element is
+    at most the larger one it is part of, and at most what its two halves at their largest make."""
+    bs = [min(b, top) for b, top in zip(bs, ANY)]
+    for k in (1, 2, 3):
+        bs[k] = min(bs[k], bs[k - 1] * (ANY[k - 1] + 2))
+    for k in (2, 1, 0):
+        bs[k] = min(bs[k], bs[k + 1])
+    return tuple(bs)
+
+
+def bounds(st, o):
+    """What st.small has for the vector operand o, or its lanes if all are constants. Memory: nothing."""
+    if o[0] not in 'xy':
+        return ANY
+    known = st.small.get(o[1], ANY)
+    cs = [lane_const(t) for t in st.lanes.get(o[1], (None,) * 4)[:2 if o[0] == 'x' else 4]]
+    if None in cs:
+        return known
+    b = b''.join((c % (1 << 64)).to_bytes(8, 'little') for c in cs)
+    return tuple(min(k, max(int.from_bytes(b[i:i + n], 'little') for i in range(0, len(b), n)))
+                 for k, n in zip(known, WIDTHS))
+
+
+# What only moves elements about, whole up to the given size: every element of the result is one of a source
+# (all operands between the destination and the immediate).
+MOVING = {'vpshuflw': 2, 'vpshufhw': 2, 'vpshufd': 4, 'vpblendd': 4, 'vpermq': 8, 'vinserti128': 8}
+UNPACKS = {'vpunpck' + h + m: n for h in 'lh' for m, n in (('bw', 1), ('wd', 2), ('dq', 4), ('qdq', 8))}
+
+
+def small_result(ins, st):
+    """Bounds on the elements of the vector register ins writes (one with VEX: above its 16 bytes are zeros),
+    where it is an instruction that leaves them small; None otherwise."""
+    m, ops = ins.mnem, ins.ops
+    if m.startswith('vpmovzx'):  # zeros above each element
+        a, b = WIDENING[m[7]], WIDENING[m[8]]
+        return settle([bounds(st, ops[1])[a] if k == b else top for k, top in enumerate(ANY)])
+    if m in ('vpand', 'vandps', 'vandpd'):
+        return settle([min(p, q) for p, q in zip(bounds(st, ops[1]), bounds(st, ops[2]))])
+    if m in ('vpsrlw', 'vpsrld', 'vpsrlq') and ops[2][0] == 'i':
+        w = WIDENING[m[5]]
+        return settle([bounds(st, ops[1])[w] >> (ops[2][1] & 0xFF) if k == w else top for k, top in enumerate(ANY)])
+    if m in ('vmovdqa', 'vmovdqu') and ops[0][0] in 'xy' and ops[1][0] in 'xy' or m == 'vextracti128' and ops[0][0] == 'x':
+        return bounds(st, ops[1])
+    if m in MOVING:
+        return settle([max(bs) if n <= MOVING[m] else top
+                       for n, top, *bs in zip(WIDTHS, ANY, *(bounds(st, o) for o in ops[1:] if o[0] != 'i'))])
+    if m in UNPACKS:  # elements in pairs: the first source's, then above it the second's
+        w, (p, q) = UNPACKS[m], (bounds(st, o) for o in ops[1:])
+        return settle([max(p[k], q[k]) if n <= w else p[k - 1] + (q[k - 1] << (8 * w)) if n == 2 * w else ANY[k]
+                       for k, n in enumerate(WIDTHS)])
+    if m in ('vpsrldq', 'vpslldq', 'vpalignr'):  # by bytes: whole elements where that is a multiple of their size
+        return settle([max(bs) if ops[-1][1] % n == 0 else top
+                       for n, top, *bs in zip(WIDTHS, ANY, *(bounds(st, o) for o in ops[1:-1]))])
+    if m in ('vpor', 'vpxor'):  # no bit above the highest of either
+        return settle([(1 << max(p, q).bit_length()) - 1 for p, q in zip(bounds(st, ops[1]), bounds(st, ops[2]))])
+    if m in ('vpaddb', 'vpaddw', 'vpaddd', 'vpaddq'):  # (a sum that may not fit wraps round: anything)
+        w = WIDENING[m[5]]
+        return settle([bounds(st, ops[1])[w] + bounds(st, ops[2])[w] if k == w else top for k, top in enumerate(ANY)])
+    if m in ('vpsllw', 'vpslld', 'vpsllq') and ops[2][0] == 'i':  # (nor may a bit be lost at the top)
+        w = WIDENING[m[5]]
+        return settle([bounds(st, ops[1])[w] << (ops[2][1] & 0xFF) if k == w else top for k, top in enumerate(ANY)])
+    return None
+
+
+def gather(ins, st, cx):
+    """vpgatherdd and the like. Every element is checked as if its mask were set: a read of its size at
+    the base plus an index between 0 and what st.small has, times the scale. An index is a signed
+    number, so one that may have its top bit set is not known at all. Both registers are written."""
+    dst, (_, base, idx, scale, disp, size, kind), mask = ins.ops
+    k = WIDENING[ins.mnem.split('gather')[1][0]]
+    most = bounds(st, (kind, idx))[k]
+    at = Val(None, iv(Aff(0), Aff(most * scale), scale)) if most <= ANY[k] >> 1 else TOP
+    load(st, cx, vadd(ea(st, ('m', base, None, 1, disp, size), cx), at), size)
+    for r in (dst[1], mask[1]):
+        st.lanes.pop(r, None)
+        st.small.pop(r, None)
+
+
 VEC_MOVES = ('movdqu', 'movdqa', 'movups', 'movaps', 'movupd', 'movapd')
 VEC_SHUFFLES = ('pshufd', 'permilps', 'permilpd', 'shufps', 'shufpd', 'palignr')
 
@@ -1840,20 +2146,28 @@ def sse_step(ins, st, cx, vec):
     a crash, not an unsafe access, and is not ruled out.)"""
     m, ops = ins.mnem, ins.ops
     if not ops:  # vzeroupper, vzeroall
-        st.lanes = {}
+        st.lanes, st.small = {}, {}
         return [(None, st)]
     dst = ops[0]
     if m in ('vpmaskmovq', 'vmaskmovpd', 'vpmaskmovd', 'vmaskmovps') and masked_move(ins, st, cx):
         if dst[0] != 'm':
             st.lanes.pop(dst[1], None)
+            st.small.pop(dst[1], None)
         return [(None, st)]
-    found = lane_result(ins, st, cx)
-    if dst[0] in 'xy':  # (whatever it writes there: the lanes found above, or nothing known)
+    if m in GATHERS:
+        gather(ins, st, cx)
+        return [(None, st)]
+    found, small = lane_result(ins, st, cx), small_result(ins, st)
+    if dst[0] in 'xy':  # (whatever it writes there: what was found above, or nothing known)
         st.lanes.pop(dst[1], None)
+        st.small.pop(dst[1], None)
         if found is not None and any(t is not None for t in found):
             st.lanes[dst[1]] = found
+        if small is not None:
+            st.small[dst[1]] = small
     if m.endswith('strm'):  # pcmpestrm, pcmpistrm: the mask goes to xmm0
         st.lanes.pop(0, None)
+        st.small.pop(0, None)
     for o in ops[1:] if m not in SSE_COMPARES else ops:
         if o[0] == 'm':
             load(st, cx, ea(st, o, cx), o[5])
@@ -1887,5 +2201,10 @@ def sse_step(ins, st, cx, vec):
     elif dst[0] == 'r':
         k = MASKS.get(m[1:] if m[0] == 'v' else m)  # (a ymm register has twice the sign bits)
         k = k and (k if ops[1][0] == 'x' else (k + 1) ** 2 - 1)
-        write(st, cx, dst, Val(None, rng(0, k)) if k else TOP, dst[2])
+        v = Val(None, rng(0, k)) if k else TOP
+        if b in ('movq', 'pextrq') and dst[2] == 8 and ops[1][0] == 'x':  # one of the two words, as it is
+            t = st.lanes.get(ops[1][1], (None,) * 4)[ops[2][1] & 1 if b == 'pextrq' else 0]
+            if t is not None and t[0] == 'e' and not t[2]:
+                v = Val(None, exact(t[1]))
+        write(st, cx, dst, v, dst[2])
     return [(None, st)]

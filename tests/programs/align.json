@@ -1,0 +1,17 @@
+{"functions": {
+ "ok_spill":              {"args": {"rdi": {"ptr": 8}}, "frame": 56, "aligned": true},
+ "bad_no_promise":        {"args": {"rdi": {"ptr": 8}}, "frame": 56},
+ "bad_frame":             {"args": {"rdi": {"ptr": 8}}, "frame": 48, "aligned": true},
+ "ok_sixteen":            {"args": {"rdi": {"ptr": 8}}, "frame": 8, "aligned": true},
+ "bad_return_address":    {"args": {"rdi": {"ptr": 8}}, "frame": 24, "aligned": true},
+ "bad_old_slot":          {"args": {"rdi": {"ptr": 8}}, "frame": 40, "aligned": true},
+ "bad_too_far":           {"args": {"rdi": {"ptr": 8}}, "frame": 128, "aligned": true},
+ "ok_twice":              {"args": {"rdi": {"ptr": 8}}, "frame": 56, "aligned": true},
+ "ok_call":               {"args": {"rdi": {"ptr": 8}}, "frame": 72, "aligned": true},
+ "bad_call_off":          {"args": {"rdi": {"ptr": 8}}, "frame": 72, "aligned": true},
+ "bad_call_unpromised":   {"args": {"rdi": {"ptr": 8}}, "frame": 72},
+ "ok_tail":               {"args": {"rdi": {"ptr": 8}}, "frame": 56, "aligned": true},
+ "bad_tail_unpromised":   {"args": {"rdi": {"ptr": 8}}, "frame": 56},
+ "ok_branches":           {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}, "frame": 56, "aligned": true},
+ "bad_branches":          {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000]}}, "frame": 56, "aligned": true}
+}}

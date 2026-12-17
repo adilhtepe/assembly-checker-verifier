@@ -5,7 +5,8 @@ TRUSTED. Everything here must be sound; nothing here needs to be clever.
 A symbol is the signed 64-bit value a register held at function entry ("rsi").
 A derived symbol "mod8(rsi+3)" names (rsi + 3) mod 8, also a function of the
 entry state alone; it always lies in [0, 7]. The expression inside may use any
-symbols, derived ones included.
+symbols, derived ones included. Likewise "div8(rsi+3)" names the quotient that goes
+with it, (rsi + 3) / 8 rounded down: 8*div8(e) + mod8(e) == e for any integer e.
 `env` maps symbols to integer ranges known to hold on the current path. Two
 other kinds of key hold path facts: sym + '%' maps to (m, r), meaning
 sym == r (mod m); '<=' maps to a tuple of expressions each known to be <= 0.
@@ -26,7 +27,7 @@ from collections import namedtuple
 FULL = (-(1 << 63), (1 << 63) - 1)
 
 
-_DERIVED = {}
+_DERIVED, _QUOTIENT = {}, {}  # (by name)
 MAX_NAME = 120
 
 
@@ -35,15 +36,40 @@ class _Any:
         return True
 
 
+def _parts(s, kind):
+    if not s.startswith(kind):
+        return None
+    m, inner = s[3:-1].split('(', 1)
+    return parse_aff(inner, _Any()), int(m)
+
+
 def derived(s):
     """(expression, modulus) for a derived symbol name, else None."""
-    if not s.startswith('mod'):
-        return None
-    d = _DERIVED.get(s)
-    if d is None:
-        m, inner = s[3:-1].split('(', 1)
-        d = _DERIVED[s] = (parse_aff(inner, _Any()), int(m))
-    return d
+    try:
+        return _DERIVED[s]
+    except KeyError:
+        d = _DERIVED[s] = _parts(s, 'mod')
+        return d
+
+
+def quotient(s):
+    """(expression, divisor) for the name of a quotient, else None."""
+    try:
+        return _QUOTIENT[s]
+    except KeyError:
+        d = _QUOTIENT[s] = _parts(s, 'div')
+        return d
+
+
+def divided(e, m, short=True):
+    """e / m rounded down, as an expression (None if a name in it would be too long): what is a multiple of
+    m in e comes out of the quotient, and what is left of e, if it is no number, has it named."""
+    out = Aff(e.c // m, tuple((s, k // m) for s, k in e.t if k % m == 0))
+    rest = Aff(e.c % m, tuple((s, k) for s, k in e.t if k % m))
+    if not rest.t:
+        return out
+    name = 'div%d(%r)' % (m, rest)
+    return out + Aff(0, ((name, 1),)) if not short or len(name) <= MAX_NAME else None
 
 
 def dsym(e, m):
@@ -83,7 +109,10 @@ def srange(s, env):
     if r is not None:
         return r
     d = derived(s)
-    return (0, d[1] - 1) if d else FULL
+    if d:
+        return (0, d[1] - 1)
+    d = quotient(s)
+    return (amin(d[0], env) // d[1], amax(d[0], env) // d[1]) if d else FULL
 
 
 MAX_FACTS = 8
@@ -97,7 +126,7 @@ def loop_syms(s):
     """The loop symbols that symbol s is or, for a derived symbol, is made of."""
     out = _LOOPS.get(s)
     if out is None:
-        d = derived(s)
+        d = derived(s) or quotient(s)
         out = _LOOPS[s] = frozenset((s,) if s in LOOP_SYMS else
                                     (y for x, _ in d[0].t for y in loop_syms(x)) if d else ())
     return out
@@ -113,16 +142,18 @@ class Symbols:
     def __contains__(self, name):
         if name in self.bases or name in self.extra:
             return True
-        m = re.fullmatch(r'mod(\d{1,10})\((.+)\)', name)
+        m = re.fullmatch(r'(mod|div)(\d{1,10})\((.+)\)', name)
         if not m or len(name) > MAX_NAME:
             return False
-        mod = int(m.group(1))
+        mod = int(m.group(2))
         if not (2 <= mod <= 1 << 32 and mod & (mod - 1) == 0):
             return False
         try:
-            inner = parse_aff(m.group(2), self)
+            inner = parse_aff(m.group(3), self)
         except ValueError:
             return False
+        if m.group(1) == 'div':
+            return divided(inner, mod) == Aff(0, ((name, 1),))
         return bool(inner.t) and dsym(inner, mod) == name  # only the canonical spelling
 
 
@@ -194,7 +225,7 @@ class Aff:
         A derived symbol built on a replaced one becomes the remainder of the new
         expression: mod4(v0+1) with v0 := v0+1 is mod4(v0+2), with v0 := 7 it is 0.
         """
-        if not any(x in sub or (x[0] == 'm' and any(y in x for y in sub)) for x, _ in self.t):
+        if not any(x in sub or (x[0] in 'md' and any(y in x for y in sub)) for x, _ in self.t):
             return self
         out = Aff(self.c)
         for x, k in self.t:
@@ -207,6 +238,12 @@ class Aff:
                 if e is not d[0]:
                     e = Aff.of(e.c % d[1], {y: q % d[1] for y, q in e.t})
                     out = out + (Aff(0, ((dsym(e, d[1]), k),)) if e.t else Aff(e.c * k))
+                    continue
+            d = quotient(x)
+            if d:
+                e = d[0].subst(sub)
+                if e is not d[0]:
+                    out = out + divided(e, d[1], False).scale(k)
                     continue
             out = out + Aff(0, ((x, k),))
         return out
@@ -323,13 +360,34 @@ def residue(e, m, env):
 
 
 def _slack(d, env, facts):
-    """An upper bound on d: every fact f is <= 0, so d <= d - f and d <= d - f - g."""
+    """An upper bound on d: every fact f is <= 0, so d <= d - f and d <= d - f - g. (At most 0 says enough.)"""
     ub = amax(d, env)
-    for i, f in enumerate(facts if ub > 0 else ()):
-        e = d - f
-        ub = min(ub, amax(e, env))
-        for g in facts[i:] if ub > 0 else ():  # two facts together (or one fact twice)
-            ub = min(ub, amax(e - g, env))
+    if ub <= 0 or not facts:
+        return ub
+    of = {s: srange(s, env) for e in (d, *facts) for s, _ in e.t}  # (asked for once, not for each pair)
+
+    def less(have, most, f):
+        """The most that an expression of terms `have`, itself at most `most`, can be less f."""
+        most -= f.c
+        for s, k in f.t:  # (only the terms of f change)
+            (lo, hi), was = of[s], have.get(s, 0)
+            now = was - k
+            most += now * (hi if now > 0 else lo) - was * (hi if was > 0 else lo)
+        return most
+    dt = dict(d.t)
+    top = ub
+    for i, f in enumerate(facts):
+        one = less(dt, top, f)
+        ub = min(ub, one)
+        if ub <= 0:
+            return ub
+        et = dict(dt)
+        for s, k in f.t:
+            et[s] = et.get(s, 0) - k
+        for g in facts[i:]:  # two facts together (or one fact twice)
+            ub = min(ub, less(et, one, g))
+        if ub <= 0:
+            return ub
     return ub
 
 
@@ -352,13 +410,15 @@ def _le0(d, env, facts):
     return False
 
 
-def _combine(d, facts, env, budget):
+def _combine(d, facts, env, budget, n=1):
     """True only if d <= 0 follows from the ranges and some of the facts, each scaled as needed.
 
     One step picks a fact f that shares a symbol with d, with the same sign, and
     scales both so that the symbol cancels: e = m*d - k*f with m, k > 0. As
-    f <= 0, m*d <= e, so d <= 0 whenever e <= 0. Each fact is used at most once
-    per chain and the search is bounded, so the cost stays small.
+    f <= 0, m*d <= e, so d <= 0 whenever e <= 0; and as d is an integer, whenever
+    e < m. (Here d is at least n times what was asked about, from the steps before:
+    all that is needed is d < n.) Each fact is used at most once per chain and the
+    search is bounded, so the cost stays small.
     """
     for i, f in enumerate(facts):
         fk = dict(f.t)
@@ -368,15 +428,18 @@ def _combine(d, facts, env, budget):
                 continue
             budget[0] -= 1
             g = gcd(x, y)
+            m = n * (abs(y) // g)
             e = d.scale(abs(y) // g) - f.scale(abs(x) // g)
             rest = facts[:i] + facts[i + 1:]
-            if amax(e, env) <= 0 or (any(derived(z) for z, _ in e.t) and _le0(e, env, rest)) \
-               or _combine(e, rest, env, budget):
+            if amax(e, env) < m or (any(derived(z) for z, _ in e.t) and _le0(e + (1 - m), env, rest)) \
+               or _combine(e, rest, env, budget, m):
                 return True
     return False
 
 
 _LEQ = {}  # (difference, all of env) -> the answer: the same question is asked over and over
+REFUTE = [None]  # a quick test that may answer False before the search is made (the analyzer sets one: a wrong
+#                  answer of it could only lose a proof). None while a certificate is checked.
 
 
 def leq(a, b, env):
@@ -392,14 +455,26 @@ def leq(a, b, env):
     if r is None:
         if len(_LEQ) > 500000:
             _LEQ.clear()
-        r = _LEQ[key] = _leq(d, env)
+        r = _LEQ[key] = False if REFUTE[0] is not None and REFUTE[0](d, env) else _leq(d, env)
     return r
 
 
 def _leq(d, env):
     facts = env.get('<=', ())
+    names = {x for e in (d,) + facts for x, _ in e.t}
+    names |= {y for x in names if derived(x) for y, _ in derived(x)[0].t}  # (a remainder of a quotient speaks of it)
+    qs = sorted(x for x in names if x[0] == 'd' and quotient(x))
+    for x in qs:
+        e, m = quotient(x)  # m times a quotient is at most what was divided, and less than m below it
+        rest = Aff(0, ((x, m),)) - e
+        facts += (rest, -rest + (1 - m))
+        low = low_bits(e, m)
+        if isinstance(low, str) and (low in env or any(low == y for f in (d,) + facts for y, _ in f.t)):
+            rest = rest + Aff(0, ((low, 1),))  # (below it by the remainder, where that is spoken of)
+            facts += (rest, -rest)
     # a remainder is at most the number it was taken from, if that is not negative,
     # and is that number if it is also below the modulus
+    given = facts  # (the path's own, and what the quotients are)
     ds = sorted({x for e in (d,) + facts for x, _ in e.t if derived(x)})
     named = sorted(y for y in env if y not in ds and y != '<=' and not y.endswith('%') and derived(y))
     for x in ds:
@@ -410,9 +485,13 @@ def _leq(d, env):
                 facts += (inner - Aff(0, ((x, 1),)),)
         near = flat(inner, m, True)  # (what it is congruent to, with small coefficients: n - i - 1 for n + 3*i + 3)
         if near != inner and near.t:
-            given = env.get('<=', ())
-            if _le0(-near, env, given) and _le0(near + Aff(1 - m), env, given):  # 0 <= near < m: it is the remainder
+            if all(_le0(f, env, given) or qs and _combine(f, given, env, [40]) for f in (-near, near + Aff(1 - m))):
+                # 0 <= near < m: it is the remainder
                 facts += (Aff(0, ((x, 1),)) - near, near - Aff(0, ((x, 1),)))
+        for y in ds + named:  # two remainders by m of what the path knows to be the same, modulo m
+            iy, M = derived(y)
+            if M == m and y != x and residue(inner - iy, m, env) == 0:
+                facts += (Aff.of(0, {x: 1, y: -1}), Aff.of(0, {x: -1, y: 1}))
         for y in ds + named:  # e mod m <= e mod M when m divides M: they differ by a multiple of m that is not negative
             iy, M = derived(y)
             if M > m and M % m == 0 and flat(inner, m) == flat(iy, m):
@@ -422,7 +501,14 @@ def _leq(d, env):
                     facts += (Aff.of(-(lo // m * m), {x: -1, y: 1}),)
                     if lo >= m:
                         facts += (Aff.of(lo // m * m, {x: 1, y: -1}),)
-    return _le0(d, env, facts) or _combine(d, facts, env, [200])
+    if _le0(d, env, facts) or _combine(d, facts, env, [400 if qs else 200]):
+        return True
+    g = gcd(0, *(k for _, k in d.t))
+    if g == 1:
+        return False
+    # g*x + c <= 0 for an integer x says x <= floor(-c / g): asked so, the facts need no factor, and may be rounded
+    d = Aff(-(-d.c // g), tuple((s, k // g) for s, k in d.t))
+    return _le0(d, env, facts) or _combine(d, facts, env, [400 if qs else 200])
 
 
 def add_fact(env, f):
@@ -438,7 +524,15 @@ def add_fact(env, f):
     if g > 1:  # g*x + c <= 0 for an integer x means x <= floor(-c / g)
         f = Aff(-(-f.c // g), tuple((s, k // g) for s, k in f.t))
     facts = env.get('<=', ())
-    if amax(f, env) <= 0 or f in facts or len(facts) >= MAX_FACTS:
+    if amax(f, env) <= 0:
+        return env
+    for i, g in enumerate(facts):
+        if g.t == f.t:  # (the same terms: the one with the larger number says what the other does)
+            if f.c <= g.c:
+                return env
+            facts = facts[:i] + facts[i + 1:]
+            break
+    if len(facts) >= MAX_FACTS:
         return env
     env = dict(env)
     env['<='] = facts + (f,)
@@ -657,7 +751,11 @@ def constrain_le0(e, env):
     if amax(e, env) <= 0:
         return env
     if len(e.t) != 1:
-        return add_fact(env, e)
+        if '<=' in env and leq(Aff(1), e, env):  # (the facts together say otherwise)
+            return None
+        env = add_fact(env, e)
+        # (rounded, what is left of it may be a number, which says that this cannot be)
+        return None if any(not f.t and f.c > 0 for f in env.get('<=', ())) else env
     (s, k), (lo, hi) = e.t[0], srange(e.t[0][0], env)
     if k > 0:
         return _set_range(env, s, lo, min(hi, (-e.c) // k))

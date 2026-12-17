@@ -7,9 +7,10 @@ Standard abstract interpretation over the shared transfer function, with
 joins at jump targets and widening on back edges. Widening picks loop bounds
 from a pool of candidate expressions harvested from comparisons.
 """
+import random
 from math import gcd
-from .domain import (Aff, flat, dsym, Val, TOP, ZERO, FULL, MAX_FACTS, iv, exact, amin, amax, lo_ge, hi_le, val_to_json, is_top, divisible,
-                     derived, srange, leq, residue, constrain_le0, add_fact, val_subst, LOOP_SYMS, loop_syms, meet_reg)
+from .domain import (REFUTE, _LEQ, _slack, Aff, flat, dsym, Val, TOP, ZERO, FULL, MAX_FACTS, iv, exact, amin, amax, val_to_json, is_top, divisible,
+                     derived, quotient, srange, leq, residue, constrain_le0, add_fact, val_subst, LOOP_SYMS, loop_syms, meet_reg)
 from .semantics import State, Ctx, Violation, initial_state, step, _instantiate, bool_fact
 from .x86 import REGS, RSP, CC, Insn, decode, Unsupported
 
@@ -21,8 +22,201 @@ _BOLD = [False]
 TYPE_BOUNDS = [Aff(c) for c in (0, 255, 65535, (1 << 31) - 1, (1 << 32) - 1, -(1 << 31), FULL[0], FULL[1])]
 
 
-def _join_env(a, b):
-    out = {}
+_MODELS = {}  # env -> a few valuations of the symbols that it allows
+_RECENT = []  # the last ones found (most envs are an earlier one with a little more known)
+
+
+def _forget():
+    """Drop the answers and valuations left by earlier work, where an outcome could depend on how many there are."""
+    _LEQ.clear()
+    _MODELS.clear()
+    del _RECENT[:]
+
+
+def _value(x, m):
+    """The value of symbol x under m, which keeps it. (A symbol nothing is known of: any number.)"""
+    v = m.get(x)
+    if v is None:
+        d = derived(x)
+        q = None if d else quotient(x)
+        v = m[x] = _at(d[0], m) % d[1] if d else _at(q[0], m) // q[1] if q else 1 << 20
+    return v
+
+
+def _at(e, m):
+    return e.c + sum(k * _value(x, m) for x, k in e.t)
+
+
+def _moved(m, e, by, mod=0, only=None):
+    """The base symbols of m, one of them (of those in only) changed so that e grows by `by` (or by that modulo
+    mod), or None. A quotient grows with what is divided."""
+    for x, k in sorted(e.t, key=lambda t: quotient(t[0]) is not None):
+        if derived(x) or (by % k if not mod else k % 2 == 0):
+            continue
+        more = by // k if not mod else by * pow(k, -1, mod) % mod
+        q = quotient(x)
+        if q:
+            out = _moved(m, q[0], more * q[1], 0, only)
+            if out:
+                return out
+        elif x in m and (only is None or x in only):
+            out = {y: v for y, v in m.items() if not derived(y) and not quotient(y)}
+            out[x] += more
+            return out
+    return None
+
+
+def _repaired(m, ranges, facts):
+    """m changed so as to satisfy the ranges of remainders and quotients, and the facts, if a few steps do it."""
+    equal = {f for f in facts if -f in facts}
+    within = set().union(*(_bases(Aff(0, ((x, 1),))) for x in {x for x, _ in ranges} | {x for f in facts for x, _ in f.t}
+                           if derived(x) or quotient(x))) if equal else ()
+    for _ in range(12):
+        for x, (lo, hi) in ranges:
+            v = _value(x, m)
+            if not lo <= v <= hi:
+                d, q = derived(x), quotient(x)
+                by = (lo if v < lo else hi) - v
+                new = _moved(m, d[0], by, d[1]) if d else _moved(m, q[0], by * q[1]) if q else None
+                break
+        else:
+            f = next((f for f in facts if _at(f, m) > 0), None)
+            if f is None:
+                return m
+            if f in equal:  # (by what is missing, and best in a symbol that no remainder or quotient speaks of)
+                new = _moved(m, f, -_at(f, m), 0, set(m) - within) or _moved(m, f, -_at(f, m))
+            else:
+                neg = [(x, k) for x, k in f.t if k < 0]  # (by a multiple of 64, which leaves the remainders as they are)
+                new = _moved(m, Aff(0, (neg[0],)), -neg[0][1] * 64 * -(-_at(f, m) // (64 * -neg[0][1]))) if neg else None
+        if new is None:
+            return None
+        m = new
+    return None
+
+
+def _allowed(m, ranges, steps, facts):
+    return all(lo <= _value(x, m) <= hi for x, (lo, hi) in ranges) and all(_value(x, m) % k == r for x, (k, r) in steps.items()) \
+        and all(_at(f, m) <= 0 for f in facts)
+
+
+def _models(env):
+    """Up to 6 valuations that satisfy env, found by trying 60."""
+    key = tuple(env.items())
+    out = _MODELS.get(key)
+    if out is None:
+        if len(_MODELS) > 20000:
+            _MODELS.clear()
+        rnd, out = random.Random(1), []
+        facts = env.get('<=', ())
+        ranges = [(x, r) for x, r in env.items() if x != '<=' and not x.endswith('%')]
+        steps = {x[:-1]: r for x, r in env.items() if x.endswith('%')}
+        base = sorted(set().union(*(_bases(Aff(0, ((x, 1),))) for x, _ in ranges), *(_bases(f) for f in facts)) | set(steps))
+        ends = {x: srange(x, env) for x in base}
+        for old in reversed(_RECENT):
+            if all(x in old for x in base):
+                m = {x: old[x] for x in base}
+                if m not in out and _allowed(m, ranges, steps, facts):
+                    out.append(m)
+                    if len(out) == 4:
+                        break
+        for n in range(6 if len(out) > 1 else 60):
+            m = {}
+            for x in base:
+                lo, hi = ends[x]
+                if (lo, hi) == FULL:
+                    v = rnd.randrange(1 << 20, 1 << 40)  # (an address, say)
+                else:
+                    v = rnd.choice((lo, hi, min(hi, lo + rnd.randrange(64)), max(lo, hi - rnd.randrange(64)),
+                                    rnd.randint(lo, hi), rnd.randint(lo, min(hi, lo + 4096))))
+                k, r = steps.get(x, (1, 0))
+                m[x] = v + (r - v) % k
+            m = _repaired(m, ranges, facts)
+            if m and _allowed(m, ranges, steps, facts):
+                out.append(m)
+                _RECENT.append({x: m[x] for x in base})
+                if len(out) == 6:
+                    break
+        del _RECENT[:-24]
+        _MODELS[key] = out
+    return out
+
+
+def _refuted(d, env):
+    """Is d > 0 for some valuation of the symbols that env allows?"""
+    return any(_at(d, m) > 0 for m in _models(env)) if d.t else d.c > 0
+
+
+def _pushed(d, env):
+    """The same, looked for: from what satisfies env, towards where each symbol of d makes it the greatest."""
+    facts = env.get('<=', ())
+    ranges = [(x, r) for x, r in env.items() if x != '<=' and not x.endswith('%')]
+    steps = {x[:-1]: r for x, r in env.items() if x.endswith('%')}
+    for m in _models(env)[:2]:
+        was = _at(d, m)
+        for f in facts:  # (as far as a fact lets it)
+            new = _moved(m, f, -_at(f, m)) if any(x == y for x, _ in d.t for y, _ in f.t) else None
+            if new and _at(d, new) > was and _allowed(new, ranges, steps, facts):
+                m, was = new, _at(d, new)
+                if was > 0:
+                    return True
+        for x, k in d.t * 2:
+            end, e = srange(x, env), derived(x)
+            if quotient(x) or end == FULL:
+                continue
+            goal = end[k > 0]
+            if _value(x, m) == goal:
+                continue
+            if e:
+                new = _moved(m, e[0], goal - _value(x, m), e[1])
+            else:
+                new = {y: v for y, v in m.items() if not derived(y) and not quotient(y)}
+                new[x] = goal
+            new = new and _repaired(new, ranges, facts)
+            if new and _at(d, new) > was and _allowed(new, ranges, steps, facts):
+                m, was = new, _at(d, new)
+                if was > 0:
+                    return True
+    return False
+
+
+def _le(a, b, env):
+    """leq, but first tried on a few numbers: most guesses are wrong, and that is seen at once."""
+    return not _refuted(a - b, env) and leq(a, b, env)
+
+
+def _least(e, env):
+    """A number e is at least: by the ranges, or 1 or 0 where the facts say so and they do not."""
+    lo = amin(e, env)
+    return next((c for c in (1, 0) if lo < c and _le(Aff(c), e, env)), lo) if lo < 0 else lo
+
+
+def _fewer(env):
+    """env, without the facts that another one with the same terms implies (x <= n + 3, next to x <= n)."""
+    facts = env.get('<=', ())
+    most = {}
+    for f in facts:
+        most[f.t] = max(f.c, most.get(f.t, f.c))
+    if len(most) == len(facts):
+        return env
+    return dict(env, **{'<=': tuple(f for f in dict.fromkeys(facts) if f.c == most[f.t])})
+
+
+def _tight(env):
+    """env, with the ranges its facts give: n >= 7 where n >= m + 5 and m >= 2."""
+    out = env
+    for f in env.get('<=', ()):
+        for s, k in f.t:
+            end = amin(f - Aff(0, ((s, k),)), env)  # (k*s <= -end)
+            lo, hi = srange(s, out)
+            new = (lo, min(hi, -end // k)) if k > 0 else (max(lo, -(-end // -k)), hi)
+            if new != (lo, hi) and new[0] <= new[1]:
+                out = dict(out)
+                out[s] = new
+    return out
+
+
+def _join_env(a, b, widen=False):
+    out, ta, tb = {}, _tight(a), _tight(b)
     for s in set(a) ^ set(b):  # a remainder named on one path that the other determines (n = 1 there)
         d = derived(s) if not s.endswith('%') and s != '<=' else None
         if d is not None:
@@ -45,17 +239,33 @@ def _join_env(a, b):
                         break
     for s in set(a) & set(b):
         if s == '<=':
-            facts = tuple(f for f in a[s] if f in b[s])
-            if facts:
-                out[s] = facts
             continue
         if s.endswith('%'):
             if a[s] == b[s]:
                 out[s] = a[s]
             continue
         r = (min(a[s][0], b[s][0]), max(a[s][1], b[s][1]))
+        if ta is not a or tb is not b:  # (no tighter than one of them says outright: that much is sure to be provable)
+            r = (min(ta[s][0], tb[s][0], max(a[s][0], b[s][0])), max(ta[s][1], tb[s][1], min(a[s][1], b[s][1])))
         if r != FULL:
             out[s] = r
+    fa, fb = a.get('<=', ()), b.get('<=', ())
+    facts = [f for f in fa if f in fb]
+    if not _BOLD[0] and len(facts) < min(len(fa), len(fb)):  # (x <= n - 1 of one path and x <= n - 2 of the other: the weaker holds of both)
+        most = {}
+        for f in fb:
+            most[f.t] = max(f.c, most.get(f.t, f.c))
+        for f in _fewer(a).get('<=', ()):
+            c = most.get(f.t)
+            if c is not None and (c >= f.c or not widen):  # (one that keeps getting weaker round a loop goes)
+                g = Aff(min(f.c, c), f.t)
+                if g not in facts:
+                    facts.append(g)
+    if _BOLD[0]:  # (and those the one path has and the other makes true some other way)
+        facts += [f for f in fa if f not in fb and _le(f, Aff(0), b)] + [f for f in fb if f not in fa and _le(f, Aff(0), a)]
+        facts = [f for f in facts if amax(f, out) > 0]
+    if facts:
+        out['<='] = tuple(facts[:MAX_FACTS])
     return out
 
 
@@ -85,21 +295,33 @@ def _bases(e):
     """The symbols e is made of, those inside its remainders included."""
     out = set()
     for x, _ in e.t:
-        d = derived(x)
+        d = derived(x) or quotient(x)
         out |= _bases(d[0]) if d else {x}
     return out
 
 
 def _bound(old, new, eo, en, ej, mode, pool, upper, g=0, an=None):
     """A bound covering old (under env eo) and new (under env en)."""
-    le = hi_le if upper else lo_ge
+    def le(a, b, env):  # the bound a is at least as tight as b
+        return b is None or a is not None and (_le(a, b, env) if upper else _le(b, a, env))
     if _BOLD[0] and old is not None and new is not None:  # each side as its own path pins it down, if it covers the
         for a, b, ea, eb in ((old, new, eo, en), (new, old, en, eo)):  # other too: n - n mod 2 is n - 1
             k = a.subst(_known(ea))                                      # where n is odd, and says more joined
             if k != a and k.t and le(b, k, eb):
                 return k
+    def smaller(bound):
+        # One bound covers the other path too, but only through a remainder that path does not pin
+        # down (n - n mod 4 for i + 1, where n mod 4 may be 0 there): what the code compares against
+        # may cover both and be the smaller.
+        if _BOLD[0] and upper and mode == 'join' and old is not None and new is not None and old.t and new.t:
+            mine = _bases(old) | _bases(new)
+            ok = [c for cands in pool[:2] for c in cands if c.t and _bases(c) <= mine and amax(c, ej) < amax(bound, ej)
+                  and le(old, c, eo) and le(new, c, en)]
+            if ok:
+                return min(ok, key=lambda c: (amax(c, ej), len(c.t), abs(c.c), repr(c)))
+        return bound
     if le(new, old, en):
-        return old
+        return smaller(old)
     if mode == 'widen' and upper and g and old is not None and new is not None:
         # A loop counted in steps of g against a bound made of several symbols
         # (e.g. n - n mod 8): the exit test removes the last value, but only once
@@ -135,16 +357,7 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0, an=None):
             if ok:
                 return min(ok, key=lambda c: (amax(c, ej), len(c.t), abs(c.c), repr(c)))
         if le(old, new, eo):
-            if _BOLD[0] and upper and mode == 'join' and old is not None and new is not None and old.t and new.t:
-                # One bound covers the other path too, but only through a remainder that path does not pin
-                # down (n - n mod 4 for i + 1, where n mod 4 may be 0 there): what the code compares against
-                # may cover both and be the smaller.
-                mine = _bases(old) | _bases(new)
-                ok = [c for cands in pool[:2] for c in cands if c.t and _bases(c) <= mine and le(old, c, eo)
-                      and le(new, c, en) and amax(c, ej) < amax(new, ej)]
-                if ok:
-                    return min(ok, key=lambda c: (amax(c, ej), len(c.t), abs(c.c), repr(c)))
-            return new
+            return smaller(new)
         if mode == 'join' and old is not None and new is not None and \
                 (old.subst(_known(eo)).t or new.subst(_known(en)).t):  # (two numbers: their hull is exact)
             # Two relational bounds, neither of which covers the other path: what the code compares
@@ -155,6 +368,10 @@ def _bound(old, new, eo, en, ej, mode, pool, upper, g=0, an=None):
             ok = [c for cands in pool[:2] for c in cands if c.t and _bases(c) <= mine and le(old, c, eo) and le(new, c, en)]
             if ok:
                 return min(ok, key=(lambda c: (amax(c, ej), repr(c))) if upper else (lambda c: (-amin(c, ej), repr(c))))
+        if not upper and min(amin(old, eo), amin(new, en)) < 0:  # (the facts may say what the ranges alone do not)
+            for c in (Aff(1), Aff(0)):
+                if le(old, c, eo) and le(new, c, en):
+                    return c
         return Aff(max(amax(old, eo), amax(new, en)) if upper else min(amin(old, eo), amin(new, en)))
     if mode == 'widen' and old is not None and new is not None:
         ok = []
@@ -204,6 +421,13 @@ def _join_val(a, b, eo, en, ej, mode, pool, unify=False):
         for sym, vo, vn in _pinned(eo, en):
             if (vo, vn) == (x.lo.c, y.lo.c):
                 return Val(a.reg, exact(Aff.of(0, {sym: 1})))
+    if x.st == 0 and y.st == 0 and not (y.lo - x.lo).t:
+        # Two exact values a number apart, on paths that a remainder tells apart (p where the first turn was
+        # skipped, p - 8 where it was taken): a multiple of that remainder is the difference.
+        for sym, vo, vn in _pinned(eo, en):
+            d = (y.lo - x.lo).c
+            if derived(sym) and d % (vn - vo) == 0:
+                return Val(a.reg, exact(x.lo + Aff.of(-(d // (vn - vo)) * vo, {sym: d // (vn - vo)})))
     g = 0
     if x.st != 1 and y.st != 1 and not (x.an - y.an).t:
         g = gcd(x.st, y.st, abs((x.an - y.an).c))
@@ -250,8 +474,20 @@ def _bools(st, regs=None):
     return out
 
 
+def _join_lane(a, b, ka, kb):
+    """Of two lanes the one that the other is too, with what its path has pinned down (ka, kb) filled in."""
+    if a == b or a is None or b is None or a[0] != 'e' or b[0] != 'e' or a[2] != b[2]:
+        return a if a == b else None
+    d = a[1] - b[1]
+    if not a[1].t and not b[1].t:  # (two numbers that a symbol is, the one here and the other there)
+        for x, e in ka.items():
+            if e == a[1] and kb.get(x) == b[1]:
+                return ('e', Aff(0, ((x, 1),)), a[2])
+    return a if d.subst(kb) == Aff(0) else b if d.subst(ka) == Aff(0) else None
+
+
 def join(old, new, mode, pool, unify=False):
-    ej = _join_env(old.env, new.env)
+    ej = _join_env(old.env, new.env, mode == 'widen')
     if mode == 'join' and (_split(old.env, new.env) or _pinned(old.env, new.env)):
         mode = 'split'
     regs = [_join_val(a, b, old.env, new.env, ej, mode, pool, unify) for a, b in zip(old.regs, new.regs)]
@@ -261,8 +497,7 @@ def join(old, new, mode, pool, unify=False):
         if o is not None and o[0] == size:
             stack[off] = (size, _join_val(v, o[1], old.env, new.env, ej, mode, pool, unify))
     bools = {r: b for r, b in _bools(old, regs).items() if bool_fact(new, r) == bool_fact(old, r)}  # (where both agree)
-    lanes = {r: tuple(a if a == b else None for a, b in zip(ls, new.lanes[r])) for r, ls in old.lanes.items() if r in new.lanes}
-    return State(regs, stack, ej, bools=bools, lanes={r: ls for r, ls in lanes.items() if any(ls)})
+    return State(regs, stack, ej, bools=bools)  # (the vector lanes are joined apart: see lanes_at)
 
 
 _SCALES = (1, -1, 2, 4, 8, 16, 32, 64, -2, -4, -8, -16, -32, -64)
@@ -281,9 +516,15 @@ def _same(a, b):
         {r: bool_fact(a, r) for r in a.bools} == {r: bool_fact(b, r) for r in b.bools}
 
 
+def _key(st):
+    """All that a walk from st depends on."""
+    return (tuple(st.regs), st.flags, *(tuple(d.items()) for d in (st.stack, st.env, st.bools, st.copies, st.quot, st.table, st.mem,
+                                                                   st.vec, st.lanes, st.small)))
+
+
 def _loopy(x):
     """Does symbol x involve a loop symbol (or one of the analyzer's own probe symbols)?"""
-    return x in LOOP_SYMS or 'qq' in x or (x.startswith('mod') and any(v in x for v in LOOP_SYMS))
+    return x in LOOP_SYMS or 'qq' in x or (x.startswith(('mod', 'div')) and any(v in x for v in LOOP_SYMS))
 
 
 def _solve(st, depth=0, syms=LOOP_SYMS):
@@ -321,7 +562,7 @@ def _project(st, syms):
     if sub:
         st = State([val_subst(v, sub) for v in st.regs], {o: (size, val_subst(v, sub)) for o, (size, v) in st.stack.items()},
                    st.env)
-    dangling = lambda y: derived(y) and loop_syms(y) & set(syms)
+    dangling = lambda y: (derived(y) or quotient(y)) and loop_syms(y) & set(syms)
     inside = lambda e: e is not None and any(dangling(y) for y, _ in e.t)
 
     def bound(e, upper):  # such a remainder replaced by the end of its range that keeps e a bound
@@ -350,7 +591,13 @@ def _project(st, syms):
         def end(e, upper):  # the bound e with x replaced by whichever of its bounds makes e extreme
             if not used(e):
                 return e
-            pick = his if (dict(e.t)[x] > 0) == upper else los
+            k = dict(e.t)[x]
+            pick = his if (k > 0) == upper else los
+            if not pick:  # (a fact may bound a multiple of x: 16*x <= n - 16)
+                for f in st.env.get('<=', ()):
+                    q = dict(f.t).get(x)
+                    if q and k % q == 0 and (k // q > 0) == upper and not any(y in syms and y != x for y, _ in f.t):
+                        return e - f.scale(k // q)
             return e.subst({x: pick[0]}) if pick else None
 
         def fix(v):
@@ -399,7 +646,7 @@ def _scrub(st, defs=None):
         defs = _defs(st)
     fine = lambda x: not _loopy(x) or ('qq' not in x and loop_syms(x) <= set(defs))
     bad = lambda e: e is not None and any(not fine(x) for x, _ in e.t)
-    env = {x: val for x, val in st.env.items() if x == '<=' or fine(x)}
+    env = {x: val for x, val in st.env.items() if x == '<=' or fine(x.rstrip('%'))}
     if '<=' in env:
         env['<='] = tuple(f for f in env['<='] if not bad(f))
         if not env['<=']:
@@ -438,19 +685,42 @@ def state_to_json(st, defs=None, init=None, bools=None, lanes=None):
 
 def _accepted(fn, contract, callees, cert):
     from .verifier import verify_function, Reject
+    quick, REFUTE[0] = REFUTE[0], None
     try:
         verify_function(fn, contract, callees, cert)
         return True
     except Reject:
         return False
+    finally:
+        REFUTE[0] = quick
 
 
-def _propose(sym, base, body, incoming, around, spare=None):
+def _lockstep(rets, probe, cand):
+    """{register: multiple} for the registers that change by different amounts from turn to turn, but always by
+    these multiples of what one of them, with 1, changes by (a turn that goes through an inner loop which
+    counts on with the same counters). Empty if there are no two such."""
+    ds = {}
+    for r in cand:
+        if all(s.regs[r].iv.st == 0 and s.regs[r].reg == probe.regs[r].reg for s in rets):
+            d = [s.regs[r].iv.lo - probe.regs[r].iv.lo for s in rets]
+            if any(e != Aff(0) for e in d) and not any('qq' in x for e in d for x, _ in e.t):
+                ds[r] = d
+    best = {}
+    for c in ds:
+        found = {r: next((k for k in _SCALES if all(e == f.scale(k) for e, f in zip(ds[r], ds[c]))), None) for r in ds}
+        found = {r: k for r, k in found.items() if k is not None}
+        if len(found) > max(1, len(best)):
+            best = found
+    return best
+
+
+def _propose(sym, base, body, incoming, around, spare=None, own=False):
     """A stronger invariant for a loop head: (state, {sym: defining register}) or None.
 
     Registers that change by the same constant on every path round the loop are
     induction variables. One of them defines the loop symbol (an iteration count
     where the loop has a single way in); the others become functions of it.
+    own: the symbol is the value of its register, not a count from where that starts.
     """
     entries = [s for p, s in incoming if p not in body]
     if not entries:
@@ -463,6 +733,13 @@ def _propose(sym, base, body, incoming, around, spare=None):
         # (a modest range, so that an unsigned comparison does not blur the value)
         probe.env = dict(probe.env, **{'qq' + sym + REGS[r]: (0, 1 << 40)})
     probe.flags = None
+    # (and the words of the vector registers: a count kept there steps like one in a register)
+    words = [(r, k) for r in entries[0].lanes for k in range(4)
+             if all(e.lanes.get(r, (None,) * 4)[k] is not None and e.lanes[r][k][0] == 'e' and not e.lanes[r][k][2] for e in entries)]
+    for r, k in words:
+        ls = list(probe.lanes.get(r, (None,) * 4))
+        ls[k] = ('e', Aff.of(0, {'qq%slane%dq%d' % (sym, r, k): 1}), False)
+        probe.lanes[r] = tuple(ls)
     rets = around(probe, body)
     if not rets:
         return None
@@ -475,8 +752,12 @@ def _propose(sym, base, body, incoming, around, spare=None):
             ds.add(d.c if d is not None and not d.t else None)
         if len(ds) == 1 and None not in ds and 0 not in ds:
             steps[r] = ds.pop()
-    if not steps:
-        return None
+    if not steps:  # (the amounts speak of the inner loops' symbols, so those are kept from here on)
+        steps = _lockstep(around(probe, body, raw=True) or [], probe, cand)
+        if not steps:
+            return None
+        own = True
+        plain, around = around, lambda st, body, cmps=None: plain(st, body, cmps, raw=True)
     c = min(steps, key=lambda r: (abs(steps[r]), r))
     def known(e):  # symbols with a single possible value on that path, replaced by it
         return {x: Aff(val[0]) for x, val in e.env.items() if x != '<=' and not x.endswith('%') and val[0] == val[1]}
@@ -484,8 +765,12 @@ def _propose(sym, base, body, incoming, around, spare=None):
     v = Aff.of(0, {sym: 1})
     x = base.regs[c].iv
     outer = LOOP_SYMS[:LOOP_SYMS.index(sym)]  # (the symbols of the loops around this one)
-    if all((e - first[0]).divisible(abs(steps[c])) for e in first) and \
+    counts = False
+    if own:
+        an, k = Aff(0), 1
+    elif all((e - first[0]).divisible(abs(steps[c])) for e in first) and \
             all(z in outer for e in first for y, _ in e.t for z in loop_syms(y)):
+        counts = True
         an, k = first[0], steps[c]  # the loop symbol counts iterations (from a start that is known here: not
         #                             one stated through a symbol of the code before, which means nothing inside)
     elif x.st > 1 and steps[c] % x.st == 0 and all((f - x.an).subst(known(e)).divisible(x.st)
@@ -542,6 +827,20 @@ def _propose(sym, base, body, incoming, around, spare=None):
             if rest and all(residue(x - rest[0], m, e.env) == 0 for x, e in zip(rest, entries)):
                 st.regs[r] = Val(None, iv(None, None, m, rest[0] + v.scale(d * q)))
                 break
+    moving, changes = {}, {}
+    for r, k in words:
+        ds = {t[1] - probe.lanes[r][k][1] if t is not None and t[0] == 'e' and not t[2] else None
+              for t in (s.lanes.get(r, (None,) * 4)[k] for s in rets)}
+        changes[r, k] = ds.pop() if len(ds) == 1 else None
+    same = {probe.lanes[r][k][1].t[0][0]: entries[0].lanes[r][k][1] for (r, k), d in changes.items()  # (the step itself)
+            if d == Aff(0) and all(e.lanes[r][k] == entries[0].lanes[r][k] for e in entries)}
+    for (r, k), d in changes.items():
+        d = d and d.subst(same)
+        if d is None or d.t or not d.c or d.c % q:
+            continue
+        rest = [e.lanes[r][k][1] - t.scale(d.c // q) for e, t in zip(entries, turns)]
+        if all(x == rest[0] for x in rest) and not any('qq' in x or old(x) for x, _ in rest[0].t):
+            moving.setdefault(r, [None] * 4)[k] = ('e', rest[0] + v.scale(d.c // q), False)
     # A register that no turn changes but that is not one value on the way in (a bound a cmov chose,
     # say) is a symbol of its own, spare, defined by it, with the range and bounds every way in gives.
     given = {sym: c}
@@ -564,6 +863,9 @@ def _propose(sym, base, body, incoming, around, spare=None):
             break
     st.env = env
     defs = _defs(st, given)  # symbols of enclosing loops need a definition here too
+    if counts and any(z not in defs for r in steps if st.regs[r].iv.st == 0 for x, _ in st.regs[r].iv.lo.t for z in loop_syms(x)):
+        # (counted from a start no register here has any more: the register's own value will have to do)
+        return _propose(sym, base, body, incoming, around, spare, True)
 
     # Inequalities between the loop symbol and the rest: guess them from the comparisons
     # that guard the way back to the head, keep those that hold on entry and are preserved.
@@ -638,33 +940,81 @@ def _propose(sym, base, body, incoming, around, spare=None):
                 if rets is not None and all(covers(x, trial) for x in entries + rets):
                     pin, val = State(trial.regs, trial.stack, trial.env), trial.regs[r]
                     break
+    pin.lanes = {r: tuple(ls) for r, ls in moving.items()}
     return pin, defs
+
+
+SHORT, LONG = 5000, 120000  # the work a try at relating several counters may take: before the bolder joins, and after
+
+
+def by_turns(fn, contract, callees, extra):
+    """A certificate with a case for each turn of the first loop, if that one is sure to end soon, or None."""
+    from .relations import counted
+    turns = counted(fn, contract, callees, extra, _HELPERS)
+    if turns:
+        try:
+            cert, notes = analyze(fn, contract, callees, extra=extra, bold=True, cases=turns)
+        except _Budget:
+            return None
+        if notes.get('accepted'):
+            return cert, dict(notes, turns=True)
+    return None
+
+
+def related(fn, contract, callees, extra, work):
+    """A certificate by relations.py that verifies, with its notes, or None."""
+    from .relations import relate
+    cert = relate(fn, contract, callees, extra, _HELPERS, work)
+    return (cert, {'accepted': True, 'related': True}) if cert is not None and _accepted(fn, contract, callees, cert) else None
 
 
 def analyze(fn, contract, callees, max_rounds=2000, extra=frozenset(), bold=None, cases=False):
     """Returns (certificate, notes). The certificate may or may not verify.
 
     extra: jump targets found by running the semantics (through a table), not by reading the code.
-    bold: whether the harder-guessing joins are on (None: off, then on if that is not accepted,
-    then with cases if that is not either).
+    bold: whether the harder-guessing joins are on (None: off; if that is not accepted, several counters
+    related to one another; then on, then with cases, then with the turns of a loop as cases, and last the
+    counters again, at length).
     cases: keep the ways into a join outside the loops (and the two outcomes of a cmov) apart, as
-    cases: the code beyond is analyzed once for each, and a point gets an invariant for each."""
+    cases: the code beyond is analyzed once for each, and a point gets an invariant for each. Given the first
+    instructions of loops, the turns of those are the cases."""
     if bold is None:
         cert, notes = analyze(fn, contract, callees, max_rounds, extra, False)
-        if notes.get('accepted'):
+        if notes.get('accepted') or 'error' in notes:
             return cert, notes
+        extra = notes.get('targets', extra)
+        early = related(fn, contract, callees, extra, SHORT)
+        if early:
+            return early
         cert2, notes2 = analyze(fn, contract, callees, max_rounds, extra, True)
         if notes2.get('accepted'):
             return cert2, dict(notes2, bold=True)
         try:
             cert3, notes3 = analyze(fn, contract, callees, max_rounds, extra, True, True)
         except _Budget:  # (too much work for a guess: counted in instructions stepped, so the same everywhere)
-            return cert, notes
-        return (cert3, dict(notes3, bold=True, cases=True)) if notes3.get('accepted') else (cert, notes)
+            notes3 = {}
+        if notes3.get('accepted'):
+            return cert3, dict(notes3, bold=True, cases=True)
+        return by_turns(fn, contract, callees, extra) or related(fn, contract, callees, extra, LONG) or (cert, notes)
     _BOLD[0] = bold
-    CASE_STEPS[0] = 0
-    splits = _analyze(fn, contract, callees, max_rounds, extra, bold, None) if cases else frozenset()
-    cert, notes = _analyze(fn, contract, callees, max_rounds, extra, bold, splits, cases)
+    more = 1 if cases in (False, True) else 5  # (the turns of a loop known to come to an end)
+    CASE_STEPS[:] = 0, 30000 * more
+    queries = [0]
+
+    def refute(d, env):  # (asked once for each new question to the solver: those are counted too)
+        queries[0] += 1
+        if cases and queries[0] > CASE_QUERIES * more:
+            raise _Budget()
+        return _refuted(d, env) or _slack(d, env, env.get('<=', ())) > 0 and _pushed(d, env)  # (before the long search)
+    if cases:
+        _forget()  # (an answer left by earlier work would not be counted, and the outcome would depend on it)
+    REFUTE[0] = refute
+    try:
+        turns = cases is not True and cases or frozenset()
+        splits = turns or (_analyze(fn, contract, callees, max_rounds, extra, bold, None) if cases else frozenset())
+        cert, notes = _analyze(fn, contract, callees, max_rounds, extra, bold, splits, bool(cases), 31 if turns else None)
+    finally:
+        REFUTE[0] = None
     if cases:
         notes['steps'] = CASE_STEPS[0]
     notes['accepted'] = notes.get('accepted', False) or _accepted(fn, contract, callees, cert)
@@ -677,20 +1027,28 @@ class _Budget(Exception):
     pass
 
 
-CASE_STEPS = [0, 30000]  # instructions stepped by an analysis with cases, and the most it may
+CASE_QUERIES = 14000  # questions put to the solver by an analysis with cases, at most
+CASE_STEPS = [0, 30000]  # instructions stepped by an analysis with cases, and the most it may (set for each)
 
 
 BIG = 1 << 48   # a node of the analysis is an address plus BIG times the number of its case
-MAX_TAGS = 15   # cases beyond the first (the verifier takes 16 invariants at a point)
+MAX_TAGS = 15   # cases beyond the first (the verifier takes 32 invariants at a point: for the turns of a loop)
 
 
-def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(), cased=False):
+def _aligns(i):
+    """Is i an alignment of the stack pointer (and rsp, -32)? It may split the walk, as a cmov may."""
+    return i.mnem == 'and' and i.ops[0][:2] == ('r', RSP)
+
+
+def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(), cased=False, most=None):
     """cased: keep cases apart, at the joins (addresses) in splits and after a cmov.
     splits None: only find those joins."""
-    find, splits = splits is None, splits or frozenset()
+    find, splits, most = splits is None, splits or frozenset(), most or MAX_TAGS
+    budget = cased
+    cased = cased or contract.aligned  # (the two positions of an aligned stack are never one state)
     try:
         cx = Ctx(contract, callees, strict=False, image=fn.image,
-                 bounds=[(a + t * BIG, b + t * BIG) for t in range(MAX_TAGS + 1 if cased else 1) for a, b in fn.spans])
+                 bounds=[(a + t * BIG, b + t * BIG) for t in range(most + 1 if cased else 1) for a, b in fn.spans])
     except Violation as e:  # the contract does not fit the file: nothing to certify
         return frozenset() if find else ({'points': {}}, {'error': str(e)})
     lo = fn.addr
@@ -699,7 +1057,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
 
     def retag(va, way):
         k = (va // BIG, va % BIG, way)
-        if k not in tags and len(tags) < MAX_TAGS:
+        if k not in tags and len(tags) < most:
             tags[k] = len(tags) + 1
         return tags.get(k, va // BIG)
 
@@ -713,7 +1071,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
 
     def other(va, i):
         """The node where the second outcome of a split cmov at va goes on."""
-        return (va + i.size) % BIG + retag(va, 'cmov') * BIG if cased else va + i.size
+        return (va + i.size) % BIG + retag(va, 'cmov') * BIG if budget or _aligns(i) else va + i.size
 
     def insn(pc):
         if pc not in cache:
@@ -742,7 +1100,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
             if i.mnem in ('jmp', 'jcc') and inside(i.target):  # (a jump out is a tail call)
                 targets.add(i.target)
                 todo.append(i.target)
-            if i.mnem == 'cmov' and cased:
+            if budget and i.mnem == 'cmov' or cased and _aligns(i):
                 todo.append(other(pc, i))
             if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
                 break
@@ -776,7 +1134,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
                     out.append(i.target)
                 if i.mnem == 'jmp_ind':  # (a jump through a table: any target found that way, to find the loops)
                     out.extend(sorted(extra))
-                if i.mnem == 'cmov' and cased:
+                if budget and i.mnem == 'cmov' or cased and _aligns(i):
                     todo.append(other(pc, i))
                 if i.mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
                     break
@@ -819,9 +1177,18 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
         looped = set().union(*(natural(h) for h in heads)) if heads else set()
         return frozenset(q for q, ps in rev.items() if len(set(ps)) > 1 and q not in looped and q != lo)
 
+    walked, summed = {}, {}  # what a walk, or a loop gone through as a summary, came to: asked again for each new proposal
+
     def flows(start, st):
         """Run from a certified point to the end of its block: [(target, state)], and the last guard seen.
         (As the verifier does, the first cmov splits the walk in two.)"""
+        key = start, _key(st)
+        out = walked.get(key)
+        if out is None:
+            out = walked[key] = walk(start, st)
+        return [(target, s.copy(), guard) for target, s, guard in out]
+
+    def walk(start, st):
         out, walks = [], [(start, st, ())]
         cx.split = _BOLD[0]  # (the verifier always may: a hull here is weaker, so what it certifies still holds)
         while walks:
@@ -835,7 +1202,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
             if i is None:
                 break
             go = []
-            if cased:
+            if budget:
                 CASE_STEPS[0] += 1
                 if CASE_STEPS[0] > CASE_STEPS[1]:
                     raise _Budget()
@@ -845,7 +1212,11 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
                 else:
                     out.append((target, s, guard))
             if len(go) == 2:
-                walks.append((other(pc, i), go[1], guard))
+                q = other(pc, i)
+                if q in points:
+                    out.append((q, go[1], guard))
+                else:
+                    walks.append((q, go[1], guard))
             st = go[0] if go else None
             if st is None:
                 break
@@ -870,35 +1241,74 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
     def fixpoint(pins, types_first=False):
         inv, work, count, pool = {lo: pins[lo][0] if lo in pins else initial_state(contract)}, [lo], {}, set()
         named = set()  # the remainders some path has named
+        came, turns, owed = {}, {}, set()  # the vector lanes each way into a point brought last
 
-        def merge(q, st, back, guard):
+        def lanes_at(q, st, back, way, gone=()):
+            """The vector lanes every way into q agrees on, each as it was the last time; st came by way."""
+            ways, now = came.setdefault(q, {}), (back, _lanes(st, () if back else gone), _known(st.env), st.stack)
+            if not back and (way not in ways or ways[way][1:] != now[1:]):
+                for w in [w for w in ways if ways[w][0]]:  # (what came round the loop was made of what came in before:
+                    del ways[w]                             # it is owed again, if the change does not lead to it)
+                    owed.add(w[0])
+            elif way in ways and turns.get(q, 0) > 24:  # (no more changes but losses)
+                ways[way] = ways[way][:3] + (st.stack,)
+                return {r: ls for r, ls in inv[q].lanes.items() if st.lanes.get(r) == ls} if q in inv else {}
+            turns[q] = turns.get(q, 0) + 1
+            ways[way] = now
+            (_, here, known, _), *more = sorted(ways.values(), key=lambda w: w[0])  # (the ways round the loop last)
+            for again, lanes, now, _ in more:
+                here = {r: tuple(_join_lane(a, b, known, now) for a, b in zip(ls, lanes[r])) for r, ls in here.items() if r in lanes}
+                if not again:  # (round the loop comes what came in, under the weaker facts of the invariant)
+                    known = {x: e for x, e in known.items() if now.get(x) == e}
+            return {r: ls for r, ls in here.items() if any(ls)}
+
+        def slots_at(q):
+            """The stack slots every way into q agrees on, if they speak of no loop: a register saved there, say. (The
+            invariants a proposal starts from may have lost them to a store whose address it alone bounds.)"""
+            first, *more = [w[3] for w in came[q].values()]
+            plain = lambda v: not any(_loopy(x) for e in (v.iv.lo, v.iv.hi, v.iv.an) if e is not None for x, _ in e.t)
+            return {o: sv for o, sv in first.items() if plain(sv[1]) and all(stack.get(o) == sv for stack in more)}
+
+        def merge(q, st, back, guard, way):
             if cased:
                 named.update(x for x in st.env if x != '<=' and not x.endswith('%') and derived(x))
-            st = State(st.regs, st.stack, _smaller(st.env, named) if cased else st.env, bools=_bools(st), lanes=_lanes(st))
+            env = _fewer(st.env)
+            st = State(st.regs, st.stack, _smaller(env, named) if cased else env, bools=_bools(st), lanes=_lanes(st))
             if pins:  # outside a loop, its symbol can go if the path knows what it equals
                 out = tuple(x for x in LOOP_SYMS if not any(x == y and q in body for y, body in owner))
+                if q not in heads and len(set(rev.get(q, ()))) == 1:  # (but a way out of its own, where the word that
+                    # matters is still in a vector register, may go on speaking of the turn it left in)
+                    said = {x for ls in _lanes(st).values() for t in ls if t is not None for y, _ in t[1].t for x in loop_syms(y)}
+                    known = _defs(st)
+                    out = tuple(x for x in out if x not in said or x not in known)
                 lanes = _lanes(st, out)  # (a lane that speaks of a loop left behind is no longer stated)
                 st = _project(_solve(st, 0, out), out)
                 st.lanes = lanes
             if q in pins:  # a proposed loop invariant: taken as it is, the verifier will judge it
-                if q in inv:  # (but for the vector lanes: those every way in agrees on)
-                    keep = {r: tuple(a if a == b else None for a, b in zip(ls, st.lanes[r]))
-                            for r, ls in inv[q].lanes.items() if r in st.lanes}
-                    keep = {r: ls for r, ls in keep.items() if any(ls)}
-                    if keep == inv[q].lanes:
+                # (but for the vector lanes: the ones proposed with it, as functions of its symbol, and those that
+                # every way in agrees on; not one that speaks of this loop's own symbol: that is of an earlier
+                # loop with the name)
+                none = (None,) * 4
+                moving = pins[q][0].lanes
+                mine = sorted((x for x in pins[q][1] if x != LOOP_SYMS[-1]), key=LOOP_SYMS.index)[-1:]
+                here = lanes_at(q, st, back, way, mine + [x for x in pins[q][1] if x == LOOP_SYMS[-1]])
+                here = {r: tuple(p or a for p, a in zip(moving.get(r, none), here.get(r, none))) for r in {**here, **moving}}
+                stack = {**slots_at(q), **pins[q][0].stack}
+                if q in inv:
+                    if here == inv[q].lanes and stack == inv[q].stack:
                         return
-                    inv[q].lanes = keep
-                else:  # (nor one that speaks of this loop's own symbol: that is of an earlier loop with the name)
+                else:
                     inv[q] = pins[q][0].copy()
-                    mine = sorted((x for x in pins[q][1] if x != LOOP_SYMS[-1]), key=LOOP_SYMS.index)[-1:]
-                    inv[q].lanes = _lanes(st, mine + [x for x in pins[q][1] if x == LOOP_SYMS[-1]])
+                inv[q].lanes, inv[q].stack = here, stack
             elif q not in inv:
                 inv[q] = st
+                st.lanes = lanes_at(q, st, back, way)
             else:
                 n = count.get(q, 0)
-                mode = 'top' if n > 24 else 'widen' if back or n > 8 else 'join'
+                mode = 'top' if n > 14 else 'widen' if back or n > 8 else 'join'
                 tiers = (TYPE_BOUNDS, guard, pool) if types_first else (guard, pool, TYPE_BOUNDS)
                 new = join(inv[q], st, mode, tiers, bool(pins) or cased)
+                new.lanes = lanes_at(q, st, back, way)
                 if _same(new, inv[q]):
                     return
                 inv[q], count[q] = new, n + 1
@@ -906,13 +1316,17 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
                 work.append(q)
 
         rounds = 0
-        while work and rounds < max_rounds:
+        while (work or owed) and rounds < max_rounds:
             rounds += 1
+            if not work:
+                work += sorted(owed)
+                owed.clear()
             start = work.pop(0)
-            for target, s, guard in flows(start, inv[start].copy()):
+            owed.discard(start)
+            for k, (target, s, guard) in enumerate(flows(start, inv[start].copy())):
                 if len(pool) < 600:
                     pool |= set(guard)
-                merge(target, s, (start, target) in back, guard)
+                merge(target, s, (start, target) in back, guard, (start, k))
         return inv, rounds, not work
 
     def certificate(inv, pins):
@@ -930,8 +1344,8 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
     inv, rounds, done = fixpoint({})
     found = {t for p in inv for t, _, _ in flows(p, inv[p].copy()) if inside(t) and t not in points}
     if found and len(extra) < 64:  # targets of a jump through a table: start again, knowing them
-        return _analyze(fn, contract, callees, max_rounds, frozenset(extra | found), bold, splits, cased)
-    cert, notes = certificate(inv, {}), {'rounds': rounds, 'converged': done}
+        return _analyze(fn, contract, callees, max_rounds, frozenset(extra | found), bold, splits, budget)
+    cert, notes = certificate(inv, {}), {'rounds': rounds, 'converged': done, 'targets': extra}
     if not back or _accepted(fn, contract, callees, cert):
         return cert, notes
 
@@ -952,6 +1366,13 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
         What a turn changes is forgotten, unless it moves in step: then it is described
         with a spare loop symbol (index `free`), which the walk drops again later.
         """
+        key = h, depth, free, _key(st)
+        if key not in summed:
+            summed[key] = summarize(h, st, depth, free)
+        out = summed[key]
+        return out and out.copy()
+
+    def summarize(h, st, depth, free):
         cur = State(st.regs, st.stack, st.env)
         for _ in range(8):
             rets = around(h, cur, natural(h), None, depth + 1, len(LOOP_SYMS)) if depth < 3 else None
@@ -966,7 +1387,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
             return None
         if free < len(LOOP_SYMS):
             pin = _propose(LOOP_SYMS[free], cur, natural(h), [(None, st)],
-                           lambda s, body, cmps=None: around(h, s, body, cmps, depth + 1, free + 1))
+                           lambda s, body, cmps=None, raw=False: around(h, s, body, cmps, depth + 1, free + 1, raw))
             if pin:
                 return pin[0]
         return cur
@@ -989,12 +1410,14 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
                 env = add_fact(env, f.subst(sub))
         return State(regs, stack, env)
 
-    def around(head, st, body, cmps=None, depth=0, free=len(LOOP_SYMS)):
+    def around(head, st, body, cmps=None, depth=0, free=len(LOOP_SYMS), raw=False):
         """States coming back to the loop head along every path through the body, or None.
 
         A loop inside the body is not followed round: at its head the state is replaced
         by a summary, and from there the walk goes once through it and on.
+        raw: what comes back may speak of the spare symbols such summaries brought in.
         """
+        done = (lambda s: s) if raw else lambda s: settle(s, free)
         out, todo, n = [], [(head, st.copy(), frozenset())], 0
         cx.split = False  # (a cmov in the body: the hull, as a summary)
         while todo:
@@ -1016,7 +1439,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
                 if cmps is not None and i.mnem == 'jcc' and st.flags is not None:
                     cmps.append((st.flags[2], st.flags[4]))  # what the branch compares
                 st2 = None
-                if cased:
+                if budget:
                     CASE_STEPS[0] += 1
                     if CASE_STEPS[0] > CASE_STEPS[1]:
                         raise _Budget()
@@ -1024,7 +1447,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
                     if target is None:
                         st2 = s
                     elif target == head:
-                        out.append(settle(s, free))
+                        out.append(done(s))
                     elif target in body:
                         todo.append((target, s, seen))
                 st = st2
@@ -1032,7 +1455,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
                     break
                 pc = after(pc, i)
                 if pc == head:
-                    out.append(settle(st, free))
+                    out.append(done(st))
                     break
                 if pc in points and pc not in body:
                     break
@@ -1050,14 +1473,18 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
             if n >= len(LOOP_SYMS) or head not in inv:
                 continue
             sym = LOOP_SYMS[n]
-            incoming = [(p, s if p in body else _project(_solve(s, 0, (sym,)), (sym,)))
+            def entering(s):
+                out = _project(_solve(s, 0, (sym,)), (sym,))
+                out.lanes = _lanes(s, (sym,))
+                return out
+            incoming = [(p, s if p in body else entering(s))
                         for p in inv for target, s, _ in flows(p, inv[p].copy()) if target == head]
             if head == lo:  # the function starts at the loop head
                 incoming.append((None, initial_state(contract)))
             spare = LOOP_SYMS[-1] if _BOLD[0] and n + 1 < len(LOOP_SYMS) - 1 and not (heads & body) - {head} else None
             pin = _propose(sym, inv[head], body, incoming,
-                           lambda st, body, cmps=None, head=head, free=len(LOOP_SYMS) if spare else n + 1:
-                           around(head, st, body, cmps, 0, free), spare)  # (innermost, with a spare: nothing to settle)
+                           lambda st, body, cmps=None, raw=False, head=head, free=len(LOOP_SYMS) if spare else n + 1:
+                           around(head, st, body, cmps, 0, free, raw), spare)  # (innermost, with a spare: nothing to settle)
             if pin:
                 owner.append((sym, body))
                 pins[head] = pin
@@ -1090,11 +1517,14 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
         differ from one register c by the same expression on each (i = n - rest, entered with i = 0,
         rest = n, or with i = n - n mod 4, rest = n mod 4), stated through a symbol c defines, with the
         bounds those registers have on every way in as facts."""
-        pins = {}
+        pins, into = {}, {}
+        for p in inv:
+            for t, s, _ in flows(p, inv[p].copy()):
+                into.setdefault(t, []).append(s)
         for q in sorted(points):
             if q in heads or q == lo or q not in inv or q in taken:
                 continue
-            ins = [s for p in inv for t, s, _ in flows(p, inv[p].copy()) if t == q]
+            ins = into.get(q, ())
             if len(ins) < 2:
                 continue
             val = lambda x, r: x.regs[r].iv.lo.subst(_known(x.env))
@@ -1144,6 +1574,8 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
             for c in same:
                 if c == dead or all(val(x, c) == val(ins[0], c) for x in ins):  # (not one overwritten at once)
                     continue
+                if inv[q].regs[c].iv.st == 0 and _BOLD[0]:  # (nor one the join has an expression for already)
+                    continue
                 regs, facts, rel = list(inv[q].regs), [], False
                 regs[c] = Val(ins[0].regs[c].reg, exact(v))
                 b = inv[q].regs[c].iv  # (c's own bounds, as the plain join has them: exact, a test can refine it)
@@ -1164,7 +1596,7 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
                             break
                 if rel or facts:
                     env = dict(inv[q].env)
-                    env[sym] = (min(amin(val(x, c), x.env) for x in ins), max(amax(val(x, c), x.env) for x in ins))
+                    env[sym] = (min(_least(val(x, c), x.env) for x in ins), max(amax(val(x, c), x.env) for x in ins))
                     for m in (64, 32, 16, 8, 4, 2):  # (what every way in makes it a multiple of: | 1 is then + 1)
                         if all(divisible(val(x, c), m, x.env) for x in ins):
                             env[dsym(v, m)] = (0, 0)
@@ -1196,3 +1628,18 @@ def _analyze(fn, contract, callees, max_rounds, extra, bold, splits=frozenset(),
             if found:
                 return found
     return cert, notes
+
+
+class _HELPERS:
+    """What relations.py uses of this module."""
+    TYPE_BOUNDS, join, solve, project = TYPE_BOUNDS, staticmethod(join), staticmethod(_solve), staticmethod(_project)
+    defs, refuted, forget = staticmethod(_defs), staticmethod(_refuted), staticmethod(_forget)
+
+    @staticmethod
+    def known(v, st):
+        """v with the symbols that have one possible value in st replaced by it."""
+        return val_subst(v, _known(st.env))
+
+    @staticmethod
+    def to_json(st, defs, contract):
+        return state_to_json(*_scrub(st, defs), init=initial_state(contract))

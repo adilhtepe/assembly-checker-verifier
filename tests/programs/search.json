@@ -1,0 +1,11 @@
+{"functions": {
+ "find4":     {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "find8":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "find1":     {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "eq4":       {"args": {"rdi": {"ptr": "4*rdx"}, "rsi": {"ptr": "4*rdx"}, "rdx": {"int": [0, 1000000]}}, "aligned": true},
+ "last8":     {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "sorted":    {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "upto":      {"args": {"rdi": {"ptr": "4*rdx", "write": true}, "rsi": {"ptr": "4*rdx"}, "rdx": {"int": [0, 1000000]}}, "aligned": true},
+ "bad_find4": {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "bad_last8": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true}
+}}
