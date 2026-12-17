@@ -401,7 +401,13 @@ what it reads is safe because of how its counters compare: `lo <= hi <= n`,
 every inequality of the form `x - y + c <= 0` that holds on the way in, between
 them and with the values that stay, and drops those a turn does not preserve
 until the rest is preserved together (Houdini). Ways that join inside the loop
-are kept apart as cases. Like all of the analyzer it only proposes. The verifier
+are kept apart as cases. A loop that can be entered at two places (clang's
+`partition`) is tried with each of them as its head, and what is a loop in the
+graph only, always left when it is come to again, is gone through like any
+other code. A loop that is come to in several states may have an invariant for
+each: the one that copies what a vectorized loop left starts at `n - n mod 32`
+if that ran and at 0 if not. Registers that are not read again do not count as a
+difference. Like all of the analyzer it only proposes. The verifier
 adds to this that the remainder of a division is below the divisor, that a
 quotient by a constant is known when the dividend is, and that a branch whose
 condition contradicts the facts of the path is not taken.
@@ -446,7 +452,7 @@ divide by a constant with them) and of any word divided by a constant.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 150 tests in about half an hour
+`python3 -m unittest discover -s tests` runs 151 tests in about half an hour
 (five of them compare the Python verifier with the Rust one, and are skipped
 where `cargo` is not installed):
 
@@ -770,9 +776,9 @@ function certified.
   everyday functions were written without trying them first (searches, sorts, a
   merge, filters, parsers, checksums, a small matrix product) and built at the
   nine settings, with SSE2 and for AVX2. Of those 576 builds 372 verified, and
-  527 once loops with several counters and loops that end by themselves were
-  supported, which those failures led to. So expect a safe function to be rejected now and then. Not followed yet,
-  among others: clang's vectorized merge, a loop entered at two places, an unrolled loop in another. `tests/programs/relate.c` has many of
+  557 once loops with several counters, loops that end by themselves, loops entered at two places and the
+  tails of vectorized loops were supported, which those failures led to. So expect a safe function to be rejected now and then. Not followed yet,
+  among others: clang's merge where it is unrolled for AVX2, an unrolled loop in another, an index that wraps round in a byte. `tests/programs/relate.c` has many of
   the 32, with the settings that fail listed in `tests/common.py`.
 - **A count kept as the low 32 bits of an address** (gcc `-O2`'s scalar tail
   after a vectorized loop over a 32-bit count: `sub edx, edi` before it,

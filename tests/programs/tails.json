@@ -1,0 +1,7 @@
+{"functions": {
+ "evens": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "gray": {"args": {"rdi": {"ptr": "rdx", "write": true}, "rsi": {"ptr": "3*rdx"}, "rdx": {"int": [0, 1000000]}}, "aligned": true},
+ "minmax": {"args": {"rdi": {"ptr": "16", "write": true}, "rsi": {"ptr": "8*rdx"}, "rdx": {"int": [1, 1000000]}}, "aligned": true},
+ "window": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "bad_evens": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "bad_window": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true}}}

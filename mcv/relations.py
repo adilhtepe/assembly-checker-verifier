@@ -14,13 +14,14 @@ from fractions import Fraction
 from math import gcd
 
 from . import domain
-from .domain import Aff, Val, TOP, LOOP_SYMS, loop_syms, exact, iv, amin, amax, leq, is_top, val_entails, srange, add_fact, divisible, dsym
-from .semantics import State, Ctx, Violation, initial_state, step, entails
-from .x86 import REGS, RSP, Unsupported
+from .domain import Aff, Val, TOP, LOOP_SYMS, loop_syms, exact, iv, amin, amax, leq, is_top, val_entails, srange, add_fact, divisible, dsym, derived, quotient, val_subst, MAX_NAME
+from .semantics import CALLEE_SAVED, State, Ctx, Violation, initial_state, step, entails
+from .x86 import REGS, RAX, RSP, Unsupported
 
 MAX_CASES = 16
 TURNS = 24       # of a loop, each with an invariant of its own, at most
 PATHS = 64       # ways round a loop looked at, at most
+WAYS = 3         # into a loop tried as its head, at most
 DEBUG = False
 COST = [0]       # (what the last one took: to set the limits by)
 FAR = 1 << 62    # a counter is supposed to stay within this
@@ -39,13 +40,46 @@ class NoName(GiveUp):
     pass
 
 
+# Instructions that read and write what their operands say and no other register. The first operand of those in WRITE
+# is written only.
+WRITE = {'mov', 'movzx', 'movsx', 'movsxd', 'lea', 'pop'}
+PLAIN = WRITE | {'add', 'or', 'and', 'sub', 'xor', 'cmp', 'test', 'inc', 'dec', 'neg', 'not', 'shl', 'shr', 'sar', 'imul',
+                 'jmp', 'jcc', 'nop', 'endbr64', 'cmov', 'setcc', 'push', 'bt', 'movq', 'movd', 'movups', 'movaps', 'movupd', 'movapd',
+                 'movdqu', 'movdqa', 'paddq', 'paddd', 'pxor', 'por', 'pand', 'vmovdqu', 'vmovdqa', 'vmovups', 'vmovaps',
+                 'vmovupd', 'vmovapd', 'vpaddq', 'vpaddd', 'vzeroupper', 'ud2', 'int3'}
+EVERY = frozenset(range(16))
+
+
+def alive_before(i, live):
+    """The registers whose values may matter before instruction i, if those in live do after it. (Too many, where it
+    is not one of the plain ones. A mistake here would lose a proof and no more.)"""
+    if i.mnem == 'ret':
+        return frozenset((RAX, RSP) + CALLEE_SAVED)
+    if i.mnem not in PLAIN:
+        return EVERY
+    ops, out = i.ops or (), set(live) | {RSP}
+    if i.mnem == 'xor' and ops[0] == ops[1] and ops[0][0] == 'r' and ops[0][2] >= 4:
+        return frozenset(out - {ops[0][1]})
+    if i.mnem in WRITE and ops and ops[0][0] == 'r' and ops[0][2] >= 4:
+        out.discard(ops[0][1])
+        ops = ops[1:]
+    for o in ops:
+        if o[0] in 'rh':
+            out.add(o[1])
+        elif o[0] == 'm':
+            out |= {r for r in o[1:3] if isinstance(r, int)}
+    return frozenset(out | {RSP})
+
+
 class _Relations:
-    def __init__(self, fn, contract, callees, extra, helpers):
-        self.fn, self.contract, self.h = fn, contract, helpers
+    def __init__(self, fn, contract, callees, extra, helpers, way=0, apart=False):
+        self.fn, self.contract, self.h, self.way = fn, contract, helpers, way
+        self.apart, self.several = apart, False
         self.cx = Ctx(contract, callees, strict=False, image=fn.image, bounds=fn.spans)
         self.lo, self.cache, self.steps, self.names = fn.addr, {}, 0, 0
         self.extra = sorted(extra)
         self.graph()
+        self.live = self.alive() if apart else dict.fromkeys(self.points, EVERY)
 
     def insn(self, pc):
         if pc not in self.cache:
@@ -96,30 +130,64 @@ class _Relations:
         for p, qs in self.succ.items():
             for q in qs:
                 rev.setdefault(q, set()).add(p)
-        back, state, order, stack = set(), {self.lo: 1}, [], [(self.lo, iter(self.succ[self.lo]))]
+        state, order, stack = {self.lo}, [], [(self.lo, iter(self.succ[self.lo]))]
         while stack:
             p, it = stack[-1]
             q = next(it, None)
             if q is None:
-                state[p] = 2
                 order.append(p)
                 stack.pop()
-            elif state.get(q) == 1:
-                back.add((p, q))
             elif q not in state:
-                state[q] = 1
+                state.add(q)
                 stack.append((q, iter(self.succ[q])))
         self.order = {p: k for k, p in enumerate(reversed(order))}  # (what comes first, first)
-        self.heads = sorted({q for _, q in back}, key=lambda h: self.order[h])
-        self.body = {}
-        for head in self.heads:
-            seen, todo = {head}, [p for p, q in back if q == head]
-            while todo:
-                p = todo.pop()
-                if p not in seen:
-                    seen.add(p)
-                    todo += rev.get(p, ())
-            self.body[head] = seen
+        self.body, self.doors, self.asked = {}, 1, set()
+        self.loops(set(self.order), rev)
+        self.heads = sorted(self.body, key=lambda h: self.order[h])
+
+    def loops(self, within, rev):
+        """Finds the loops among the points within: {head: its points}, in self.body. A loop is a set of points each of
+        which leads to each other; what is left of it without its head may have loops inside (Bourdoncle). Where it can
+        be entered at more places than one, any of them may be the head: self.way says which is taken."""
+        for part in self.parts(within):
+            ins = sorted((p for p in part if p == self.lo or any(q not in part and q in self.order for q in rev.get(p, ()))),
+                         key=lambda p: self.order[p])
+            if len(ins) > 1:
+                self.doors = max(self.doors, len(ins))
+            head = ins[self.way % len(ins)]
+            self.body[head] = part
+            self.loops(part - {head}, rev)
+
+    def parts(self, within):
+        """The sets of points that lead to each other, staying within (Tarjan), where there is a way round."""
+        num, low, held, out = {}, {}, [], []
+        for root in sorted(within, key=lambda p: self.order[p]):
+            if root in num:
+                continue
+            num[root] = low[root] = len(num)
+            held.append(root)
+            stack = [(root, iter(self.succ[root]))]
+            while stack:
+                p, it = stack[-1]
+                q = next(it, None)
+                if q is None:
+                    stack.pop()
+                    if stack:
+                        low[stack[-1][0]] = min(low[stack[-1][0]], low[p])
+                    if low[p] == num[p]:
+                        k = held.index(p)
+                        part = set(held[k:])
+                        del held[k:]
+                        if len(part) > 1 or p in self.succ[p]:
+                            out.append(part)
+                elif q in within:
+                    if q not in num:
+                        num[q] = low[q] = len(num)
+                        held.append(q)
+                        stack.append((q, iter(self.succ[q])))
+                    elif q in held:
+                        low[p] = min(low[p], num[q])
+        return out
 
     def succs(self, p):
         out, pc = [], p
@@ -134,6 +202,27 @@ class _Relations:
             pc += i.size
             if pc in self.points:
                 return out + [pc]
+
+    def alive(self):
+        """{point: the registers whose values may matter there}."""
+        live, todo = {p: frozenset() for p in self.points}, True
+        while todo:
+            todo = False
+            for p in sorted(self.points, reverse=True):
+                run, pc = [], p
+                while not run or pc not in self.points:
+                    run.append(self.insn(pc))
+                    pc += run[-1].size
+                    if run[-1].mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
+                        break
+                now = frozenset() if run[-1].mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind') else live[pc]
+                for i in reversed(run):
+                    if i.mnem in ('jmp', 'jcc'):
+                        now |= live[i.target] if i.target in live else EVERY
+                    now = alive_before(i, now)
+                if now != live[p]:
+                    live[p], todo = now, True
+        return live
 
     # ------------------------------------------------------------ walking
 
@@ -176,11 +265,28 @@ class _Relations:
                     if q in self.heads:
                         if p in self.body[q]:
                             continue  # (round the inner loop: what it was entered with stands for this)
-                        s = self.inner(q, s, depth + 1)
+                        if not self.over_at_once(q, [s], depth):
+                            s = self.inner(q, s, depth + 1)
                     todo.append((q, s))
                 if len(out) + len(todo) > PATHS:
                     raise GiveUp()
         return out
+
+    def over_at_once(self, q, ways, depth):
+        """Is the loop at q, entered so, one in the graph only: come to again it is always left? Then it is none. (What
+        is a loop inside another depends on which way into that is taken for its head.)"""
+        if self.doors < 2 or q in self.asked:
+            return False
+        self.asked.add(q)
+        todo = ways
+        try:
+            for _ in range(2):
+                todo = [x for s in todo for x in self.around(q, s, depth)]
+        except GiveUp:
+            return False
+        if not todo:
+            self.heads = [h for h in self.heads if h != q]
+        return not todo
 
     def inner(self, q, st, depth):
         if depth > 2:
@@ -261,16 +367,26 @@ class _Relations:
         for r in same:
             base.regs[r] = Val(regs0[r].reg, exact(whole[r]))
         st = State(list(base.regs), dict(base.stack), base.env)
+        most = {}
         for _ in range(40):
-            sym = {r: Aff.of(0, {'qq%sd%d' % (REGS[r], depth): 1}) for r in moving}
+            sym = {}
+            for r in moving:  # (a pointer goes by whole elements, as far as is known: 8*x is its offset, not x)
+                m, c = 1, 0
+                for k in (8, 4, 2) if self.apart and st.regs[r].reg is not None else ():
+                    c = entries[0].regs[r].iv.lo.c % k
+                    if k <= most.get(r, 8) and all((e.regs[r].iv.lo - c).divisible(k) for e in entries):
+                        m = k
+                        break
+                sym[r] = Aff(c if m > 1 else 0, (('qq%sd%d' % (REGS[r], depth), m),))
+            count = lambda r, e: self.over(e - sym[r].c, sym[r].t[0][1])
             fixed = [whole[r] for r in sorted(same)]
             vals, sub, unit = [], [dict() for _ in entries], {}
             for r in moving:
                 st.regs[r] = Val(regs0[r].reg, exact(sym[r]))
                 for e, s in zip(entries, sub):
-                    s[sym[r].t[0][0]] = e.regs[r].iv.lo
+                    s[sym[r].t[0][0]] = count(r, e.regs[r].iv.lo)
             xs = self.bounds(fixed, base)
-            facts = self.guesses([sym[r] for r in moving], xs, entries, sub)
+            facts = self.guesses([Aff(0, ((sym[r].t[0][0], 1),)) for r in moving], xs, entries, sub)
             names1 = [sym[r].t[0][0] for r in moving]
             again = False
             for _ in range(30):
@@ -293,7 +409,13 @@ class _Relations:
                     break
                 if self.weaken(st, rets, others):
                     continue
-                new = [{sym[r].t[0][0]: x.regs[r].iv.lo for r in moving} for x in rets]
+                odd = [r for r in moving if not all((x.regs[r].iv.lo - sym[r].c).divisible(sym[r].t[0][1]) for x in rets)]
+                if odd:
+                    for r in odd:
+                        most[r] = sym[r].t[0][1] // 2
+                    again = True
+                    break
+                new = [{sym[r].t[0][0]: count(r, x.regs[r].iv.lo) for r in moving} for x in rets]
                 if not self.drop(facts, rets, new):
                     break  # (in these units a bound may be missed: what has none is found out below)
             else:
@@ -308,15 +430,24 @@ class _Relations:
         delta = {r: [x.regs[r].iv.lo - sym[r] for x in rets] for r in moving}
         ids = {sym[r].t[0][0]: r for r in moving}
         number = {r: all(not d.t for d in ds) for r, ds in delta.items()}
-        basis, means = [], {}
         after = {r: [x.regs[r].iv.lo for x in rets] for r in moving}
-        rank = lambda r: (not number[r], regs0[r].reg is not None, max(abs(q) for e in after[r] for _, q in e.t + ((0, 0),)), r)
-        for r in sorted(moving, key=rank):
-            m = self.combination(r, basis, delta, number, entries, after, stale)
-            if m is None:
-                basis.append(r)
-            else:
-                means[r] = m
+        rank = lambda r: (not number[r], regs0[r].reg is not None, max(abs(q) for e in after[r] for _, q in e.t + ((0, 0),)))
+
+        def chosen(order):
+            basis, means = [], {}
+            for r in order:
+                m = self.combination(r, basis, delta, number, entries, after, stale)
+                if m is None:
+                    basis.append(r)
+                else:
+                    means[r] = m
+            return basis, means
+        basis, means = chosen(sorted(moving, key=lambda r: (rank(r), r)))
+        if sum(number[r] for r in basis) > 1:  # (one up by 16, one down by 8: the first goes by a multiple of the second only)
+            pace = lambda r: max(abs(d.c) for d in delta[r]) if number[r] else 0
+            other = chosen(sorted(moving, key=lambda r: (rank(r), pace(r), r)))
+            if len(other[0]) < len(basis):
+                basis, means = other
         if names is None:
             names = [self.fresh() for _ in basis]
         if len(names) < len(basis):
@@ -331,10 +462,15 @@ class _Relations:
             if not k:  # (only the ways in differ)
                 k = gcd(0, *(q for f in first for q in [f.c] + [q for _, q in f.t]))
             k = k or 1
-            if not number[r] or not all((f - first[0].c).divisible(k) for f in first):
-                k = 1
-            rest = first[0].c % k
-            value[r] = Aff(rest, ((v, k),))
+            rest = Aff(first[0].c % k)
+            if not number[r]:
+                k, rest = 1, Aff(0)
+            elif not all((f - first[0].c).divisible(k) for f in first):
+                if self.apart and len(first) == 1 and self.plain(first[0], set()):  # (on from n - n mod 32, by 8 at a time)
+                    rest = first[0]
+                else:
+                    k, rest = 1, Aff(0)
+            value[r] = rest + Aff(0, ((v, k),))
             unit[r] = (k, rest, v)
             defs[v] = r
             st2.regs[r] = Val(regs0[r].reg, exact(value[r]))
@@ -361,7 +497,27 @@ class _Relations:
                     if g not in xs:
                         xs.append(g)
         cmps = []
-        facts = self.guesses([Aff.of(0, {v: 1}) for v in syms], xs[:12], entries, sub)
+        held, facts = facts, self.guesses([Aff.of(0, {v: 1}) for v in syms], xs[:12], entries, sub)
+        if self.apart:  # (what held between the registers, said of the symbols: kept <= 4*read)
+            into = {sym[r].t[0][0]: st2.regs[r].iv.lo for r in moving if sym[r].t[0][1] == 1}
+            for f, c in held.items():
+                f = f.subst(into)
+                g = gcd(0, *(q for _, q in f.t))
+                if len(f.t) > 1 and g == 1 and not any(x.startswith('qq') for x, _ in f.t) and self.plain(f, told) and any(x in syms for x, _ in f.t):
+                    self.guess(f - f.c, entries, sub, facts, {f.c + c[0], f.c, 1, 0, -1})
+        if self.apart:  # (kept <= read, counted on from where an earlier loop stopped)
+            ends = []
+            for z in xs[:8]:
+                g = gcd(0, *(q for _, q in z.t))
+                z = Aff(0, tuple((x, q // g) for x, q in z.t))
+                if z not in ends and not any(v in syms for v, _ in z.t):
+                    ends.append(z)
+            for x in syms:
+                for y in syms:
+                    d = Aff.of(0, {x: 1}) - Aff.of(0, {y: 1})
+                    if x != y and d not in facts:
+                        for z in ends:
+                            self.guess(d - z, entries, sub, facts)
         still = [q for q in moving if number[q] and not any(d.c for d in delta[q])]
         for q in still if len(entries) > 1 else ():  # (set before the loop, in more than one way: what they are multiples of,
             if q in basis:  #                           and how they compare with each other)
@@ -389,10 +545,14 @@ class _Relations:
                 d = a.iv.lo - b.iv.lo
                 g = gcd(0, *(q for _, q in d.t))
                 if d.t and self.plain(d, told) and any(x in syms for x, _ in d.t) and all(x in syms or not x.startswith('qq') for x, _ in d.t):
+                    near = d.c // g
                     d = Aff(0, tuple((x, q // g) for x, q in d.t))
-                    for f in (d, -d):
-                        if f not in facts:
-                            self.guess(f, entries, sub, facts, (2, 1, 0, -1, -2))
+                    for f, c in ((d, near), (-d, -near)):
+                        if f not in facts or self.apart:
+                            tries = {2, 1, 0, -1, -2} | {c + 1, c, c - 1}
+                            if self.apart:  # (compared before or after the step)
+                                tries |= {c + j * q + i for x, q in f.t if x in syms for j in (1, -1) for i in (1, 0, -1)}
+                            self.guess(f, entries, sub, facts, {c for c in tries if abs(c) < 64} | set(facts.get(f, ())))
         for _ in range(60):
             pin = self.supposed(st2, syms, [f + c[0] for f, c in facts.items()])
             rets = self.around(head, pin, depth)
@@ -450,9 +610,14 @@ class _Relations:
             if not _exact(v) or r == RSP or self.plain(v.iv.lo, told) or not free:
                 continue
             for w, e in sub.items():
-                d = v.iv.lo - e
-                if not d.t:
-                    st.regs[r] = Val(v.reg, exact(Aff.of(d.c, {w: 1})))
+                k = 1
+                if self.apart:  # (a multiple of it, and what may be spoken of)
+                    x, q = next((x, q) for x, q in e.t if not self.plain(Aff.of(0, {x: 1}), told))
+                    k = dict(v.iv.lo.t).get(x, 0)
+                    k = k // q if k % q == 0 else 0
+                d = v.iv.lo - e.scale(k)
+                if k and (not d.t or self.apart and self.plain(d, told)):
+                    st.regs[r] = Val(v.reg, exact(d + Aff(0, ((w, k),))))
                     break
             else:
                 w, e = free.pop(0), v.iv.lo
@@ -467,6 +632,12 @@ class _Relations:
         told2 = told | set(new)
         # (the new names may be old ones: what is asked about them is asked of their values, in the state as it was)
         things = [Aff.of(0, {x: 1}) for x in sorted(told)] + self.bounds([], st)
+        if self.apart:  # (and with the sums and differences the registers hold)
+            for e in [v.iv.lo for v in st.regs if _exact(v)] + things[len(told):]:
+                g = gcd(0, *(q for _, q in e.t))
+                e = Aff(0, tuple((x, q // g) for x, q in e.t)) if g else e
+                if len(e.t) > 1 and self.plain(e, told) and e not in things and -e not in things:
+                    things.append(e)
         facts = {}
         old = State(st.regs, st.stack, env0)
         here = [Aff.of(0, {w: 1}) for w in new]
@@ -601,34 +772,75 @@ class _Relations:
     # ------------------------------------------------------------ the whole function
 
     def certificate(self):
-        pins, used = {}, {}
+        pins = {}
         while True:
             states, entering = self.expand(pins)
             todo = [h for h in self.heads if h in entering and h not in pins]
             if not todo:
+                if self.loose:  # (a way into a loop that was not there when it was solved)
+                    raise GiveUp()
                 return states, pins
-            head = todo[0]
-            around = {v for h, (_, defs) in pins.items() if head in self.body[h] for v in defs}
+            # (an inner loop that is come to before the head of the one around it, which has several ways in, is
+            # solved twice: first for what that head is entered with)
+            head = next((h for h in todo if not any(h in self.body[g] and g != h and g not in pins for g in self.heads)), todo[0])
+            if self.over_at_once(head, entering[head], 0):
+                continue
+            around = {v for h, cases in pins.items() if head in self.body[h] for _, defs in cases for v in defs}
             ways = entering[head]
-            used = {y for s in ways for v in list(s.regs) + [v for _, v in s.stack.values()]
-                    for e in (v.iv.lo, v.iv.hi, v.iv.an) if e is not None for x, _ in e.t for y in loop_syms(x)}
+            self.several |= len(ways) > 1
+            cases = []
+            for some in [[w] for w in ways] if self.apart else [ways]:
+                if not (cases and self.apart and any(entails(some[0], *case) is None for case in cases)):
+                    cases.append(self.one(head, some, around))
+            pins = {h: x for h, x in pins.items() if h not in self.body[head]}
+            pins[head] = cases
+
+    def one(self, head, ways, around):
+        """The invariant of the loop at head, entered so, and what defines its symbols, those in around being taken."""
+        used = {y for s in ways for v in list(s.regs) + [v for _, v in s.stack.values()]
+                for e in (v.iv.lo, v.iv.hi, v.iv.an) if e is not None for x, _ in e.t for y in loop_syms(x)}
+        try:
+            pin, defs = self.solve(head, ways, 0, [v for v in LOOP_SYMS if v not in around | used])
+        except NoName:  # (then those of loops left behind are used again)
+            free, out = [v for v in LOOP_SYMS if v not in around], tuple(used - around)
             try:
-                pin, defs = self.solve(head, ways, 0, [v for v in LOOP_SYMS if v not in around | used])
-            except NoName:  # (then those of loops left behind are used again)
-                free, out = [v for v in LOOP_SYMS if v not in around], tuple(used - around)
-                try:
-                    pin, defs = self.solve(head, ways, 0, free, stale=frozenset(out))
-                except NoName:  # (or nothing is said any more of what was said in them)
-                    ways = [self.h.project(self.h.solve(s, 0, out), out) for s in ways]
-                    pin, defs = self.solve(head, ways, 0, free)
-            pins[head] = pin, self.h.defs(pin, defs)
+                pin, defs = self.solve(head, ways, 0, free, stale=frozenset(out))
+            except NoName:  # (or nothing is said any more of what was said in them)
+                ways = [self.h.project(self.h.solve(s, 0, out), out) for s in ways]
+                pin, defs = self.solve(head, ways, 0, free)
+        return pin, self.h.defs(pin, defs)
+
+    def needed(self, st, q):
+        """st without the registers that are not read again from point q on, and without what is said of loop symbols
+        that no value speaks of any more."""
+        st = State([v if r in self.live[q] else TOP for r, v in enumerate(st.regs)], st.stack, st.env)
+        spoken = {y for v in list(st.regs) + [v for _, v in st.stack.values()]
+                  for e in (v.iv.lo, v.iv.hi, v.iv.an) if e is not None for x, _ in e.t for y in loop_syms(x)}
+        gone = set(LOOP_SYMS) - spoken
+        env = {x: r for x, r in st.env.items() if x != '<=' and not loop_syms(x.rstrip('%')) & gone}
+        for f in st.env.get('<=', ()):
+            for x, k in f.t:
+                if x in gone and x in st.env:  # (f is the least where k*x is)
+                    end = st.env[x][0 if k > 0 else 1]
+                    if abs(end) < FAR:
+                        f = f.subst({x: Aff(end)})
+            if not any(loop_syms(x) & gone for x, _ in f.t):
+                env = add_fact(env, f)
+        st.env = env
+        return st
 
     def leave(self, st, target, pins):
         """st without the symbols of the loops that target is not in."""
-        out = tuple(v for h, (_, defs) in pins.items() if target not in self.body[h] for v in defs
-                    if not any(target in self.body[g] and v in d for g, (_, d) in pins.items()))
+        kept = {v for h, cases in pins.items() if target in self.body[h] for _, defs in cases for v in defs}
+        out = tuple(v for v in LOOP_SYMS if v not in kept and any(v in defs for cases in pins.values() for _, defs in cases))
         if not out:
             return st
+        sub = {x: Aff(r[0]) for x, r in st.env.items() if x != '<=' and r[0] == r[1] and derived(x) and loop_syms(x) & set(out)}
+        if sub:  # (a remainder known by now: said as a number, or it would speak of a symbol that is gone)
+            env = {x: r for x, r in st.env.items() if x != '<=' and x not in sub}
+            for f in st.env.get('<=', ()):
+                env = add_fact(env, f.subst(sub))
+            st = State([val_subst(v, sub) for v in st.regs], {o: (n, val_subst(v, sub)) for o, (n, v) in st.stack.items()}, env)
         new = self.h.solve(st, 0, out)
         for f in st.env.get('<=', ()):  # (j = k - n, as i = n: that j was not negative is to be said of k - n)
             for x, q in f.t:
@@ -642,25 +854,44 @@ class _Relations:
     def expand(self, pins):
         """Every state the points are reached in, from the entry and the invariants of the loops in pins, ways that
         join kept apart: ({point: [state]}, {head of another loop: [state]})."""
-        states, entering, todo = {}, {}, []
+        states, entering, todo, self.loose = {}, {}, [], False
 
         def reach(q, st):
+            odd = [x for x in st.env if x.endswith('%') and (x[:-1] in LOOP_SYMS or quotient(x[:-1]))]
+            if odd:  # (an invariant states the remainder of such by its own name only)
+                env = {x: r for x, r in st.env.items() if x not in odd}
+                for x in odd:
+                    m, r = st.env[x]
+                    name = dsym(Aff(0, ((x[:-1], 1),)), m)
+                    if len(name) <= MAX_NAME:
+                        env.setdefault(name, (r, r))
+                st = State(st.regs, st.stack, env)
             if q in pins:
                 if q not in states:
-                    states[q] = [pins[q][0]]
-                    todo.append((q, pins[q][0]))
+                    states[q] = [pin for pin, _ in pins[q]]
+                    todo.extend((q, pin) for pin in states[q])
+                if self.doors > 1 and all(entails(st, *case) is not None for case in pins[q]):
+                    self.loose = True
                 return
-            st = self.leave(State(st.regs, st.stack, st.env), q, pins)
+            st = State(st.regs, st.stack, st.env)
+            st = self.leave(self.needed(st, q), q, pins) if self.apart else self.leave(st, q, pins)
             if any(r[0] > r[1] for x, r in st.env.items() if x != '<=' and not x.endswith('%')):
                 return
-            if q not in self.heads:
+            if q not in self.heads or self.apart:
                 st = self.restated(st)
             have = (entering if q in self.heads else states).setdefault(q, [])
             if any(entails(st, c, self.h.defs(c)) is None for c in have):
                 return
             have.append(st)
             if len(have) > MAX_CASES:
-                raise GiveUp()
+                if not self.apart or q in self.heads or sum((q, x) in todo for x in have[:-1]) < MAX_CASES:
+                    raise GiveUp()
+                # (none of them gone on from yet: one for all, which is enough where little of them is read again)
+                todo[:] = [x for x in todo if x[0] != q]
+                st, *more = [self.h.project(x, LOOP_SYMS) for x in have]
+                for x in more:
+                    st = self.h.join(st, x, 'join', ((), (), self.h.TYPE_BOUNDS))
+                have[:] = [st]
             if q not in self.heads:
                 todo.append((q, st))
         reach(self.lo, initial_state(self.contract))
@@ -701,6 +932,22 @@ def counted(fn, contract, callees, extra, helpers):
         return frozenset()
 
 
+def _written(r, helpers):
+    """The certificate for what r finds."""
+    states, pins = r.certificate()
+    out = {}
+    for p, sts in states.items():
+        if p == r.lo and p not in r.heads:
+            continue
+        js = []
+        for k, st in enumerate(sts):
+            j = helpers.to_json(st, pins[p][k][1] if p in pins else None, r.cx.contract)
+            if j not in js:
+                js.append(j)
+        out[str(p - r.lo)] = js[0] if len(js) == 1 else js
+    return {'points': out}
+
+
 def relate(fn, contract, callees, extra, helpers, work=1 << 60):
     """A certificate, or None."""
     # (more inequalities are tried at a time than a state of the verifier's keeps)
@@ -717,22 +964,22 @@ def relate(fn, contract, callees, extra, helpers, work=1 << 60):
     quick, domain.REFUTE[0] = domain.REFUTE[0], refute
     helpers.forget()  # (an answer left by earlier work would not be counted, and the outcome would depend on it)
     try:
-        r = _Relations(fn, contract, callees, extra, helpers)
-        if not r.heads:
-            return None
-        states, pins = r.certificate()
-        out = {}
-        for p, sts in states.items():
-            if p == r.lo and p not in r.heads:
-                continue
-            js = []
-            for st in sts:
-                j = helpers.to_json(st, pins[p][1] if p in pins else None, r.cx.contract)
-                if j not in js:
-                    js.append(j)
-            out[str(p - r.lo)] = js[0] if len(js) == 1 else js
-        return {'points': out}
-    except (GiveUp, Violation, Unsupported):
+        way, apart = 0, False
+        while True:
+            asked[0] = 0
+            r = _Relations(fn, contract, callees, extra, helpers, way, apart)
+            if not r.heads:
+                return None
+            try:
+                return _written(r, helpers)
+            except (GiveUp, Violation, Unsupported):
+                if (r.several or work >= 1 << 16) and not apart:  # (a loop come to in several states: an invariant for each)
+                    apart = True
+                    continue
+                way, apart = way + 1, False
+                if way >= min(r.doors, WAYS):  # (for a loop with several ways in, another of them as its head)
+                    return None
+    except (GiveUp, Unsupported):
         return None
     finally:
         domain.MAX_FACTS, domain.REFUTE[0] = most, quick

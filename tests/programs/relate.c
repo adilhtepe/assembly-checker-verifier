@@ -39,3 +39,4 @@ void bad_sift(long *a, u64 n, u64 i) { for (;;) { u64 c = 2 * i + 1; if (c >= n)
 u64 bad_digits(char *d, u64 v) { u64 n = 0; do { d[n++] = '0' + v % 10; v /= 10; } while (v); return n; }
 u32 bad_digits32(char *d, u32 v) { u32 n = 0; do { d[n++] = '0' + v % 10; v /= 10; } while (v); return n; }
 long bad_half(const long *a, long n, long i) { return i <= n ? a[i / 2] : 0; }
+u64 bad_partition(long *a, u64 n, long p) { u64 i = 0, j = n; for (;;) { while (i < j && a[i] < p) i++; while (i <= j && a[j - 1] >= p) j--; if (i >= j) return i; long t = a[i]; a[i] = a[j - 1]; a[j - 1] = t; i++; j--; } }

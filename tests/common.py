@@ -27,10 +27,9 @@ CONFIGS = {
 # Safe functions the analyzer cannot yet certify (the verifier rejects them: a
 # false alarm, never a soundness problem), as (configuration, function).
 KNOWN_GAPS = {  # (compiler setting, function)
-    # relate.c: a vectorized copy after a merge; loops entered at two places; a loop unrolled inside another
+    # relate.c: a vectorized copy after a merge; a loop unrolled inside another
     ('gcc-O3', 'dedupe'), ('clang-O2-unroll', 'merge'), ('clang-O3', 'merge'),
-    ('clang-O1', 'partition'), ('clang-O2', 'partition'), ('clang-O2-unroll', 'partition'), ('clang-O3', 'partition'),
-    ('clang-O2-unroll', 'selsort'), ('clang-O3', 'selsort'), ('clang-O2-unroll', 'rot'), ('clang-O3', 'rot'),
+    ('clang-O2-unroll', 'selsort'), ('clang-O3', 'selsort'),
 }
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')

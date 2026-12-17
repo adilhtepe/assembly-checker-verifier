@@ -1198,6 +1198,27 @@ class GoodTest(unittest.TestCase):
                 else:
                     self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
 
+    def test_tails_of_vectorized_loops_are_verified(self):
+        """tails.c and the filters and the merge of relate.c, vectorized: a loop goes on where another stopped, come to
+        in several ways, each with an invariant of its own."""
+        jobs = [(tag, ext, 'tails', None) for tag in ('gcc-O2', 'clang-O2', 'clang-O3') for ext in ('-msse2', '-march=x86-64-v3')]
+        jobs += [('clang-O2', '-msse2', 'relate', ('merge',)), ('clang-O2', '-march=x86-64-v3', 'relate', ('merge',)),
+                 ('clang-O3', '-march=x86-64-v3', 'relate', ('keep_pos', 'dedupe'))]
+        for tag, ext, prog, names in jobs:
+            if tag not in configs():
+                continue
+            contracts, funcs, callees = load(build('%s-vec-%s%s' % (prog, tag, ext), [prog + '.c'], configs()[tag] + [ext], FP_BASE),
+                                             prog + '.json')
+            contracts = {n: c for n, c in contracts.items() if names is None or n in names}
+            if (tag, ext) == ('clang-O3', '-march=x86-64-v3'):
+                contracts.pop('evens', None)  # (not yet: two remainders of one quotient that cannot be so together)
+            cert = json.loads(json.dumps(certify_all(contracts, funcs, callees, jobs=min(16, os.cpu_count() or 1))))
+            for name, why in verify_all(contracts, funcs, callees, cert, out=None).items():
+                if name.startswith('bad_'):
+                    self.assertRegex(why or 'accepted', 'outside region|unbounded offset|not a known pointer', (tag, ext, name))
+                else:
+                    self.assertIsNone(why, '%s%s/%s: %s' % (tag, ext, name, why))
+
     def test_cheap_attempts_come_first(self):
         """nest.c's pairs: the first attempt settles it, and its outer loop is not taken for one that soon ends (the
         turns of the loop inside were once not looked at, and a minute spent on them)."""
