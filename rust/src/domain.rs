@@ -871,7 +871,7 @@ fn le0(d: &Aff, env: &EnvData, facts: &[&Aff]) -> bool {
 }
 
 /// True only if d <= 0 follows from the ranges and some of the facts, each scaled as needed.
-/// As d is an integer, m*d < m will do: d is at least n times what was asked about, so that d < n is needed.
+/// As d is an integer, m*d < m will do: d is at least n if what was asked about is positive, so that d < n is needed.
 fn combine(d: &Aff, facts: &[&Aff], env: &EnvData, budget: &mut i64, n: Int) -> bool {
     for (i, f) in facts.iter().enumerate() {
         for (s, x) in &d.t {
@@ -883,9 +883,7 @@ fn combine(d: &Aff, facts: &[&Aff], env: &EnvData, budget: &mut i64, n: Int) -> 
                 continue;
             }
             *budget -= 1;
-            let g = gcd(*x, y);
-            let m = n * (y.abs() / g);
-            let e = d.scale(y.abs() / g).sub(&f.scale(x.abs() / g));
+            let (e, m) = cancel(d, f, *x, y, n);
             let mut rest: Vec<&Aff> = Vec::with_capacity(facts.len() - 1);
             rest.extend_from_slice(&facts[..i]);
             rest.extend_from_slice(&facts[i + 1..]);
@@ -900,6 +898,75 @@ fn combine(d: &Aff, facts: &[&Aff], env: &EnvData, budget: &mut i64, n: Int) -> 
     false
 }
 
+/// (e, m): the next step of a chain, d and f being scaled so that a symbol cancels that has the factors x and y.
+fn cancel(d: &Aff, f: &Aff, x: Int, y: Int, n: Int) -> (Aff, Int) {
+    let g = gcd(x, y);
+    let m = n * (y.abs() / g);
+    let e = d.scale(y.abs() / g).sub(&f.scale(x.abs() / g));
+    let g = e.t.iter().fold(0, |g, (_, k)| gcd(g, *k));
+    if g > 1 {
+        // g*x + c < m, for an integer x, says x <= floor((m - 1 - c) / g)
+        return (Aff { c: -fdiv(m - 1 - e.c, g), t: e.t.iter().map(|(z, k)| (*z, fdiv(*k, g))).collect() }, 1);
+    }
+    (e, m)
+}
+
+/// combine, and where that spent all it may on long chains, the same steps with the short chains first.
+fn proved(d: &Aff, facts: &[&Aff], env: &EnvData, most: i64) -> bool {
+    let mut budget = most;
+    if combine(d, facts, env, &mut budget, 1) {
+        return true;
+    }
+    if budget > 0 {
+        return false; // (it saw them all)
+    }
+    let mut left = 40;
+    let mut todo: std::collections::VecDeque<(Aff, Vec<&Aff>, Int)> = std::collections::VecDeque::new();
+    todo.push_back((d.clone(), facts.to_vec(), 1));
+    while let Some((d, facts, n)) = todo.pop_front() {
+        for (i, f) in facts.iter().enumerate() {
+            for (s, x) in &d.t {
+                let y = match f.coef(*s) {
+                    Some(y) => y,
+                    None => continue,
+                };
+                if (*x > 0) != (y > 0) {
+                    continue;
+                }
+                if left <= 0 {
+                    return false;
+                }
+                left -= 1;
+                let (e, m) = cancel(&d, f, *x, y, n);
+                if amax(&e, env) < m {
+                    return true;
+                }
+                let mut rest = facts.clone();
+                rest.remove(i);
+                todo.push_back((e, rest, m));
+            }
+        }
+    }
+    false
+}
+
+/// d with c*m*div(e) + c*mod(e), by m both, written as the c*e that it is.
+fn whole(d: Aff) -> Aff {
+    for (x, k) in d.t.iter() {
+        if let Some(q) = quotient(*x) {
+            if fmod(*k, q.1) == 0 {
+                if let Low::Name(low) = low_bits(&q.0, q.1) {
+                    let c = fdiv(*k, q.1);
+                    if d.coef(low) == Some(c) {
+                        return whole(d.sub(&Aff::var(*x, *k)).sub(&Aff::var(low, c)).add(&q.0.scale(c)));
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
 /// True only if a <= b for every symbol valuation allowed by env.
 pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
     let d = a.sub(b);
@@ -908,6 +975,10 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
     }
     if amax(&d, env) <= 0 {
         return true; // (the ranges alone: the first thing le0 below would find)
+    }
+    let d = whole(d);
+    if d.t.is_empty() {
+        return d.c <= 0;
     }
     let base = env.facts();
     let mut more: Vec<Aff> = Vec::new(); // (what the remainders in d and the facts add to them)
@@ -928,7 +999,7 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
         }
     }
     qs.sort();
-    let mut budget = if qs.is_empty() { 200 } else { 400 };
+    let budget = if qs.is_empty() { 200 } else { 400 };
     for x in qs {
         // m times a quotient is at most what was divided, and less than m below it
         let dx = quotient(x).unwrap();
@@ -966,6 +1037,23 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
         }
     }
     named.sort();
+    // e mod m + (-e - 1) mod m is m - 1, whatever the integer e: 4095 - n mod 4096 for (4095*n + 4095) mod 4096
+    let mut mirror: Vec<Sym> = Vec::new();
+    for x in &ds {
+        let dx = derived(*x).unwrap();
+        let (inner, m) = (&dx.0, dx.1);
+        let name = dsym(&inner.neg().addc(-1), m);
+        if name.chars().count() <= MAX_NAME {
+            let y = sym(&name);
+            if y != *x {
+                more.push(Aff::of(1 - m, vec![(*x, 1), (y, 1)]));
+                more.push(Aff::of(m - 1, vec![(*x, -1), (y, -1)]));
+                if !ds.contains(&y) && !named.contains(&y) && !mirror.contains(&y) {
+                    mirror.push(y);
+                }
+            }
+        }
+    }
     for x in &ds {
         let dx = derived(*x).unwrap();
         let (inner, m) = (&dx.0, dx.1);
@@ -1013,10 +1101,28 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
                 }
             }
         }
+        for y in ds.iter().chain(named.iter()).chain(mirror.iter()) {
+            // (a + b) mod m <= a mod m + b, for b not negative
+            let dy = derived(*y).unwrap();
+            if dy.1 == m && y != x {
+                let b = inner.sub(&dy.0);
+                let c = flat(&b, m, true);
+                // (what is congruent to it, with small coefficients, first)
+                let mut bs = Vec::new();
+                if c != b {
+                    bs.push(c);
+                }
+                bs.push(b);
+                for b in bs {
+                    if !b.t.is_empty() && amin(&b, env) >= 0 {
+                        more.push(Aff::of(0, vec![(*x, 1), (*y, -1)]).sub(&b));
+                    }
+                }
+            }
+        }
     }
     let facts: Vec<&Aff> = base.iter().chain(more.iter()).collect();
-    let first = budget;
-    if le0(&d, env, &facts) || combine(&d, &facts, env, &mut budget, 1) {
+    if le0(&d, env, &facts) || proved(&d, &facts, env, budget) {
         return true;
     }
     let g = d.t.iter().fold(0, |g, (_, k)| gcd(g, *k));
@@ -1025,8 +1131,7 @@ pub fn leq(a: &Aff, b: &Aff, env: &EnvData) -> bool {
     }
     // g*x + c <= 0 for an integer x says x <= floor(-c / g): asked so, the facts need no factor, and may be rounded
     let d = Aff { c: -fdiv(-d.c, g), t: d.t.iter().map(|(s, k)| (*s, fdiv(*k, g))).collect() };
-    budget = first;
-    le0(&d, env, &facts) || combine(&d, &facts, env, &mut budget, 1)
+    le0(&d, env, &facts) || proved(&d, &facts, env, budget)
 }
 
 /// Record that f <= 0 holds on this path.

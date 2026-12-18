@@ -6,9 +6,10 @@ A certificate gives an invariant (abstract state) at chosen code offsets.
 The checker starts from each invariant, executes the abstract semantics
 forward until it meets the next invariant or a terminator, and checks that
 every state flowing into an invariant implies it (one of them, where an
-offset has several: cases). Each instruction is executed at most four times for
+offset has several: cases). Each instruction is executed at most five times for
 each invariant of the offset its walk starts from (the first cmov after an
-invariant splits the walk in two, and the first setcc), so the cost is linear in the size of the
+invariant splits the walk in two, and setcc does up to three times: the first one, and the
+next one on either way), so the cost is linear in the size of the
 code and of the certificate.
 
 Soundness argument: by induction on execution steps, every reachable
@@ -28,6 +29,7 @@ def symbols(contract):
     return Symbols(tuple(REGS) + tuple(contract.fieldsyms), LOOP_SYMS)
 
 
+FORKS = 3  # setccs that may split a walk started from one invariant
 MAX_CASES = 32  # invariants at one certified offset
 
 
@@ -158,10 +160,10 @@ def _verify(fn, contract, callees, cert):
     else:
         points[lo] = [(init, {})]
 
-    # Each invariant of each certified offset starts a walk. Its first cmov may split it in two, and its first setcc: the
-    # second half falls through the instructions the first went over after the split (and on, if the
-    # first stopped early). So an instruction is run at most four times for each invariant of the offset
-    # its walk starts from: at most 4 * MAX_CASES times. (An aligned stack pointer may split it too, but
+    # Each invariant of each certified offset starts a walk. Its first cmov may split it in two, and a setcc may three times
+    # (the first, and the next one on either way: a && b makes two bytes of two comparisons): the second half falls through the instructions the first went over after the split (and on, if the
+    # first stopped early). So an instruction is run at most five times for each invariant of the offset
+    # its walk starts from: at most 5 * MAX_CASES times. (An aligned stack pointer may split it too, but
     # each time that happens the alignment of rsp is known twice as well, and 64 is the most: so four
     # times that, in the few functions that do it.)
     seen = set()
@@ -169,7 +171,7 @@ def _verify(fn, contract, callees, cert):
         mine = set()
         for case in points[start]:
             walks = [(start, case[0].copy())]
-            cx.split = cx.fork = True
+            cx.split, cx.fork = True, FORKS
             _walk(fn, cx, points, flow, walks, seen, mine)
     return len(seen)
 

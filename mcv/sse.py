@@ -144,6 +144,7 @@ for (_pfx, _op), (_m, _form, _size) in TABLE.items():
 # AVX[(map, prefix, opcode, W)] = (mnemonic, form, nds, l0, l1); map 1 is 0F, 2 is 0F 38, 3 is 0F 3A;
 # l0 and l1 are None (refused) or (memory size, destination kind, source kind). Forms, besides
 # xx, xxi and cmp as above:
+#   rxi  r <- xmm (register only), imm8
 #   z    no operands (L names it)                  xm   xmm <- memory only
 #   mxi  x/m <- xmm, imm8 (a store)      ri   r/m (GPR) <- xmm, imm8
 #   xri  xmm <- [vvvv,] r/m (GPR), imm8  xx4  xmm <- vvvv, xmm/m, xmm named by an imm8
@@ -162,6 +163,11 @@ _avx(1, 0x77, 'vzeroupper', 'z', 0, (0, 'x', 'x'), (0, 'x', 'x'), pfx='')  # wit
 _avx(1, 0x12, 'vmovddup', 'xx', 0, (8, 'x', 'x'), pfx='F2')      # SSE3, in its VEX forms only
 _avx(1, 0x12, 'vmovsldup', 'xx', 0, pfx='F3')
 _avx(1, 0x16, 'vmovshdup', 'xx', 0, pfx='F3')
+for _op, _m in {0x7C: 'vhadd', 0x7D: 'vhsub', 0xD0: 'vaddsub'}.items():
+    _avx(1, _op, _m + 'pd')
+    _avx(1, _op, _m + 'ps', pfx='F2')
+_avx(1, 0xC4, 'vpinsrw', 'xri', 1, (2, 'x', 'r'), None)
+_avx(1, 0xC5, 'vpextrw', 'rxi', 0, (0, 'r', 'x'), None)
 _avx(1, 0xF0, 'vlddqu', 'xm', 0, (16, 'x', 'x'), pfx='F2')
 for _op, _m in {0x00: 'pshufb', 0x01: 'phaddw', 0x02: 'phaddd', 0x03: 'phaddsw', 0x04: 'pmaddubsw', 0x05: 'phsubw',
                 0x06: 'phsubd', 0x07: 'phsubsw', 0x08: 'psignb', 0x09: 'psignw', 0x0A: 'psignd', 0x0B: 'pmulhrsw',

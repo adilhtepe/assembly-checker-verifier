@@ -1,0 +1,19 @@
+{"functions": {
+ "unrle": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000]}, "rdx": {"ptr": "rcx"}, "rcx": {"int": [0, 1000000]}}, "aligned": true},
+ "nextbit": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}, "rdx": {"int": [-9223372036854775808, 9223372036854775807]}}, "aligned": true},
+ "upperb": {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [0, 1000000]}, "rdx": {"int": [-9223372036854775808, 9223372036854775807]}}, "aligned": true},
+ "sieve": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "counting": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000]}, "rdx": {"ptr": "2048", "write": true}}, "aligned": true},
+ "ringput": {"args": {"rdi": {"ptr": "4096", "write": true}, "rsi": {"int": [-9223372036854775808, 9223372036854775807]}, "rdx": {"ptr": "rcx"}, "rcx": {"int": [0, 1000000]}}, "aligned": true},
+ "move": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000]}, "rdx": {"int": [-9223372036854775808, 9223372036854775807]}, "rcx": {"int": [-9223372036854775808, 9223372036854775807]}, "r8": {"int": [-9223372036854775808, 9223372036854775807]}}, "aligned": true},
+ "shell": {"args": {"rdi": {"ptr": "4*rsi", "write": true}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "words": {"args": {"rdi": {"ptr": "rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "variance": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "bad_unrle": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000]}, "rdx": {"ptr": "rcx"}, "rcx": {"int": [0, 1000000]}}, "aligned": true},
+ "bad_nextbit": {"args": {"rdi": {"ptr": "8*rsi"}, "rsi": {"int": [0, 1000000]}, "rdx": {"int": [-9223372036854775808, 9223372036854775807]}}, "aligned": true},
+ "bad_upperb": {"args": {"rdi": {"ptr": "4*rsi"}, "rsi": {"int": [0, 1000000]}, "rdx": {"int": [-9223372036854775808, 9223372036854775807]}}, "aligned": true},
+ "bad_sieve": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000]}}, "aligned": true},
+ "bad_counting": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000]}, "rdx": {"ptr": "2048", "write": true}}, "aligned": true},
+ "bad_ringput": {"args": {"rdi": {"ptr": "4096", "write": true}, "rsi": {"int": [-9223372036854775808, 9223372036854775807]}, "rdx": {"ptr": "rcx"}, "rcx": {"int": [0, 1000000]}}, "aligned": true},
+ "bad_move": {"args": {"rdi": {"ptr": "rsi", "write": true}, "rsi": {"int": [0, 1000000]}, "rdx": {"int": [-9223372036854775808, 9223372036854775807]}, "rcx": {"int": [-9223372036854775808, 9223372036854775807]}, "r8": {"int": [-9223372036854775808, 9223372036854775807]}}, "aligned": true}
+}}

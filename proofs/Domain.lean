@@ -184,6 +184,50 @@ theorem mod_le_mod (e e' m M : Int) (hm : 0 < m) (hM : 0 < M) (hdvd : m ∣ M)
   have h3 := mod_le_self (e' % M) m h2 hm
   omega
 
+/-- `leq`: `e mod m + e' mod m = m - 1` when `e + e' + 1` is a multiple of `m`, as `-e - 1` is:
+the remainder of `4095*n + 4095` by 4096 is `4095 - n mod 4096`. -/
+theorem mod_mirror (e e' m : Int) (hm : 0 < m) (h : m ∣ (e + e' + 1)) : e % m + e' % m = m - 1 := by
+  have h1 : m * (e / m) + e % m = e := Int.mul_ediv_add_emod e m
+  have h2 : m * (e' / m) + e' % m = e' := Int.mul_ediv_add_emod e' m
+  have r0 : 0 ≤ e % m := Int.emod_nonneg e (by omega)
+  have r1 : e % m < m := Int.emod_lt_of_pos e hm
+  have s0 : 0 ≤ e' % m := Int.emod_nonneg e' (by omega)
+  have s1 : e' % m < m := Int.emod_lt_of_pos e' hm
+  obtain ⟨c, hc⟩ := h
+  have hk : e % m + e' % m + 1 = m * (c - e / m - e' / m) := by
+    rw [Int.mul_sub, Int.mul_sub]; omega
+  generalize c - e / m - e' / m = k at hk
+  have k1 : 1 ≤ k := by
+    apply Classical.byContradiction
+    intro hn
+    have : m * k ≤ m * 0 := Int.mul_le_mul_of_nonneg_left (by omega) (Int.le_of_lt hm)
+    simp at this; omega
+  have k2 : k ≤ 1 := by
+    apply Classical.byContradiction
+    intro hn
+    have : m * 2 ≤ m * k := Int.mul_le_mul_of_nonneg_left (by omega) (Int.le_of_lt hm)
+    omega
+  have : k = 1 := by omega
+  subst this; simp at hk; omega
+
+/-- `leq`: `(a + b) mod m <= a mod m + b` for `b` not negative, with `e - e' - b` a multiple of `m`. -/
+theorem mod_shift (e e' b m : Int) (hm : 0 < m) (hb : 0 ≤ b) (h : m ∣ (e - e' - b)) : e % m ≤ e' % m + b := by
+  have h1 : m * (e / m) + e % m = e := Int.mul_ediv_add_emod e m
+  have h2 : m * (e' / m) + e' % m = e' := Int.mul_ediv_add_emod e' m
+  have r1 : e % m < m := Int.emod_lt_of_pos e hm
+  have s0 : 0 ≤ e' % m := Int.emod_nonneg e' (by omega)
+  obtain ⟨c, hc⟩ := h
+  have hk : e % m - e' % m - b = m * (c - e / m + e' / m) := by
+    rw [Int.mul_add, Int.mul_sub]; omega
+  generalize c - e / m + e' / m = k at hk
+  have : k ≤ 0 := by
+    apply Classical.byContradiction
+    intro hn
+    have : m * 1 ≤ m * k := Int.mul_le_mul_of_nonneg_left (by omega) (Int.le_of_lt hm)
+    omega
+  have : m * k ≤ m * 0 := Int.mul_le_mul_of_nonneg_left this (Int.le_of_lt hm)
+  simp at this; omega
+
 /-- `_residue`: a derived symbol `s = e mod M` with coefficient `k` may be replaced by `k * e`
 modulo `m`, when `m` divides `k * M`. -/
 theorem residue_rewrite (e k m M : Int) (h : m ∣ k * M) : m ∣ (k * e - k * (e % M)) := by

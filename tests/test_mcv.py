@@ -179,16 +179,16 @@ def avx_lines(rnd):
                                 head = [0xC4, rxb << 5 | mp, w << 7 | (~v & 15) << 3 | L << 2 | pp[pfx], op, modrm]
                                 out.append('.byte ' + ','.join('0x%02x' % b for b in head + [rnd.randrange(4) << 6 | k] + more))
                 continue
-            imm = lambda: [rnd.randrange(256)] if form in ('xxi', 'mxi', 'ri', 'xri') else \
+            imm = lambda: [rnd.randrange(256)] if form in ('xxi', 'mxi', 'ri', 'xri', 'rxi') else \
                 [rnd.randrange(16) << 4] if form == 'xx4' else []
-            emit(mp, pfx, op, w, L, nds, ([0xC1, 0xFA] if form not in ('xm', 'mxm') else []) + [0x07, 0x44, 0x8E], imm)
+            emit(mp, pfx, op, w, L, nds, ([0xC1, 0xFA] if form not in ('xm', 'mxm') else []) + ([0x07, 0x44, 0x8E] if form != 'rxi' else []), imm)
     # SSE3, SSSE3 and SSE4.1 without VEX
     from mcv.sse import LEGACY
     for (mp, pfx, op, w), (m, form, nds, l0, l1) in sorted(LEGACY.items()):
         for rex in ([0x48], [0x4D]) if w else ([], [0x41], [0x44]):
-            for modrm in ([0xC1, 0xFA] if form != 'xm' else []) + [0x07, 0x44, 0x8E]:
+            for modrm in ([0xC1, 0xFA] if form != 'xm' else []) + ([0x07, 0x44, 0x8E] if form != 'rxi' else []):
                 tail = {0x44: [0x24, 0x08], 0x8E: [0x00, 0x10, 0x00, 0x00]}.get(modrm, [])
-                imm = [rnd.randrange(256)] if form in ('xxi', 'ri', 'xri') else []
+                imm = [rnd.randrange(256)] if form in ('xxi', 'ri', 'xri', 'rxi') else []
                 esc = {1: [0x0F], 2: [0x0F, 0x38], 3: [0x0F, 0x3A]}[mp]
                 out.append('.byte ' + ','.join('0x%02x' % b for b in [int(pfx, 16)] + rex + esc + [op, modrm] + tail + imm))
     return out
@@ -487,6 +487,26 @@ class DecoderTest(unittest.TestCase):
 class DomainTest(unittest.TestCase):
     """Direct checks of the congruence reasoning that proofs about unrolled loops rest on."""
 
+    def test_a_loop_exit_keeps_the_name_of_the_length(self):
+        # (the analyzer, untrusted: past a loop by 16 over n - n mod 16, n is still named, and the counter goes)
+        from mcv.analyzer import _solve
+        from mcv.domain import Aff, Val, TOP, exact, add_fact
+        from mcv.semantics import State
+        n, m, k = (Aff.of(0, {x: 1}) for x in ('v2', 'mod16(v2)', 'v3'))
+        f = k.scale(16) + 16 - n + m  # 16*k + 16 = n - n mod 16
+        env = add_fact(add_fact({'v2': (16, 255), 'mod16(v2)': (1, 3), 'v3': (0, 1 << 62)}, f), -f)
+        env = add_fact(env, k.scale(16) + m - 239)  # (what the counter's bound said)
+        regs = [TOP] * 16
+        regs[9], regs[14] = Val(None, exact(n)), Val(None, exact(k.scale(16) + 16))
+        st = _solve(State(regs, {}, env), 0, ('v2', 'v3'))
+        self.assertEqual(st.regs[9], Val(None, exact(n)))
+        self.assertEqual(st.regs[14], Val(None, exact(n - m)))
+        # and with the remainder known, by the larger multiple: n stays
+        env = add_fact(add_fact({'v2': (16, 255), 'v3': (0, 1 << 62)}, k.scale(16) + 16 - n), n - k.scale(16) - 16)
+        st = _solve(State(regs, {}, env), 0, ('v2', 'v3'))
+        self.assertEqual(st.regs[9], Val(None, exact(n)))
+        self.assertEqual(st.regs[14], Val(None, exact(n)))
+
     def test_divisible(self):
         from mcv.domain import Aff, divisible
         n = Aff.of(0, {'rsi': 1})
@@ -705,6 +725,126 @@ class DomainTest(unittest.TestCase):
         self.assertIsNone(bit_test(vconst(12), vconst(8), 8))
         self.assertIsNone(bit_test(Val(None, exact(n)), vconst(256), 8))
         self.assertIsNone(bit_test(Val('rdi', exact(n)), vconst(8), 8))
+
+    def test_a_value_known_by_its_range_has_a_name(self):
+        """A register that defines a loop symbol need not be known exactly: the symbol is whatever it holds, of which
+        the state says no more than it says of the register."""
+        from mcv.contract import Contract
+        from mcv.domain import Aff, Val, iv, exact, TOP, FULL
+        from mcv.semantics import initial_state, entails
+        n, v = Aff.of(0, {'rsi': 1}), Aff.of(0, {'v0': 1})
+        contract = Contract('f', {'args': {'rsi': {'int': [5, 100]}, 'rdi': {'ptr': 'rsi'}}})
+
+        def ask(have, want, lo, hi, facts=(), copy=None, also=None):
+            s, i = initial_state(contract), initial_state(contract)
+            s.regs[0], i.regs[0] = have, want
+            if also is not None:
+                s.regs[1], i.regs[1] = also, want
+            if copy:
+                s.copies = {0: 0, 1: 0}
+            i.env = dict(i.env, v0=(lo, hi), **({'<=': tuple(facts)} if facts else {}))
+            return entails(s, i, {'v0': 0}) is None
+        num, some = Val(None, exact(v)), Val(None, iv(Aff(2), n - 1))
+        self.assertTrue(ask(some, num, 2, 99, [v - n + 1]))
+        self.assertFalse(ask(some, num, 3, 99))
+        self.assertFalse(ask(some, num, 2, 98))
+        self.assertFalse(ask(some, num, 2, 99, [v - n + 2]))
+        self.assertFalse(ask(some, num, 2, 99, [n - v]))
+        self.assertFalse(ask(some, Val(None, exact(v.scale(2))), 1, 50))        # (nothing says that it is even)
+        self.assertTrue(ask(some, Val(None, exact(v + 1)), 1, 98))
+        self.assertTrue(ask(TOP, num, *FULL))
+        self.assertFalse(ask(TOP, num, 0, FULL[1]))
+        self.assertFalse(ask(TOP, num, FULL[0], FULL[1] - 1))
+        self.assertFalse(ask(Val(None, iv(Aff(2), None)), num, 2, FULL[1]))     # (2 or more as a word: perhaps -1 as a number)
+        self.assertFalse(ask(some, Val('rdi', exact(v)), 2, 99))                # a number is no pointer, nor the other way round
+        self.assertTrue(ask(Val('rdi', iv(Aff(0), n)), Val('rdi', exact(v)), 0, 100, [v - n]))
+        self.assertFalse(ask(Val('rdi', iv(Aff(0), n)), num, 0, 100))
+        self.assertTrue(ask(some, num, 2, 99, copy=True, also=some))            # two registers that hold the same word
+        self.assertFalse(ask(some, num, 2, 99, also=some))                      # and two that may not
+        self.assertFalse(ask(some, num, 2, 99, copy=True, also=Val('rdi', some.iv)))
+        near = Val(None, iv(n - 3, n))                                           # (ends that are not numbers: the range is
+        self.assertTrue(ask(near, num, 2, 100, [n - 3 - v, v - n]))               #  from the least of the one to the most of the other)
+        self.assertFalse(ask(near, num, 3, 100))
+        self.assertFalse(ask(near, num, 2, 99))
+
+    def test_what_leq_says_holds_of_numbers(self):
+        """Random questions about quotients, remainders and facts: where the answer is yes, no numbers say otherwise."""
+        from mcv.domain import Aff, leq, derived, quotient, low_bits, divided
+        rnd, yes = random.Random(5), 0
+        for _ in range(4000):
+            m = rnd.choice((2, 4, 8))
+            x, y, z = (Aff.of(0, {r: 1}) for r in ('rsi', 'rdx', 'rcx'))
+            e = rnd.choice((x, x + 1, x + y, x - y))
+            q, r = divided(e, m), low_bits(e, m)
+            terms = [x, y, z, q, Aff.of(0, {r: 1})]
+            mix = lambda n: sum((t.scale(rnd.choice((-8, -4, -2, -1, 1, 2, 4, 8))) for t in rnd.sample(terms, n)), Aff(rnd.randint(-9, 9)))
+            env = {r: (0, rnd.choice((3, 12, 30))) for r in ('rsi', 'rdx', 'rcx')}
+            facts = tuple(mix(rnd.choice((2, 2, 3))) for _ in range(rnd.randint(0, 3)))
+            k = rnd.choice((1, 2, 4, -1, -2, -4))
+            d = mix(rnd.randint(1, 4)) if rnd.random() < .6 else q.scale(k * m) + Aff.of(rnd.randint(-2, 2), {r: k}) - e.scale(k) + mix(1)
+            if rnd.random() < .5 and facts:
+                d = d + facts[0].scale(rnd.choice((1, 2)))
+            if rnd.random() < .2:  # (so many that the search by long chains runs out)
+                facts += tuple(mix(3) - 40 for _ in range(9))
+            if facts:
+                env['<='] = facts
+            if not leq(d, Aff(0), env):
+                continue
+            yes += 1
+            for _ in range(60):
+                at = {r: rnd.randint(*env[r]) for r in ('rsi', 'rdx', 'rcx')}
+
+                def value(f):
+                    return f.c + sum(k * (at[s] if s in at else value(derived(s)[0]) % derived(s)[1] if derived(s) else
+                                          value(quotient(s)[0]) // quotient(s)[1]) for s, k in f.t)
+                if all(value(f) <= 0 for f in facts):
+                    self.assertLessEqual(value(d), 0, (d, env, at))
+        self.assertGreater(yes, 500)
+
+    def test_remainders_of_related_numbers(self):
+        """e mod m + (-e-1) mod m is m - 1, and (a + b) mod m is at most a mod m + b for b not negative: where leq
+        says yes of such remainders, no numbers say otherwise, and some answers are yes only through them."""
+        from mcv.domain import Aff, leq, derived, dsym
+        n, i = Aff.of(0, {'rsi': 1}), Aff.of(0, {'rdx': 1})
+        r = lambda e, m: Aff.of(0, {dsym(e, m): 1})
+        env = {'rsi': (-10 ** 6, 10 ** 6), 'rdx': (0, 3)}
+        self.assertTrue(leq(r(n, 16) + r(n.scale(15) + 15, 16), Aff(15), env))     # 15 - n mod 16 is (-n - 1) mod 16
+        self.assertTrue(leq(Aff(15), r(n, 16) + r(-n - 1, 16), env))
+        self.assertFalse(leq(r(n, 16) + r(-n - 1, 16), Aff(14), env))
+        self.assertFalse(leq(r(n, 16) + r(-n, 16), Aff(14), env))                  # (-n mod 16 is 0 with n mod 16)
+        self.assertTrue(leq(r(n + i.scale(4), 16), r(n, 16) + i.scale(4), env))     # (n + 4i) mod 16 <= n mod 16 + 4i
+        self.assertFalse(leq(r(n + i.scale(4), 16), r(n, 16) + i.scale(4) - 1, env))
+        self.assertFalse(leq(r(n - i.scale(4), 16), r(n, 16) - i.scale(4), env))   # (b negative: it wraps)
+        self.assertFalse(leq(r(n + i.scale(4), 16), r(n, 16) + i.scale(4), dict(env, rdx=(-3, 3))))
+        # the store into a ring that clang checks so: (~head mod 4096) >= (k - 1) mod 4096, and k <= 4096 at most
+        k = Aff.of(0, {'rcx': 1})
+        ring = {'rsi': (-10 ** 6, 10 ** 6), 'rcx': (32, 4096), 'rdx': (0, 1 << 40),
+                '<=': (r(k + 4095, 4096) - r(n.scale(4095) + 4095, 4096), i.scale(32) + 32 - k)}
+        self.assertTrue(leq(r(n + i.scale(32), 4096) + 32, Aff(4096), ring))
+        self.assertFalse(leq(r(n + i.scale(32), 4096) + 33, Aff(4096), ring))
+        rnd, yes = random.Random(7), 0
+        for _ in range(3000):
+            m = rnd.choice((4, 8, 16))
+            e = rnd.choice((n, n + 1, n - i, n.scale(3) + 2))
+            terms = [n, i, r(e, m), r(-e - 1, m), r(e + i, m), r(e + i.scale(rnd.choice((1, 2, -1))), m)]
+            mix = lambda c: sum((t.scale(rnd.choice((-2, -1, 1, 2))) for t in rnd.sample(terms, c)), Aff(rnd.randint(-m, m)))
+            env = {'rsi': (-20, 20), 'rdx': rnd.choice(((0, 5), (-3, 3), (-1, 4), (0, 0)))}
+            facts = tuple(mix(2) for _ in range(rnd.randint(0, 2)))
+            if facts:
+                env['<='] = facts
+            d = mix(rnd.randint(1, 3))
+            if not leq(d, Aff(0), env):
+                continue
+            yes += 1
+            for a in range(*env['rsi']):
+                for b in range(env['rdx'][0], env['rdx'][1] + 1):
+                    at = {'rsi': a, 'rdx': b}
+
+                    def value(f):
+                        return f.c + sum(k * (at[s] if s in at else value(derived(s)[0]) % derived(s)[1]) for s, k in f.t)
+                    if all(value(f) <= 0 for f in facts):
+                        self.assertLessEqual(value(d), 0, (d, env, at))
+        self.assertGreater(yes, 300)
 
     def test_two_facts_combine(self):
         """leq may combine facts, each scaled by a positive factor, and never with the wrong sign."""
@@ -975,7 +1115,7 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(entails(st(env, rax=num('-1'), rcx=num('rsi+1'), rdi=ptr('-8')), inv, d), 'range of v0')
         blurred = st(env, rax=Val(None, iv(P('0'), P('0'), 1)), rcx=num('rsi'), rdi=ptr('0'))
         blurred.regs[rax] = Val(None, iv(P('0'), P('5')))
-        self.assertEqual(entails(blurred, inv, d), 'the definition of a loop symbol')
+        self.assertEqual(entails(blurred, inv, d), 'an inequality fact')  # (some number up to 5, and n may be less)
         self.assertIsNotNone(entails(st(env, rax=num('0'), rcx=num('rsi'), rdi=ptr('0')), inv))   # no definition
         # round the loop: the state reached from the invariant itself
         again = dict(inv.env)
@@ -1218,6 +1358,18 @@ class GoodTest(unittest.TestCase):
                     self.assertRegex(why or 'accepted', 'outside region|unbounded offset|not a known pointer', (tag, ext, name))
                 else:
                     self.assertIsNone(why, '%s%s/%s: %s' % (tag, ext, name, why))
+
+    def test_everyday_loops_are_verified(self):
+        """everyday.c: how far a loop goes is read from memory, or is a part or a product of what is known."""
+        for tag in EVERYDAY:
+            if tag not in configs():
+                continue
+            contracts, funcs, callees, cert = everyday(tag)
+            for name, why in verify_all(contracts, funcs, callees, cert, out=None).items():
+                if name.startswith('bad_'):
+                    self.assertRegex(why or 'accepted', 'outside region|unbounded offset|not a known pointer', (tag, name))
+                else:
+                    self.assertIsNone(why, '%s/%s: %s' % (tag, name, why))
 
     def test_cheap_attempts_come_first(self):
         """nest.c's pairs: the first attempt settles it, and its outer loop is not taken for one that soon ends (the
@@ -1601,20 +1753,53 @@ class WordTest(unittest.TestCase):
                 self.assertTrue(any(lo.c <= g <= hi.c for g in (got, got - (1 << 64))), (code, a, x, b, y, v, got))
         self.assertGreater(told, 4000)
 
+    def test_an_earlier_unsigned_comparison_says_more_later(self):
+        """from >=u to, when neither sign is known, says nothing of the integers; once n >=u from bounds from,
+        it does: to is in [0, from]. (gcc tests from <= n and to <= n by one cmp of max(from, to), made by cmov.)"""
+        from mcv.contract import Contract
+        from mcv.domain import Aff, Val, FULL, exact, leq
+        from mcv.semantics import Ctx, initial_state, step
+        contract = Contract('f', {'args': {'rsi': {'int': [0, 700]}}})
+        n, a, b = (Aff.of(0, {r: 1}) for r in ('rsi', 'rdx', 'rcx'))
+
+        def run(codes, ways):
+            cx, st = Ctx(contract, {}), initial_state(contract)
+            st.env = dict(st.env, rdx=FULL, rcx=FULL)
+            st.regs[2], st.regs[1] = Val(None, exact(a)), Val(None, exact(b))
+            for c, way in zip(codes, ways):
+                nxt = [s for target, s in step(decode(c, 0, 0), st, cx) if (target is not None) == way]
+                if not nxt:
+                    return None
+                st = nxt[0]
+            return st.env
+        jb, cmp_ab, cmp_na, cmp_nb = bytes([0x72, 0x10]), bytes([0x48, 0x39, 0xCA]), bytes([0x48, 0x39, 0xD6]), bytes([0x48, 0x39, 0xCE])
+        env = run([cmp_ab, jb, cmp_na, jb], [False, False, False, False])   # rdx >=u rcx, then rsi >=u rdx
+        self.assertTrue(leq(Aff(0), b, env) and leq(b, a, env) and leq(a, n, env))
+        env = run([cmp_ab, jb, cmp_na, bytes([0x73, 0x10])], [False, False, False, True])   # the same, on a jump taken
+        self.assertTrue(leq(Aff(0), b, env) and leq(b, a, env) and leq(a, n, env))
+        env = run([cmp_ab, jb, cmp_nb, jb], [False, True, False, False])    # rdx <u rcx, then rsi >=u rcx
+        self.assertTrue(leq(Aff(0), a, env) and leq(a + 1, b, env) and leq(b, n, env))
+        env = run([cmp_ab, jb, cmp_nb, jb], [False, False, False, False])   # rdx >=u rcx, rsi >=u rcx: rdx may be
+        self.assertFalse(leq(a, n, env))                                     # anything as big
+        self.assertFalse(leq(Aff(0), a, env))                                # (or as a negative integer, more still)
+        self.assertIsNone(run([cmp_ab, jb, cmp_nb, jb, cmp_ab, jb], [False, True, False, False, False, False]))  # (and not both)
+
     def test_condition_bytes_on_every_path(self):
         """Comparisons, setcc bytes, tests of them, cmov and branches, with what they spoke of overwritten in between:
         what a path knows holds of every run that takes it."""
         from emu import Cpu, Mem, execute
         from mcv.contract import Contract
-        from mcv.domain import Aff, Val, TOP, iv, exact, derived, quotient
+        from mcv.domain import Aff, Val, TOP, FULL, iv, exact, derived, quotient
         from mcv.semantics import Ctx, initial_state, step
         rnd, contract = random.Random(11), Contract('f', {'args': {'rsi': {'int': [0, 700]}, 'rdi': {'ptr': 16, 'write': True}}})
         conds, told, decided = (2, 3, 4, 5, 6, 7, 12, 13, 14, 15), 0, 0
 
         def code():
             """One instruction about rax, rcx and rdx."""
-            a, b, k, cc = rnd.randrange(3), rnd.randrange(3), rnd.randrange(12), rnd.choice(conds)
+            a, b, k, cc = rnd.randrange(3), rnd.randrange(3), rnd.randrange(13), rnd.choice(conds)
             rm = 0xC0 | b << 3 | a
+            if k == 12:  # imul, a byte moved, or add (2*rbx: an integer past the signed range)
+                return rnd.choice((bytes([0x48, 0x0F, 0xAF, 0xC0 | a << 3 | a if rnd.random() < .5 else rm]), bytes([0x88, rm]), bytes([0xB0 | a, rnd.choice((0, 1, 200))]), bytes([0x48, 0x01, rm])))
             if k < 2:
                 return bytes([0x48, 0x81, 0xF8 | a]) + rnd.choice((0, 1, 200, 500)).to_bytes(4, 'little')
             if k == 2:
@@ -1635,10 +1820,10 @@ class WordTest(unittest.TestCase):
         for _ in range(6000):
             insns = [decode(c, 0, 0) for c in [code() for _ in range(rnd.randint(3, 8))] + [bytes([0x70 | rnd.choice((4, 5)), 0x10])]]
             cx, st, start = Ctx(contract, {}), initial_state(contract), []
-            cx.split, cx.fork = rnd.random() < .5, rnd.random() < .5
+            cx.split, cx.fork, st.env = rnd.random() < .5, rnd.choice((0, 1, 3)), dict(st.env, rbx=FULL)
             for r in range(3):
-                kind, hi = rnd.randrange(4), rnd.choice((1, 255, 600, 1000))
-                st.regs[r] = TOP if not kind else Val(None, exact(Aff.of(0, {'rsi': 1}))) if kind == 1 else Val(None, iv(Aff(0), Aff(hi)))
+                kind, hi = rnd.randrange(5), rnd.choice((1, 255, 600, 1000))
+                st.regs[r] = TOP if not kind else Val(None, exact(Aff.of(0, {'rsi': 1}))) if kind == 1 else Val(None, exact(Aff.of(0, {'rbx': 1}))) if kind == 4 else Val(None, iv(Aff(0), Aff(hi)))
                 start.append((kind, hi))
             states = [((), st)]  # (which way each branch went, the state there)
             for i in insns:
@@ -1651,9 +1836,11 @@ class WordTest(unittest.TestCase):
                 cpu, mem, way = Cpu([rnd.getrandbits(64) for _ in range(16)]), Mem(), ()
                 cpu.r[6] = rnd.choice((0, 1, 200, 500, 700, rnd.randint(0, 700)))
                 cpu.r[7], cpu.r[4] = 0x10000, 0x20000
+                cpu.r[3] = rnd.choice((0, 1, 200, 500, 1 << 63, (1 << 63) - 1, (1 << 64) - 1, (1 << 64) - rnd.randint(1, 600), cpu.r[6]))
+                rbx = (cpu.r[3] + (1 << 63)) % (1 << 64) - (1 << 63)
                 mem.add(0x10000, rnd.choice((0, 1, 200, 500)).to_bytes(8, 'little') + bytes(8), True)
                 for r, (kind, hi) in enumerate(start):
-                    cpu.r[r] = cpu.r[6] if kind == 1 else rnd.choice((0, 1, 500, 256)) if not kind else rnd.choice((0, hi, min(500, hi), rnd.randint(0, hi)))
+                    cpu.r[r] = cpu.r[6] if kind == 1 else cpu.r[3] if kind == 4 else rnd.choice((0, 1, 500, 256)) if not kind else rnd.choice((0, hi, min(500, hi), rnd.randint(0, hi)))
                 rsi = cpu.r[6]
                 for i in insns:
                     cpu.rip = 0
@@ -1664,30 +1851,37 @@ class WordTest(unittest.TestCase):
 
                 def sym(x):
                     d, q = derived(x), quotient(x)
-                    return value(d[0]) % d[1] if d else value(q[0]) // q[1] if q else {'rsi': rsi}[x]
+                    return value(d[0]) % d[1] if d else value(q[0]) // q[1] if q else {'rsi': rsi, 'rbx': rbx}[x]
 
                 def value(e):
                     return e.c + sum(k * sym(x) for x, k in e.t)
 
                 def holds(s):
                     if any(sym(x[:-1]) % v[0] != v[1] if x[-1] == '%' else not v[0] <= sym(x) <= v[1]
-                           for x, v in s.env.items() if 'rsi' in x) or \
+                           for x, v in s.env.items() if 'rsi' in x or 'rbx' in x) or \
                             any(value(f) > 0 for f in s.env.get('<=', ())):
                         return False
-                    return all(v.reg is None and any((v.iv.lo is None or value(v.iv.lo) <= g) and (v.iv.hi is None or g <= value(v.iv.hi))
-                                                     for g in (cpu.r[r], cpu.r[r] - (1 << 64))) for r, v in enumerate(s.regs[:3]))
+                    return all(v.reg is None and within(v.iv, cpu.r[r]) for r, v in enumerate(s.regs[:3]))
+
+                def within(i, g):
+                    """Is the word g some integer of i, modulo 2**64?"""
+                    if i.st > 1 and (g - value(i.an)) % min(i.st, 1 << 64) and i.st & (i.st - 1) == 0:
+                        return False
+                    if i.lo is None or i.hi is None:
+                        return (i.lo is None or g >= value(i.lo)) and (i.hi is None or g - (1 << 64) <= value(i.hi))
+                    return value(i.lo) + (g - value(i.lo)) % (1 << 64) <= value(i.hi)
                 here = [s for w, s in states if w == way]
                 self.assertTrue(any(map(holds, here)), ([fmt(i) for i in insns], start, way, rsi, cpu.r[:3], [(s.env, s.regs[:3]) for s in here]))
                 told += any(v.iv.hi is not None for s in here for v in s.regs[:3])
                 decided += len({w for w, _ in states}) < 1 << len(way)
         self.assertGreater(told, 30000)
         self.assertGreater(decided, 10000)
-        for second in ('0f9dc0', '480f4dc6'):  # (one setcc, or one cmov, parts a walk in two; the next does not)
+        for second, fork, ways in (('0f9dc0', 1, 2), ('480f4dc6', 1, 2), ('0f9dc0', 3, 3)):  # (one cmov parts a walk in two, and as many setccs as are let)
             cx, states = Ctx(contract, {}), [initial_state(contract)]
-            cx.split = cx.fork = True
+            cx.split, cx.fork = True, fork
             for i in ('4881fef4010000', second, '4881fe2c010000', second):  # cmp rsi, 500; setge al; cmp rsi, 300; setge al
                 states = [s2 for s in states for _, s2 in step(decode(bytes.fromhex(i), 0, 0), s, cx)]
-            self.assertEqual(len(states), 2)
+            self.assertEqual(len(states), ways)
 
     def test_lane_sums_and_reads(self):
         """What is added to a lane, and what a general register gets from one."""
@@ -1696,6 +1890,9 @@ class WordTest(unittest.TestCase):
         from mcv.semantics import Ctx, initial_state, lane_add, step
         x, y = Aff.of(1, {'rsi': 1}), Aff.of(2, {'rdx': 4})
         self.assertEqual(lane_add(('e', x, False), ('e', y, False)), ('e', x + y, False))
+        for code, most in (('660fc5c007', 0xFFFF), ('c5f9c5c007', 0xFFFF), ('660f3a14c007', 0xFF), ('660fd7c0', 0xFFFF)):  # pextrw, pextrb, pmovmskb
+            (_, st), = step(decode(bytes.fromhex(code), 0, 0), initial_state(Contract('f', {'args': {}})), Ctx(Contract('f', {'args': {}}), {}))
+            self.assertEqual((st.regs[0].iv.lo, st.regs[0].iv.hi), (Aff(0), Aff(most)), code)
         for p, q in ((True, False), (False, True), (True, True)):  # (a flipped sign bit is no part of a sum)
             self.assertIsNone(lane_add(('e', x, p), ('e', y, q)))
         self.assertEqual(lane_add(('r', 3, 2, False), ('e', Aff(5), False)), ('r', 3, 7, False))
@@ -3137,6 +3334,22 @@ def related(tag, cmd):
     return _RELATED[tag]
 
 
+# which functions of everyday.c at which settings (None: all but the slow one, three loops in each other; ALL: all)
+ALL = ('*',)
+EVERYDAY = {'gcc-O1': ALL, 'gcc-O2': None, 'gcc-Os': ('shell',), 'clang-O1': ALL, 'clang-Os': None, 'clang-O2': ('words', 'upperb', 'unrle', 'bad_unrle', 'counting', 'bad_counting', 'ringput', 'bad_ringput')}
+_EVERYDAY = {}
+
+
+def everyday(tag):
+    """everyday.c at a setting, certified, once for all tests."""
+    if tag not in _EVERYDAY:
+        contracts, funcs, callees = load(build('everyday-' + tag, ['everyday.c'], configs()[tag] + ['-msse2'], FP_BASE), 'everyday.json')
+        names = EVERYDAY[tag]
+        contracts = {n: c for n, c in contracts.items() if (names == ALL or (n in names if names else n != 'shell')) and (tag, n) not in KNOWN_GAPS}
+        _EVERYDAY[tag] = contracts, funcs, callees, json.loads(json.dumps(certify_all(contracts, funcs, callees, jobs=min(16, os.cpu_count() or 1))))
+    return _EVERYDAY[tag]
+
+
 def make_run(contracts, funcs, name, rnd, small=24):
     """Random concrete entry state satisfying the contract. Returns (cpu, mem, buffers, ints)."""
     c = contracts[name]
@@ -3532,6 +3745,12 @@ class SoundnessTest(unittest.TestCase):
         for tag, cmd in configs().items():
             with self.subTest(tag):
                 self.run_all('relate', tag, cmd, given=related(tag, cmd))
+
+    def test_everyday_loops_run(self):
+        for tag in EVERYDAY:
+            if tag in configs():
+                with self.subTest(tag):
+                    self.run_all('everyday', tag, None, given=everyday(tag))
 
     def test_32bit_argument_invariants_hold_in_concrete_runs(self):
         for tag, cmd in configs().items():

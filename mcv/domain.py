@@ -416,8 +416,8 @@ def _combine(d, facts, env, budget, n=1):
     One step picks a fact f that shares a symbol with d, with the same sign, and
     scales both so that the symbol cancels: e = m*d - k*f with m, k > 0. As
     f <= 0, m*d <= e, so d <= 0 whenever e <= 0; and as d is an integer, whenever
-    e < m. (Here d is at least n times what was asked about, from the steps before:
-    all that is needed is d < n.) Each fact is used at most once per chain and the
+    e < m. (Here d is at least n if what was asked about is positive, from the steps
+    before: all that is needed is d < n.) Each fact is used at most once per chain and the
     search is bounded, so the cost stays small.
     """
     for i, f in enumerate(facts):
@@ -427,14 +427,48 @@ def _combine(d, facts, env, budget, n=1):
             if not y or (x > 0) != (y > 0) or budget[0] <= 0:
                 continue
             budget[0] -= 1
-            g = gcd(x, y)
-            m = n * (abs(y) // g)
-            e = d.scale(abs(y) // g) - f.scale(abs(x) // g)
+            e, m = _cancel(d, f, x, y, n)
             rest = facts[:i] + facts[i + 1:]
             if amax(e, env) < m or (any(derived(z) for z, _ in e.t) and _le0(e + (1 - m), env, rest)) \
                or _combine(e, rest, env, budget, m):
                 return True
     return False
+
+
+def _proved(d, facts, env, most):
+    """_combine, and where that spent all it may on long chains, the same steps with the short chains first."""
+    budget = [most]
+    if _combine(d, facts, env, budget):
+        return True
+    if budget[0] > 0:  # (it saw them all)
+        return False
+    todo, most = [(d, facts, 1)], 40
+    for d, facts, n in todo:
+        for i, f in enumerate(facts):
+            fk = dict(f.t)
+            for s, x in d.t:
+                y = fk.get(s)
+                if not y or (x > 0) != (y > 0):
+                    continue
+                if most <= 0:
+                    return False
+                most -= 1
+                e, m = _cancel(d, f, x, y, n)
+                if amax(e, env) < m:
+                    return True
+                todo.append((e, facts[:i] + facts[i + 1:], m))
+    return False
+
+
+def _cancel(d, f, x, y, n):
+    """(e, m): the next step of a chain, d and f being scaled so that a symbol cancels that has the factors x and y."""
+    g = gcd(x, y)
+    m = n * (abs(y) // g)
+    e = d.scale(abs(y) // g) - f.scale(abs(x) // g)
+    g = gcd(0, *(k for _, k in e.t))
+    if g > 1:  # g*x + c < m, for an integer x, says x <= floor((m - 1 - c) / g)
+        e, m = Aff(-((m - 1 - e.c) // g), tuple((z, k // g) for z, k in e.t)), 1
+    return e, m
 
 
 _LEQ = {}  # (difference, all of env) -> the answer: the same question is asked over and over
@@ -459,7 +493,23 @@ def leq(a, b, env):
     return r
 
 
+def whole(d):
+    """d with c*m*div(e) + c*mod(e), by m both, written as the c*e that it is."""
+    for x, k in d.t:
+        q = quotient(x) if x[0] == 'd' else None
+        if q is not None and k % q[1] == 0:
+            low = low_bits(*q)
+            if isinstance(low, str) and dict(d.t).get(low) == k // q[1]:
+                return whole(d - Aff.of(0, {x: k, low: k // q[1]}) + q[0].scale(k // q[1]))
+    return d
+
+
 def _leq(d, env):
+    if amax(d, env) <= 0:
+        return True
+    d = whole(d)
+    if not d.t:
+        return d.c <= 0
     facts = env.get('<=', ())
     names = {x for e in (d,) + facts for x, _ in e.t}
     names |= {y for x in names if derived(x) for y, _ in derived(x)[0].t}  # (a remainder of a quotient speaks of it)
@@ -477,6 +527,14 @@ def _leq(d, env):
     given = facts  # (the path's own, and what the quotients are)
     ds = sorted({x for e in (d,) + facts for x, _ in e.t if derived(x)})
     named = sorted(y for y in env if y not in ds and y != '<=' and not y.endswith('%') and derived(y))
+    mirror = []
+    for x in ds:  # e mod m + (-e - 1) mod m is m - 1, whatever the integer e: 4095 - n mod 4096 for (4095*n + 4095) mod 4096
+        inner, m = derived(x)
+        y = dsym(-inner + Aff(-1), m)
+        if y != x and len(y) <= MAX_NAME:
+            facts += (Aff.of(1 - m, {x: 1, y: 1}), Aff.of(m - 1, {x: -1, y: -1}))
+            if y not in ds and y not in named and y not in mirror:
+                mirror.append(y)
     for x in ds:
         inner, m = derived(x)
         if amin(inner, env) >= 0:
@@ -501,14 +559,21 @@ def _leq(d, env):
                     facts += (Aff.of(-(lo // m * m), {x: -1, y: 1}),)
                     if lo >= m:
                         facts += (Aff.of(lo // m * m, {x: 1, y: -1}),)
-    if _le0(d, env, facts) or _combine(d, facts, env, [400 if qs else 200]):
+        for y in ds + named + mirror:  # (a + b) mod m <= a mod m + b, for b not negative
+            iy, M = derived(y)
+            if M == m and y != x:
+                b = inner - iy
+                for b in [c for c in (flat(b, m, True),) if c != b] + [b]:  # (what is congruent to it, with small coefficients, first)
+                    if b.t and amin(b, env) >= 0:
+                        facts += (Aff.of(0, {x: 1, y: -1}) - b,)
+    if _le0(d, env, facts) or _proved(d, facts, env, 400 if qs else 200):
         return True
     g = gcd(0, *(k for _, k in d.t))
     if g == 1:
         return False
     # g*x + c <= 0 for an integer x says x <= floor(-c / g): asked so, the facts need no factor, and may be rounded
     d = Aff(-(-d.c // g), tuple((s, k // g) for s, k in d.t))
-    return _le0(d, env, facts) or _combine(d, facts, env, [400 if qs else 200])
+    return _le0(d, env, facts) or _proved(d, facts, env, 400 if qs else 200)
 
 
 def add_fact(env, f):

@@ -18,7 +18,7 @@ It follows the proof-carrying-code split:
 A wrong, stale or malicious certificate can only make the verifier say
 "REJECT". That is what makes checking both reliable (small trusted core, no
 heuristics in it) and cheap (no fixpoints: each instruction is executed
-abstractly at most four times for each invariant given where its block starts,
+abstractly at most five times for each invariant given where its block starts,
 usually one; the only search is a bounded one inside the comparison of two
 bounds).
 
@@ -176,9 +176,12 @@ Loops in which two registers move together need one more thing. An invariant
 may use a *loop symbol* (`v0` … `v3`) and name the register that defines it:
 "`rcx = rsi - v0`, `rdi` = region `rdi` + `8*v0`, with `v0` defined by `rcx`"
 says that the pointer has advanced by eight bytes for every step the counter
-has gone down. A state flowing into such an invariant must know the defining
-register exactly; the verifier solves for the symbol, substitutes it throughout
-the invariant, and checks the result as before. The analyzer proposes these
+has gone down. Where a state flows into such an invariant the verifier solves
+for the symbol, substitutes it throughout the invariant, and checks the result
+as before. The state need not know the defining register exactly: a length just
+read from memory is some number, which gets a name there with no more said of
+it than the state says of the register. So `o += len` can be followed, and
+`len <= cap - o` used. The analyzer proposes these
 relations only where its plain invariants are not accepted: it finds the
 registers that change by a constant every time round a loop, expresses them
 through one loop symbol, guesses inequalities from the loop's own comparisons,
@@ -373,12 +376,22 @@ where it did not each go on, refined by the condition, to the next certified
 point, where each must imply the invariant. So `n = min(n, 32)` reaches a
 loop as `n` with `n < 32` on one side and 32 on the other, which the loop's
 invariant can state as a symbol at most both. A later `cmov` in the same walk
-gives the hull of its two values. The first `setcc` splits the walk likewise,
+gives the hull of its two values. A `setcc` splits the walk likewise
+(the first of a walk and the next one on either way: `a && b` makes two),
 into one where the byte is 1 and one where it is 0, and on each side the
 condition stays known while the flags do: a `setle` after a `setg` writes the
 other number, whatever was compared. So a loop that adds one of those bytes to
 `i` and the other to `j` moves exactly one of them (clang's merge). No
-instruction is run more than four times.
+instruction is run more than five times.
+
+An unsigned comparison of two numbers whose signs are not known says nothing
+of them as integers when it is made: `from >= to` may hold of the words while
+`to` is a negative integer. The walk keeps it (the four most recent) and
+assumes it again after every later comparison, since its symbols stand for
+the same integers all along the walk: once `n >= from` puts `from` in
+`[0, n]`, it says that `to` is in `[0, from]`. gcc checks `from <= n` and
+`to <= n` of a `memmove` this way, comparing `n` with `max(from, to)` made by
+a `cmov`.
 
 A certified point may carry several invariants, up to 32: cases. A state
 that reaches the point must imply one of them, and the verifier walks on from
@@ -452,7 +465,7 @@ divide by a constant with them) and of any word divided by a constant.
 
 ## Evidence
 
-`python3 -m unittest discover -s tests` runs 151 tests in about half an hour
+`python3 -m unittest discover -s tests` runs 158 tests in about half an hour
 (five of them compare the Python verifier with the Rust one, and are skipped
 where `cargo` is not installed):
 
@@ -650,7 +663,7 @@ where `cargo` is not installed):
 The suite itself is checked by injecting deliberate bugs into the trusted
 modules, one at a time (`python3 tests/mutants.py`, slow): each must make at
 least one test fail (the comparison with the Rust verifier is left out of
-these runs: the Python tests alone must catch each). All 527 on the list do; a weekly GitHub Actions run
+these runs: the Python tests alone must catch each). All 554 on the list do; a weekly GitHub Actions run
 (`.github/workflows/mutants.yml`, 16 machines) keeps checking that they still do.
 Earlier versions of the suite missed some, which is why the fuzzer, the
 wishful-certificate tests, the twins and the domain unit tests exist.
@@ -658,7 +671,7 @@ wishful-certificate tests, the twins and the domain unit tests exist.
 ## Formal proofs
 
 `proofs/Domain.lean` proves, in Lean 4 with its core library only, the
-arithmetic that each step of the trusted comparison relies on: 24 theorems,
+arithmetic that each step of the trusted comparison relies on: 26 theorems,
 checked by `lean proofs/Domain.lean` (the version is in
 `proofs/lean-toolchain`) and by a GitHub Actions job.
 
@@ -669,8 +682,9 @@ checked by `lean proofs/Domain.lean` (the version is in
   k*f <= 0` with `m > 0`, `k >= 0` gives `d <= 0`).
 - The roundings: dividing by a gcd, rounding a bound down onto a residue
   class, and the two forms in which a fact is recorded.
-- Remainders: `e mod m <= e` and `= e` in range, `e mod m <= e' mod M`, and the
-  two rewritings `_residue` uses.
+- Remainders: `e mod m <= e` and `= e` in range, `e mod m <= e' mod M`,
+  `e mod m + (-e - 1) mod m = m - 1`, `(a + b) mod m <= a mod m + b` for
+  `b >= 0`, and the two rewritings `_residue` uses.
 - Of the semantics: the exact right shift, the quotient scaled back, what
   `fit` keeps of a congruence, the hull of two values.
 
@@ -776,10 +790,17 @@ function certified.
   everyday functions were written without trying them first (searches, sorts, a
   merge, filters, parsers, checksums, a small matrix product) and built at the
   nine settings, with SSE2 and for AVX2. Of those 576 builds 372 verified, and
-  557 once loops with several counters, loops that end by themselves, loops entered at two places and the
-  tails of vectorized loops were supported, which those failures led to. So expect a safe function to be rejected now and then. Not followed yet,
-  among others: clang's merge where it is unrolled for AVX2, an unrolled loop in another, an index that wraps round in a byte. `tests/programs/relate.c` has many of
-  the 32, with the settings that fail listed in `tests/common.py`.
+  561 once loops with several counters, loops that end by themselves, loops
+  entered at two places and the tails of vectorized loops were supported, which
+  those failures led to. So a second set was written the same way: 40 more
+  functions (base64, run lengths, UTF-8, hashes, string and bit operations, big
+  numbers, pixels, more sorts, a sieve). Of its 720 builds **568 verified (79%)
+  before anything was changed for them**: that is what to expect of code the
+  analyzer has not met. 688 (96%) do now. Seven functions with a mistake in
+  them, built likewise, are all rejected. Not followed yet, among others: stores chosen by a vector comparison without masked moves, some
+  loops unrolled inside another, an index that wraps round in a byte.
+  `tests/programs/relate.c` and `everyday.c` have many of these functions, with
+  the settings that fail listed in `tests/common.py`.
 - **A count kept as the low 32 bits of an address** (gcc `-O2`'s scalar tail
   after a vectorized loop over a 32-bit count: `sub edx, edi` before it,
   `lea eax, [rdx+rdi]` in it) is followed: an address known exactly, cut to
@@ -787,7 +808,7 @@ function certified.
   low half of a count less an address, and the result is in range.
 - **Only `and rsp, -16` and `-32`** of the stack alignments are followed, not
   `-64`, and only where the contract says `aligned`.
-- **Only the first `cmov` and the first `setcc`** after a certified point is split; a later one in
+- **Only the first `cmov` and the first two `setcc`** after a certified point are split; a later one in
   the same block gives the hull of its two values.
 - **Cases are bounded.** The analyzer keeps at most 16 at a point (31
   when they are the turns of a loop), and gives up

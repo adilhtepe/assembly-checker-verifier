@@ -561,6 +561,8 @@ def gen_avx(rnd, avx2):
         m, form, nds, l0, l1 = AVX[key]
         if kind == 'l':  # without VEX: registers 0-2 (9 would need a REX prefix: the decoder test has those)
             reg, rm = rnd.randrange(3), rnd.randrange(3)
+            if form == 'rxi':
+                return ['.byte ' + ','.join('0x%02x' % b for b in [int(pfx, 16), 0x0F, op, 0xC0 | rnd.choice([0, 2]) << 3 | rm, rnd.randrange(256)])]
             if form in ('ri', 'xri'):
                 rm = rnd.choice([0, 1] if form == 'ri' else [7, 6, 2])
                 mem = False
@@ -587,19 +589,21 @@ def gen_avx(rnd, avx2):
                                                              ik, idx, scale, dk, mask)]
         fp = m in ('vbroadcastss', 'vbroadcastsd', 'vbroadcastf128', 'vpermilps', 'vpermilpd', 'vperm2f128',
                    'vblendps', 'vblendpd', 'vinsertf128', 'vextractf128', 'vextractps', 'vinsertps', 'vblendvps',
-                   'vblendvpd', 'vptest', 'vmovddup', 'vmovsldup', 'vmovshdup', 'vlddqu', 'vmaskmovps', 'vmaskmovpd')
+                   'vblendvpd', 'vptest', 'vhaddps', 'vhaddpd', 'vhsubps', 'vhsubpd', 'vaddsubps', 'vaddsubpd', 'vmovddup', 'vmovsldup', 'vmovshdup', 'vlddqu', 'vmaskmovps', 'vmaskmovpd')
         Ls = [L for L in (0, 1) if (l1 if L else l0) is not None and (avx2 or fp or L == 0)]
         if m in ('vpermps', 'vpermd', 'vpermq', 'vpermpd', 'vpsrlvd', 'vpsrlvq', 'vpsllvd', 'vpsllvq', 'vpsravd',
                  'vpbroadcastb', 'vpbroadcastw', 'vpbroadcastd', 'vpbroadcastq', 'vpblendd', 'vpmaskmovd', 'vpmaskmovq') and not avx2 \
                 or m in FMA and not avx2:
             continue
-        if not Ls:
+        if not Ls or avx2 and m[:3] in ('vha', 'vhs', 'vad'):  # (qemu's choice between two NaNs is not a processor's)
             continue
         L = rnd.choice(Ls)
         if m in ('vbroadcastss', 'vbroadcastsd') and not avx2:
             mem = True  # (from a register: AVX2)
         if form in ('xm', 'mxm'):
             mem = True
+        if form == 'rxi':
+            return [vex_bytes(rnd, mp, pfx, op, w, L, nds, rnd.choice([0, 8, 9]), x(), [rnd.randrange(256)])]
         if form in ('ri', 'xri'):
             g = rnd.choice([0, 8, 9]) if form == 'ri' else rnd.choice([7, 6, 2])
             return [vex_bytes(rnd, mp, pfx, op, w, L, nds, x(), g, [rnd.randrange(256)])]

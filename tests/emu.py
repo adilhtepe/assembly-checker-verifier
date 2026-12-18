@@ -6,7 +6,7 @@ is inside the abstract value the verifier computed, and that no access leaves
 the memory the contract grants.
 """
 from math import gcd
-from mcv.domain import derived, quotient, srange, Aff, Val, LOOP_SYMS
+from mcv.domain import derived, quotient, srange, Aff, Val, LOOP_SYMS, loop_syms
 from mcv.semantics import Ctx, initial_state, step, STACK, bool_fact
 from mcv.x86 import REGS, RAX, RCX, RDX, RSP, RBP, RSI, RDI, decode, Insn, X87_MNEMONICS
 from mcv.sse import MNEMONICS as SSE_MNEMONICS, VEX_MNEMONICS, COMPARES as SSE_COMPARES, LEGACY, LEGACY_MNEMONICS
@@ -488,7 +488,7 @@ def _bind(inv, defs, cpu, bases, syms, where):
     while todo:
         # a definition may rest on other loop symbols: bind those first
         v, r = next(((v, r) for v, r in sorted(todo.items())
-                     if not any(x in todo and x != v for x, _ in inv.regs[r].iv.lo.t)), (None, None))
+                     if not any(y in todo and y != v for x, _ in inv.regs[r].iv.lo.t for y in loop_syms(x))), (None, None))
         if v is None:
             raise SoundnessBug('%s: circular loop symbol definitions' % where)
         del todo[v]
@@ -505,7 +505,7 @@ def _bind(inv, defs, cpu, bases, syms, where):
         def allowed(x):
             syms[v] = x
             return all(_eval(f, syms) <= 0 for f in inv.env.get('<=', ())
-                       if not any(y in todo or y in LOOP_SYMS and y not in syms for y, _ in f.t))
+                       if not any(z in todo or z not in syms for y, _ in f.t for z in loop_syms(y)))
         syms[v] = next((x for x in ok if allowed(x)), ok[0])
 
 

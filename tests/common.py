@@ -30,6 +30,8 @@ KNOWN_GAPS = {  # (compiler setting, function)
     # relate.c: a vectorized copy after a merge; a loop unrolled inside another
     ('gcc-O3', 'dedupe'), ('clang-O2-unroll', 'merge'), ('clang-O3', 'merge'),
     ('clang-O2-unroll', 'selsort'), ('clang-O3', 'selsort'),
+    # everyday.c, clang 18: unrle; sieve (each of sixteen bytes set by an element of a vector comparison)
+    ('clang-Os', 'unrle'), ('clang-Os', 'sieve'),
 }
 
 _dir = tempfile.TemporaryDirectory(prefix='mcv-test-')

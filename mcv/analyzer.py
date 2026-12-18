@@ -530,8 +530,9 @@ def _loopy(x):
 def _solve(st, depth=0, syms=LOOP_SYMS):
     """Use what the path has found a loop symbol equal to (typically at a loop exit) to remove it."""
     for f in st.env.get('<=', ()) if depth < 4 else ():
-        for x, q in f.t:
-            if x in syms and leq(Aff(0), f, st.env):  # f <= 0 and f >= 0: f is zero
+        for x, q in sorted(f.t, key=lambda t: -abs(t[1])):  # (16*v3 = v2 - 16: v3 goes, and v2 stays a name)
+            if x in syms and not any(y != x and x in loop_syms(y) for y, _ in f.t) and leq(Aff(0), f, st.env):  # f <= 0 and f >= 0: f is zero
+                # (not by a fact that speaks of a remainder of x too: that would outlive x, and say nothing then)
                 def drop(e):  # subtract the multiple of f that cancels x
                     k = dict(e.t).get(x, 0) if e is not None else 0
                     return e - f.scale(k // q) if k and k % q == 0 else e
@@ -944,7 +945,7 @@ def _propose(sym, base, body, incoming, around, spare=None, own=False):
     return pin, defs
 
 
-SHORT, LONG = 5000, 120000  # the work a try at relating several counters may take: before the bolder joins, and after
+SHORT, LONG = 5000, 300000  # the work a try at relating several counters may take: before the bolder joins, and after
 
 
 def by_turns(fn, contract, callees, extra):
@@ -1634,6 +1635,8 @@ class _HELPERS:
     """What relations.py uses of this module."""
     TYPE_BOUNDS, join, solve, project = TYPE_BOUNDS, staticmethod(join), staticmethod(_solve), staticmethod(_project)
     defs, refuted, forget = staticmethod(_defs), staticmethod(_refuted), staticmethod(_forget)
+    accepted = staticmethod(lambda *a: _accepted(*a))
+    pushed = staticmethod(lambda d, env: _slack(d, env, env.get('<=', ())) > 0 and _pushed(d, env))
 
     @staticmethod
     def known(v, st):

@@ -303,7 +303,7 @@ def decode(code, off, addr, end=None):
                     raise Unsupported('%s between registers' % mnem)
                 if mp == 1 and op in (0x12, 0x16):
                     mnem = {'vmovlps': 'vmovhlps', 'vmovhps': 'vmovlhps'}.get(mnem, mnem)
-            elif form == 'rxr':
+            elif form in ('rxr', 'rxi'):
                 raise Unsupported('%s with a memory operand' % mnem)
             if nds == 2:
                 nds = int(rm[0] == 'r')
@@ -319,7 +319,7 @@ def decode(code, off, addr, end=None):
                 ops = (K(rm, 'r', size), ('x', reg), ('i', imm(1)))
             elif form == 'xri':
                 ops = (dst,) + extra + (K(rm, 'r', size), ('i', imm(1)))
-            elif form == 'xxi':
+            elif form in ('xxi', 'rxi'):
                 ops = (dst,) + extra + (src, ('i', imm(1)))
             elif form == 'xx4':
                 k = imm(1) & 0xFF

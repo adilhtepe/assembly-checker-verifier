@@ -223,12 +223,21 @@ def execute(ins, c, read_rm, write_rm, mem_read, mem_write, ea):
     elif m == 'vptest':
         a, b = full(ops[0]), full(ops[1])
         c.zf, c.cf, c.sf, c.of, c.pf = a & b == 0, b & ~a == 0, False, False, False
+    elif m[1:-2] in ('hadd', 'hsub', 'addsub'):
+        n = 4 if m[-1] == 's' else 8
+
+        def f(a, b):
+            if m[1:-2] == 'addsub':  # (the even elements are subtracted)
+                return join([emu_sse.fop('add' if i % 2 else 'sub', x, y, n) for i, (x, y) in enumerate(zip(lanes(a, n), lanes(b, n)))], n)
+            q = lanes(a, n) + lanes(b, n)
+            return join([emu_sse.fop(m[2:5], q[i], q[i + 1], n) for i in range(0, len(q), 2)], n)
+        setv(d, halves(f, full(ops[1]), full(ops[2])))
     elif m in ('vpextrb', 'vpextrw', 'vpextrd', 'vpextrq', 'vextractps'):
         n = {'b': 1, 'w': 2, 'd': 4, 'q': 8, 's': 4}[m[-1]]
         v = lanes(c.x[ops[1][1]], n)[ops[2][1] % (16 // n)]
         write_rm(d, v, d[5] if d[0] == 'm' else d[2])
-    elif m in ('vpinsrb', 'vpinsrd', 'vpinsrq'):
-        n = {'b': 1, 'd': 4, 'q': 8}[m[-1]]
+    elif m in ('vpinsrb', 'vpinsrw', 'vpinsrd', 'vpinsrq'):
+        n = {'b': 1, 'w': 2, 'd': 4, 'q': 8}[m[-1]]
         q = lanes(c.x[ops[1][1]], n)
         q[ops[3][1] % (16 // n)] = read_rm(ops[2]) & ((1 << (8 * n)) - 1)
         setv(d, join(q, n))

@@ -99,6 +99,11 @@ pub struct State {
     /// vector register -> every element of 1, 2, 4 and 8 bytes of it, read as unsigned, is at most that
     /// (what a widening move, a mask or a shift leaves). Not part of invariants.
     pub small: Vec<(u8, [Int; 4])>,
+    /// (flags with no registers, condition code): unsigned comparisons of two numbers that held on this path
+    /// and said little when made, the most recent four. The symbols stand for the same integers all along a
+    /// walk, so each still holds of those values: it is applied again whenever the path learns more.
+    /// Not part of invariants.
+    pub past: Vec<(Rc<Flags>, u8)>,
 }
 
 /// One side of a comparison of lanes: an expression, or what a general register holds now plus a number.
@@ -142,7 +147,7 @@ fn del<K: PartialEq, V>(v: &mut Vec<(K, V)>, k: &K) {
 
 impl State {
     pub fn new(regs: Vec<Val>, stack: Vec<(Int, (u8, Val))>, env: Env) -> State {
-        State { regs, stack, env, flags: None, bools: vec![], copies: vec![], quot: vec![], table: vec![], mem: vec![], vec: vec![], lanes: vec![], small: vec![] }
+        State { regs, stack, env, flags: None, bools: vec![], copies: vec![], quot: vec![], table: vec![], mem: vec![], vec: vec![], lanes: vec![], small: vec![], past: vec![] }
     }
 }
 
@@ -189,7 +194,7 @@ pub struct Ctx<'a> {
     pub contract: Rc<Contract>,
     pub bounds: Vec<(u64, u64)>,
     pub split: Cell<bool>,
-    pub fork: Cell<bool>,
+    pub fork: Cell<u32>,
     pub frame: Int,
     pub regions: Vec<(Sym, (Aff, bool))>,
     pub callees: &'a Callees<'a>,
@@ -273,7 +278,7 @@ impl<'a> Ctx<'a> {
             }
         }
         let frame = contract.frame;
-        Ok(Ctx { contract, bounds, split: Cell::new(false), fork: Cell::new(false), frame, regions, callees, image, data, grants, layouts, ro, objtype, shared, names })
+        Ok(Ctx { contract, bounds, split: Cell::new(false), fork: Cell::new(0), frame, regions, callees, image, data, grants, layouts, ro, objtype, shared, names })
     }
 
     /// Does a jump to target leave the function? (Then it is a tail call.)
@@ -387,6 +392,48 @@ fn instantiate(s: &State, i: &State, defs: &[(Sym, u8)]) -> Option<Vec<(Sym, Aff
     Some(sub)
 }
 
+/// s with a symbol of its own for each register that defines a loop symbol of i and whose value s does not
+/// know exactly: wN for the integer that register N holds. A word described by an interval is, modulo
+/// 2**64, some integer between its ends; any word of a number or of a pointer into a region is some integer
+/// of FULL. No invariant can speak of wN: it is gone once s is compared with i.
+fn named(s: &State, i: &State, defs: &[(Sym, u8)]) -> Option<State> {
+    let mut rs: Vec<u8> = defs.iter().map(|d| d.1).collect();
+    rs.sort();
+    rs.dedup();
+    let mut out: Option<State> = None;
+    for r in rs {
+        let v = out.as_ref().unwrap_or(s).regs[r as usize].clone();
+        if v.iv.st == 0 || typed(v.reg) || v.reg != i.regs[r as usize].reg {
+            continue;
+        }
+        let o = out.get_or_insert_with(|| {
+            let mut o = State::new(s.regs.clone(), s.stack.clone(), s.env.clone());
+            o.bools = s.bools.clone();
+            o.lanes = s.lanes.clone();
+            o
+        });
+        let w = sym(&format!("w{}", r));
+        let x = Aff::var(w, 1);
+        match (&v.iv.lo, &v.iv.hi) {
+            (Some(lo), Some(hi)) => {
+                o.env = o.env.with(Key::Range(w), Entry::Pair(amin(lo, &s.env), amax(hi, &s.env)));
+                o.env = add_fact(&o.env, &lo.sub(&x));
+                o.env = add_fact(&o.env, &x.sub(hi));
+            }
+            _ => o.env = o.env.with(Key::Range(w), Entry::Pair(FULL.0, FULL.1)),
+        }
+        let group = get(&s.copies, &r).copied();
+        for q in 0..16u8 {
+            // (and for the registers known to hold the same word)
+            let u = &o.regs[q as usize];
+            if q == r || group.is_some() && get(&s.copies, &q).copied() == group && u.reg == v.reg && u.iv.st != 0 {
+                o.regs[q as usize] = Val { reg: v.reg, iv: exact(x.clone()) };
+            }
+        }
+    }
+    out
+}
+
 /// (condition, width, register) if the low byte of r is 1 exactly when that condition held for
 /// `test register, register` at that width, register unchanged since; else None.
 pub fn bool_fact(st: &State, r: u8) -> Option<(u8, u8, u8)> {
@@ -405,6 +452,8 @@ pub fn bool_fact(st: &State, r: u8) -> Option<(u8, u8, u8)> {
 pub fn entails(s: &State, i: &State, defs: &[(Sym, u8)]) -> Option<String> {
     let owned: State;
     let mut i = i;
+    let with_names = if defs.is_empty() { None } else { named(s, i, defs) };
+    let s = with_names.as_ref().unwrap_or(s);
     if !defs.is_empty() {
         let sub = match instantiate(s, i, defs) {
             Some(sub) => sub,
@@ -1117,7 +1166,15 @@ fn write(st: &mut State, cx: &Ctx, op: &Op, v: &Val, size: u8) -> Res<()> {
                 // upper bits are preserved: precise only if they are known zero
                 let old = &st.regs[*i as usize];
                 let keep = old.reg.is_none() && within(&old.iv, 0, (1 << (8 * size as u32)) - 1, &st.env);
-                let f = if keep { fit(v, size, &st.env) } else { top() };
+                let mut f = fit(v, size, &st.env);
+                if !keep {
+                    // (of the whole register, that much is known: what it is modulo 2**8 or 2**16)
+                    f = if f.iv.st == 0 && f.reg.is_none() {
+                        Val { reg: None, iv: iv(None, None, 1 << (8 * size as u32), f.iv.lo) }
+                    } else {
+                        top()
+                    };
+                }
                 set_reg(st, cx, *i, f)
             }
         }
@@ -1340,6 +1397,19 @@ fn refine_bits(env: &Env, name: Sym, mask: Int, e: &Aff, zero: bool) -> Option<E
     env
 }
 
+/// The low byte or two of v, where that much of it is a known number and nothing is of the rest.
+fn low_number(v: &Val, w: u8) -> Val {
+    if w < 4 && v.reg.is_none() && v.iv.lo.is_none() && v.iv.st > 1 {
+        let m: Int = 1 << (8 * w as u32);
+        if let (0, Some(an)) = (v.iv.st % m, &v.iv.an) {
+            if an.t.is_empty() {
+                return vconst(fmod(an.c, m));
+            }
+        }
+    }
+    v.clone()
+}
+
 fn alu(m: &str, a: &Val, b: &Val, w: u8, same: bool, env: &EnvData) -> Val {
     if m == "add" {
         return vadd(a, b);
@@ -1347,6 +1417,7 @@ fn alu(m: &str, a: &Val, b: &Val, w: u8, same: bool, env: &EnvData) -> Val {
     if m == "sub" {
         return if same { zero() } else { vsub(a, b) };
     }
+    let (a, b) = (&low_number(a, w), &low_number(b, w));
     let (ca, cb) = (const_of(a), const_of(b));
     if let (true, Some(ca), Some(cb)) = (matches!(m, "and" | "or" | "xor"), ca, cb) {
         // two numbers: bit by bit, in w bytes
@@ -1526,7 +1597,23 @@ fn assumed(f: &Option<Rc<Flags>>, cc: u8) -> Option<Rc<Flags>> {
     })
 }
 
-pub fn refine(mut st: State, cx: &Ctx, cc: u8) -> Option<State> {
+pub fn refine(st: State, cx: &Ctx, cc: u8) -> Option<State> {
+    let mut st = refine_once(st, cx, cc, true)?;
+    if st.past.is_empty() {
+        return Some(st);
+    }
+    // (what was learnt may let an earlier comparison say more: each is assumed again)
+    let f = st.flags.clone();
+    for (g, c) in st.past.clone() {
+        st.flags = Some(g);
+        st = refine_once(st, cx, c, false)?;
+    }
+    st.flags = f;
+    Some(st)
+}
+
+/// refine, without what st.past says; keep: whether to add this comparison to st.past.
+fn refine_once(mut st: State, cx: &Ctx, cc: u8, keep: bool) -> Option<State> {
     let f = match (&st.flags, rel_of(cc)) {
         (Some(f), Some(_)) => f.clone(),
         _ => return Some(st),
@@ -1550,7 +1637,7 @@ pub fn refine(mut st: State, cx: &Ctx, cc: u8) -> Option<State> {
                     }
                     if rel == "eq" || *alone {
                         st.flags = Some(flags.clone());
-                        st = refine(st, cx, *icc ^ (rel == "eq") as u8)?;
+                        st = refine_once(st, cx, *icc ^ (rel == "eq") as u8, keep)?;
                         st.flags = Some(f.clone());
                     }
                     continue;
@@ -1583,7 +1670,7 @@ pub fn refine(mut st: State, cx: &Ctx, cc: u8) -> Option<State> {
         };
         // sub sets the flags cmp would: an ordering condition compares the operands as they were
         st.flags = Some(Rc::new(Flags { w, ra: Loc::None, va: sa, rb: Loc::None, vb: sb, cmp: true, par: vec![] }));
-        let mut st = refine(st, cx, cc)?;
+        let mut st = refine_once(st, cx, cc, keep)?;
         st.flags = Some(f);
         return Some(st);
     }
@@ -1612,8 +1699,9 @@ pub fn refine(mut st: State, cx: &Ctx, cc: u8) -> Option<State> {
         }
     } else if eqne {
         // (two pointers into one region are the same word exactly when their offsets are,
-        // wherever they point: only ordering needs them to lie inside it)
-        if !(within(&a, -h, h - 1, &env) && within(&b, -h, h - 1, &env)) && !(within(&a, 0, m - 1, &env) && within(&b, 0, m - 1, &env)) {
+        // wherever they point: only ordering needs them to lie inside it; and where two words
+        // differ, so do the integers they are modulo 2**64, whatever the range of those)
+        if !(rel == "ne" && a.st == 0 && b.st == 0) && !(within(&a, -h, h - 1, &env) && within(&b, -h, h - 1, &env)) && !(within(&a, 0, m - 1, &env) && within(&b, 0, m - 1, &env)) {
             return Some(st);
         }
     } else if signed {
@@ -1623,6 +1711,16 @@ pub fn refine(mut st: State, cx: &Ctx, cc: u8) -> Option<State> {
     } else if within(&a, -h, -1, &env) && within(&b, -h, -1, &env) {
         // (both negative: as unsigned words both are 2**(8*w) more, in the same order)
     } else {
+        if !within(&b, 0, m - 1, &env) || !within(&a, 0, m - 1, &env) {
+            // (says little now: it is kept, to say more once the path knows more of these two numbers)
+            let g = Rc::new(Flags { w, ra: Loc::None, va: f.va.clone(), rb: Loc::None, vb: f.vb.clone(), cmp: true, par: vec![] });
+            if keep && va.reg.is_none() && kind_cmp && !st.past.iter().any(|(x, y)| **x == *g && *y == cc) {
+                st.past.push((g, cc));
+                if st.past.len() > 4 {
+                    st.past.remove(0);
+                }
+            }
+        }
         if !within(&b, 0, m - 1, &env) {
             return Some(st);
         }
@@ -1630,7 +1728,12 @@ pub fn refine(mut st: State, cx: &Ctx, cc: u8) -> Option<State> {
             if w != 8 {
                 return Some(st);
             }
-            a = iv(Some(Aff::num(0)), None, 1, None); // a <u b <= 2**64-1: the word itself is the witness
+            if a.st == 0 && within(&a, -h, h - 1, &env) && within(&b, 0, h - 1, &env) {
+                // (below what has no sign bit it has none: it is not negative)
+                env = constrain_le0(&a.lo.as_ref().unwrap().neg(), &env)?;
+            } else {
+                a = iv(Some(Aff::num(0)), None, 1, None); // a <u b <= 2**64-1: the word itself is the witness
+            }
         }
     }
     let (a2, b2): (Interval, Interval);
@@ -2465,7 +2568,17 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
                 let xs = [amin(a.iv.lo.as_ref().unwrap(), &env), amax(a.iv.hi.as_ref().unwrap(), &env)];
                 let ys = [amin(b.iv.lo.as_ref().unwrap(), &env), amax(b.iv.hi.as_ref().unwrap(), &env)];
                 let c: Vec<Int> = xs.iter().flat_map(|x| ys.iter().map(move |y| x * y)).collect();
-                r = Val { reg: None, iv: rng(*c.iter().min().unwrap(), *c.iter().max().unwrap()) };
+                let mut lo = Aff::num(*c.iter().min().unwrap());
+                let (la, lb) = (a.iv.lo.as_ref().unwrap(), b.iv.lo.as_ref().unwrap());
+                if amin(la, &env) >= 0 && amin(lb, &env) >= 0 {
+                    // (neither is negative: at least the one, if the other is not 0, or is the same number)
+                    if !la.t.is_empty() && (amin(lb, &env) > 0 || a == b && a.iv.st == 0) {
+                        lo = la.clone();
+                    } else if !lb.t.is_empty() && amin(la, &env) > 0 {
+                        lo = lb.clone();
+                    }
+                }
+                r = Val { reg: None, iv: iv(Some(lo), Some(Aff::num(*c.iter().max().unwrap())), 1, None) };
             }
             let r = fit(&r, w, &env);
             write(&mut st, cx, &ops[0], &r, w)?;
@@ -2579,12 +2692,12 @@ pub fn step(ins: &Insn, mut st: State, cx: &Ctx) -> Res<Succ> {
             let f = st.flags.clone();
             let cond = |p: &Par| matches!(p, Par::Cond(_));
             let mut ways = Vec::new();
-            if f.as_ref().is_some_and(|f| cx.fork.get() || f.par.iter().any(cond)) {
+            if f.as_ref().is_some_and(|f| cx.fork.get() > 0 || f.par.iter().any(cond)) {
                 let (taken, skipped) = (refine(st.clone(), cx, cc), refine(st.clone(), cx, cc ^ 1));
                 let both = taken.is_some() && skipped.is_some();
-                if !both || cx.fork.get() {
-                    // (the first of a walk: as at a cmov)
-                    cx.fork.set(cx.fork.get() && !both);
+                if !both || cx.fork.get() > 0 {
+                    // (as at a cmov)
+                    cx.fork.set(cx.fork.get() - both as u32);
                     for (s, v, c) in [(taken, 1, cc), (skipped, 0, cc ^ 1)] {
                         if let Some(mut s) = s {
                             s.flags = assumed(&f, c);
@@ -3561,7 +3674,8 @@ fn sse_step(ins: &Insn, mut st: State, cx: &Ctx, mut vec: Vec<(u8, Words)>) -> R
         let k: Int = match m.strip_prefix('v').unwrap_or(m) {
             "movmskps" => 15,
             "movmskpd" => 3,
-            "pmovmskb" => 0xFFFF,
+            "pmovmskb" | "pextrw" => 0xFFFF,
+            "pextrb" => 0xFF,
             _ => 0,
         };
         // (a ymm register has twice the sign bits)

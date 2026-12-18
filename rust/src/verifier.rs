@@ -15,6 +15,7 @@ use crate::json::Json;
 use crate::semantics::{entails, initial_state, step, Ctx, Flags, Lane, Lanes, Loc, State, YMM};
 use crate::x86::{fmt, CC, REGS};
 
+const FORKS: u32 = 3; // setccs that may split a walk started from one invariant
 const MAX_CASES: usize = 32; // invariants at one certified offset
 
 type Inv = (State, Vec<(Sym, u8)>);
@@ -334,9 +335,9 @@ pub fn verify_function(func: &Function, contract: &Rc<Contract>, callees: &Calle
         points.insert(func.addr, vec![(init, vec![])]);
     }
 
-    // Each invariant of each certified offset starts a walk. Its first cmov may split it in two, and its first setcc:
-    // the second half falls through the instructions the first went over after the split. So an
-    // instruction is run at most four times for each invariant of the offset its walk starts from.
+    // Each invariant of each certified offset starts a walk. Its first cmov may split it in two, and a setcc may three
+    // times (the first, and the next one on either way): the second half falls through the instructions the first went over after the split. So an
+    // instruction is run at most five times for each invariant of the offset its walk starts from.
     let mut seen: HashSet<u64> = HashSet::new();
     let starts: Vec<u64> = points.keys().copied().collect();
     for start in starts {
@@ -345,7 +346,7 @@ pub fn verify_function(func: &Function, contract: &Rc<Contract>, callees: &Calle
         for c in 0..ncases {
             let mut walks: Vec<(u64, State)> = vec![(start, points[&start][c].0.clone())];
             cx.split.set(true);
-            cx.fork.set(true);
+            cx.fork.set(FORKS);
             while let Some((mut pc, mut st)) = walks.pop() {
                 loop {
                     if !func.holds(pc) {

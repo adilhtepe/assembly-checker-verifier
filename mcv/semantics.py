@@ -33,10 +33,10 @@ class Violation(Exception):
 
 
 class State:
-    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot', 'table', 'mem', 'vec', 'lanes', 'small')
+    __slots__ = ('regs', 'stack', 'env', 'flags', 'bools', 'copies', 'quot', 'table', 'mem', 'vec', 'lanes', 'small', 'past')
 
     def __init__(self, regs, stack, env, flags=None, bools=None, copies=None, quot=None, table=None, mem=None,
-                 vec=None, lanes=None, small=None):
+                 vec=None, lanes=None, small=None, past=()):
         self.regs = regs    # 16 Vals
         self.stack = stack  # entry-rsp-relative offset -> (size, Val)
         self.env = env      # symbol -> (lo, hi)
@@ -76,11 +76,16 @@ class State:
         # vector register -> four numbers: every element of 1, 2, 4 and 8 bytes of it, read as unsigned, is at
         # most that (what a widening move, a mask or a shift leaves). Not part of invariants.
         self.small = small or {}
+        # ((width, None, valA, None, valB, 'cmp', None), condition code): unsigned comparisons of two numbers that
+        # held on this path and said little when made (a sign was unknown), the most recent four. The symbols
+        # stand for the same integers all along a walk, so each still holds of those values: it is applied again
+        # whenever the path learns more. Not part of invariants.
+        self.past = past
 
     def copy(self):
         return State(list(self.regs), dict(self.stack), self.env, self.flags, dict(self.bools), dict(self.copies),
                      dict(self.quot), dict(self.table), dict(self.mem), dict(self.vec), dict(self.lanes),
-                     dict(self.small))
+                     dict(self.small), self.past)
 
 
 class Ctx:
@@ -88,7 +93,7 @@ class Ctx:
         self.contract = contract
         self.bounds = bounds             # [(start, end)] of the function's code (its parts), if known
         self.split = False               # may the next cmov split the walk in two? (the walker says)
-        self.fork = False                # may the next setcc?
+        self.fork = 0                    # how many times may a setcc, from here on?
         self.frame = contract.frame
         self.regions = dict(contract.own_regions)  # name -> (size Aff in entry symbols, writable)
         self.callees = callees           # address -> Contract
@@ -202,6 +207,36 @@ def _instantiate(s, i, defs):
     return sub
 
 
+def named(s, i, defs):
+    """s with a symbol of its own for each register that defines a loop symbol of i and whose value s does not
+    know exactly (a length read from memory, say): wN for the integer that register N holds.
+
+    A word described by an interval is, modulo 2**64, some integer between its ends; any word of a number or
+    of a pointer into a region is some integer of FULL (modulo 2**64). So there is an integer to give the name
+    to in every machine state that s describes, and what is recorded of it holds. No invariant can speak of
+    wN: it is gone once s is compared with i."""
+    out = None
+    for r in sorted(set(defs.values())):
+        v = (out or s).regs[r]
+        if v.iv.st == 0 or typed(v.reg) or v.reg != i.regs[r].reg:
+            continue
+        w, lo, hi = 'w%d' % r, v.iv.lo, v.iv.hi
+        if out is None:
+            out = State(list(s.regs), s.stack, dict(s.env), bools=s.bools, lanes=s.lanes)
+        if lo is None or hi is None:
+            out.env[w] = FULL
+        else:
+            out.env[w] = (amin(lo, s.env), amax(hi, s.env))
+            x = Aff(0, ((w, 1),))
+            for f in (lo - x, x - hi):
+                out.env = dict(add_fact(out.env, f))
+        for q in range(16):  # (and for the registers known to hold the same word)
+            u = out.regs[q]
+            if q == r or q in s.copies and s.copies[q] == s.copies.get(r) and u.reg == v.reg and u.iv.st != 0:
+                out.regs[q] = Val(v.reg, exact(Aff(0, ((w, 1),))))
+    return out or s
+
+
 def bool_fact(st, r):
     """(condition, width, register) if the low byte of r is 1 exactly when that condition held for
     `test register, register` (or `cmp register, 0`) at that width, register unchanged since; else None.
@@ -227,6 +262,7 @@ def entails(s, i, defs=None):
     """
     if defs:
         lanes = i.lanes
+        s = named(s, i, defs)
         sub = _instantiate(s, i, defs)
         if sub is None:
             return 'the definition of a loop symbol'
@@ -677,7 +713,10 @@ def write(st, cx, op, v, size):
     else:  # upper bits are preserved: precise only if they are known zero
         old = st.regs[op[1]]
         keep = old.reg is None and within(old.iv, 0, (1 << (8 * size)) - 1, st.env)
-        set_reg(st, cx, op[1], fit(v, size, st.env) if keep else TOP)
+        r = fit(v, size, st.env)
+        if not keep:  # (of the whole register, that much is known: what it is modulo 2**8 or 2**16)
+            r = Val(None, iv(None, None, 1 << (8 * size), r.iv.lo)) if r.iv.st == 0 and r.reg is None else TOP
+        set_reg(st, cx, op[1], r)
 
 
 def regof(op):
@@ -827,11 +866,19 @@ def refine_bits(env, item, zero):
     return env
 
 
+def low_number(v, w):
+    """The low byte or two of v, where that much of it is a known number and nothing is of the rest."""
+    if w < 4 and v.reg is None and v.iv.lo is None and v.iv.st > 1 and v.iv.st % (1 << (8 * w)) == 0 and not v.iv.an.t:
+        return vconst(v.iv.an.c % (1 << (8 * w)))
+    return v
+
+
 def alu(m, a, b, w, same, env):
     if m == 'add':
         return vadd(a, b)
     if m == 'sub':
         return ZERO if same else vsub(a, b)
+    a, b = low_number(a, w), low_number(b, w)
     ca, cb = const_of(a), const_of(b)
     if m in ('and', 'or', 'xor') and ca is not None and cb is not None:  # two numbers: bit by bit, in w bytes
         full = 1 << (8 * w)
@@ -935,6 +982,21 @@ def assumed(f, cc):
 
 def refine(st, cx, cc):
     """Assume condition cc holds. Returns the refined state, or None if impossible."""
+    st = _refine(st, cx, cc, True)
+    if st is None or not st.past:
+        return st
+    f = st.flags
+    for g, c in st.past:  # (what was learnt may let an earlier comparison say more: each is assumed again)
+        st.flags = g
+        st = _refine(st, cx, c, False)
+        if st is None:
+            return None
+    st.flags = f
+    return st
+
+
+def _refine(st, cx, cc, keep):
+    """refine, without what st.past says; keep: whether to add this comparison to st.past."""
     f = st.flags
     rel = REL.get(cc)
     if f is None or rel is None:
@@ -953,7 +1015,7 @@ def refine(st, cx, cc):
                 continue
             if rel == 'eq' or item[3]:
                 st.flags = item[2]
-                st = refine(st, cx, item[1] ^ (rel == 'eq'))
+                st = _refine(st, cx, item[1] ^ (rel == 'eq'), keep)
                 if st is None:
                     return None
                 st.flags = f
@@ -976,7 +1038,7 @@ def refine(st, cx, cc):
             return st
         # sub sets the flags cmp would: an ordering condition compares the operands as they were
         st.flags = (w, None, sub[1], None, sub[2], 'cmp', None)
-        st = refine(st, cx, cc)
+        st = _refine(st, cx, cc, keep)
         if st is not None:
             st.flags = f
         return st
@@ -997,8 +1059,10 @@ def refine(st, cx, cc):
             return st
     elif rel in ('eq', 'ne'):
         # (two pointers into one region are the same word exactly when their offsets
-        # are, wherever they point: only ordering needs them to lie inside it)
-        if not (within(A, -h, h - 1, env) and within(B, -h, h - 1, env)) and \
+        # are, wherever they point: only ordering needs them to lie inside it; and where two
+        # words differ, so do the integers they are modulo 2**64, whatever the range of those)
+        if not (rel == 'ne' and A.st == 0 and B.st == 0) and \
+           not (within(A, -h, h - 1, env) and within(B, -h, h - 1, env)) and \
            not (within(A, 0, m - 1, env) and within(B, 0, m - 1, env)):
             return st
     elif signed:
@@ -1007,12 +1071,22 @@ def refine(st, cx, cc):
     elif within(A, -h, -1, env) and within(B, -h, -1, env):
         pass  # (both negative: as unsigned words both are 2**(8*w) more, in the same order)
     else:
+        if not within(B, 0, m - 1, env) or not within(A, 0, m - 1, env):
+            # (says little now: it is kept, to say more once the path knows more of these two numbers)
+            g = (w, None, f[2], None, f[4], 'cmp', None)
+            if keep and va.reg is None and kind == 'cmp' and (g, cc) not in st.past:
+                st.past = (st.past + ((g, cc),))[-4:]
         if not within(B, 0, m - 1, env):
             return st
         if not within(A, 0, m - 1, env):
             if w != 8:
                 return st
-            A = iv(Aff(0), None)  # a <u b <= 2**64-1: the word itself is the witness
+            if A.st == 0 and within(A, -h, h - 1, env) and within(B, 0, h - 1, env):
+                env = constrain_le0(-A.lo, env)  # (below what has no sign bit it has none: it is not negative)
+                if env is None:
+                    return None
+            else:
+                A = iv(Aff(0), None)  # a <u b <= 2**64-1: the word itself is the witness
 
     if rel in ('lt', 'le'):
         d = -1 if rel == 'lt' else 0
@@ -1517,7 +1591,13 @@ def step(ins, st, cx):
         elif signed_ok(a, 8, env) and signed_ok(b, 8, env):
             c = [x * y for x in (amin(a.iv.lo, env), amax(a.iv.hi, env))
                  for y in (amin(b.iv.lo, env), amax(b.iv.hi, env))]
-            r = Val(None, rng(min(c), max(c)))
+            lo, la, lb = Aff(min(c)), a.iv.lo, b.iv.lo
+            if amin(la, env) >= 0 and amin(lb, env) >= 0:  # (neither is negative: at least the one, if the other is
+                if la.t and (amin(lb, env) > 0 or a == b and a.iv.st == 0):  # not 0, or is the same number)
+                    lo = la
+                elif lb.t and amin(la, env) > 0:
+                    lo = lb
+            r = Val(None, iv(lo, Aff(max(c))))
         write(st, cx, ops[0], fit(r, w, env), w)
         st.flags = None
         return nxt
@@ -1598,8 +1678,8 @@ def step(ins, st, cx):
         ways = [(st, Val(None, rng(0, 1)))]
         if f is not None and (cx.fork or any(item[0] == 'cond' for item in f[6] or ())):
             taken, skipped = refine(st.copy(), cx, ins.cc), refine(st.copy(), cx, ins.cc ^ 1)
-            if taken is None or skipped is None or cx.fork:  # (the first of a walk: as at a cmov)
-                cx.fork = cx.fork and (taken is None or skipped is None)
+            if taken is None or skipped is None or cx.fork:  # (as at a cmov)
+                cx.fork -= taken is not None and skipped is not None
                 ways = [(s, vconst(v)) for s, v in ((taken, 1), (skipped, 0)) if s is not None]
                 for s, v in ways:
                     s.flags = assumed(f, ins.cc ^ 1 ^ const_of(v))
@@ -1781,7 +1861,7 @@ def x87_step(ins, st, cx):
     return [(None, st)]
 
 
-MASKS = {'movmskps': 15, 'movmskpd': 3, 'pmovmskb': 0xFFFF}
+MASKS = {'movmskps': 15, 'movmskpd': 3, 'pmovmskb': 0xFFFF, 'pextrb': 0xFF, 'pextrw': 0xFFFF}
 
 
 # Instructions on general registers and memory that cannot touch a vector register (those that write a

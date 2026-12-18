@@ -14,7 +14,7 @@ from fractions import Fraction
 from math import gcd
 
 from . import domain
-from .domain import Aff, Val, TOP, LOOP_SYMS, loop_syms, exact, iv, amin, amax, leq, is_top, val_entails, srange, add_fact, divisible, dsym, derived, quotient, val_subst, MAX_NAME
+from .domain import typed, Aff, Val, TOP, LOOP_SYMS, loop_syms, exact, iv, amin, amax, leq, is_top, val_entails, srange, add_fact, divisible, dsym, derived, quotient, val_subst, MAX_NAME
 from .semantics import CALLEE_SAVED, State, Ctx, Violation, initial_state, step, entails
 from .x86 import REGS, RAX, RSP, Unsupported
 
@@ -25,7 +25,7 @@ WAYS = 3         # into a loop tried as its head, at most
 DEBUG = False
 COST = [0]       # (what the last one took: to set the limits by)
 FAR = 1 << 62    # a counter is supposed to stay within this
-STEPS = 60000    # instructions stepped for one function, at most
+STEPS = 100000    # instructions stepped for one function, at most
 
 
 class GiveUp(Exception):
@@ -47,6 +47,9 @@ PLAIN = WRITE | {'add', 'or', 'and', 'sub', 'xor', 'cmp', 'test', 'inc', 'dec', 
                  'jmp', 'jcc', 'nop', 'endbr64', 'cmov', 'setcc', 'push', 'bt', 'movq', 'movd', 'movups', 'movaps', 'movupd', 'movapd',
                  'movdqu', 'movdqa', 'paddq', 'paddd', 'pxor', 'por', 'pand', 'vmovdqu', 'vmovdqa', 'vmovups', 'vmovaps',
                  'vmovupd', 'vmovapd', 'vpaddq', 'vpaddd', 'vzeroupper', 'ud2', 'int3'}
+PARTS = {'imul', 'shr', 'and', 'tzcnt', 'lzcnt', 'popcnt', 'bsf', 'bsr', 'div'}
+SETS_FLAGS = {'cmp', 'test', 'sub', 'add', 'dec', 'inc', 'ucomisd', 'ucomiss', 'comisd', 'comiss', 'bt', 'and', 'or', 'xor', 'shr', 'sar', 'shl',
+              'neg', 'imul'}
 EVERY = frozenset(range(16))
 
 
@@ -72,12 +75,14 @@ def alive_before(i, live):
 
 
 class _Relations:
-    def __init__(self, fn, contract, callees, extra, helpers, way=0, apart=False):
+    def __init__(self, fn, contract, callees, extra, helpers, way=0, apart=False, named=False):
         self.fn, self.contract, self.h, self.way = fn, contract, helpers, way
         self.apart, self.several = apart, False
         self.cx = Ctx(contract, callees, strict=False, image=fn.image, bounds=fn.spans)
         self.lo, self.cache, self.steps, self.names = fn.addr, {}, 0, 0
-        self.extra = sorted(extra)
+        self.extra, self.named, self.births = sorted(extra), named, set()
+        self.asked_at = {}
+        self.solved, self.hits = {}, [0, 0]
         self.graph()
         self.live = self.alive() if apart else dict.fromkeys(self.points, EVERY)
 
@@ -124,6 +129,10 @@ class _Relations:
                 pc += i.size
                 if i.mnem in ends or pc in targets:
                     break
+        self.seen = seen
+        if self.named:
+            self.births = self.unknown(sorted(seen))
+            targets |= self.births
         self.points = targets | {self.lo}
         self.succ = {p: self.succs(p) for p in self.points}
         rev = {}
@@ -144,6 +153,110 @@ class _Relations:
         self.body, self.doors, self.asked = {}, 1, set()
         self.loops(set(self.order), rev)
         self.heads = sorted(self.body, key=lambda h: self.order[h])
+
+    def unknown(self, pcs):
+        """The points where a value known by its range only has just come about (a length read from memory, a part of
+        a word) and may go into an address, or be compared with what does: there an invariant can name it."""
+        insns, use = [self.insn(pc) for pc in pcs], set()
+        regs = lambda o: {o[1]} if o[0] in 'rh' else {r for r in o[1:3] if isinstance(r, int)} if o[0] == 'm' else set()
+        for i in insns:
+            for o in i.ops or ():
+                if o[0] == 'm' and i.mnem != 'lea':
+                    use |= regs(o)
+        while True:
+            more = set()
+            for i in insns:
+                ops = [o for o in i.ops or () if isinstance(o, tuple)]
+                if len(ops) > 1 and ops[0][0] == 'r':
+                    if ops[0][1] in use and (i.mnem == 'lea' or ops[1][0] == 'r') or i.mnem == 'cmp' and regs(ops[1]) & use:
+                        more |= regs(ops[0]) | (regs(ops[1]) if i.mnem == 'lea' or ops[1][0] == 'r' else set())
+            if more <= use:
+                break
+            use |= more
+        self.use = use
+        out, at = set(), dict(zip(pcs, insns))
+        for i in insns:
+            ops = i.ops or ()
+            if not ops or ops[0][0] != 'r' or ops[0][1] not in use or ops[0][1] == RSP:
+                continue
+            if not (i.mnem in ('mov', 'movzx', 'movsx', 'movsxd') and len(ops) > 1 and (ops[1][0] == 'm' or i.mnem != 'mov') or i.mnem in PARTS or i.mnem == 'cmov'):  # (cmov: the least of two)
+                continue
+            pc = p = i.addr + i.size
+            while pc in at and at[pc].mnem not in SETS_FLAGS:  # (a comparison made before and used after would be lost)
+                if at[pc].mnem in ('jcc', 'cmov', 'setcc', 'adc', 'sbb'):
+                    p = pc + at[pc].size
+                if at[pc].mnem in ('jmp', 'ret', 'ud2', 'int3', 'jmp_ind'):
+                    break
+                pc += at[pc].size
+            if p in at and self.needs(i.addr + i.size, ops[0][1]):
+                out.add(p)
+        return out
+
+    def needs(self, pc, r):
+        """May the value register r has at pc go into an address, or be compared, before it is replaced? Not if it is
+        only stored, or moved where nothing of that is done (a byte to fill with, in a register that was an index)."""
+        if (pc, r) in self.asked_at:
+            return self.asked_at[pc, r]
+        self.asked_at[pc, r] = out = self._needs(pc, r)
+        return out
+
+    def _needs(self, pc, r):
+        moves = ('mov', 'movzx', 'movsx', 'movsxd')
+        plain = moves + ('lea', 'movd', 'movq')
+        known = set(plain) | SETS_FLAGS | PARTS | {'jmp', 'jcc', 'nop', 'cmov', 'setcc'}
+        todo, seen = [pc], set()
+        while todo:
+            pc = todo.pop()
+            while pc not in seen:
+                seen.add(pc)
+                if len(seen) > 400 or not self.fn.holds(pc):
+                    return True
+                i = self.insn(pc)
+                if i.mnem in ('ret', 'ud2', 'int3'):
+                    break
+                ops = [o for o in i.ops or () if isinstance(o, tuple)]
+                gpr = [o for o in ops if o[0] in 'rh']
+                if i.mnem in ('div', 'idiv', 'mul') or i.mnem == 'imul' and len(ops) < 2 or i.mnem not in known and (gpr or not ops):
+                    return True  # (registers it uses besides those it names)
+                if any(o[0] == 'm' and r in (o[1], o[2]) for o in ops):
+                    return True  # (an address)
+                dst = ops[0] if ops else None
+                mine = lambda o: o[0] in 'rh' and o[1] == r
+                put = dst is not None and dst[0] == 'r' and dst[1] == r and len(ops) > 1 and (
+                    i.mnem in plain and dst[2] >= 4 and not mine(ops[1]) or i.mnem == 'xor' and ops[1] == dst)
+                read = any(mine(o) for o in ops[1:]) and not (i.mnem == 'xor' and put) or dst is not None and mine(dst) and not put
+                if read and not (i.mnem == 'mov' and dst[0] == 'm' or dst[0] in 'xy' or
+                                 i.mnem in moves and dst[0] == 'r' and dst[1] != r and dst[1] not in self.use):
+                    return True  # (compared, or worked with, or put where an address is made)
+                if put:
+                    break
+                if i.mnem == 'jmp':
+                    pc = i.target
+                    continue
+                if i.mnem == 'jcc':
+                    todo.append(i.target)
+                pc += i.size
+        return False
+
+    def christen(self, st, q, fresh):
+        """st at point q, with a symbol for each value that is known by its range only and may be used again."""
+        for r, v in enumerate(st.regs):
+            if v.iv.st == 0 or r == RSP or r not in self.live[q] & self.use or v.iv.lo is None or v.iv.hi is None or typed(v.reg):
+                continue
+            if amax(v.iv.hi, st.env) - amin(v.iv.lo, st.env) > FAR or not self.needs(q, r):
+                continue
+            w = fresh()
+            if w is None:
+                break
+            lo, hi, x = v.iv.lo, v.iv.hi, Aff(0, ((w, 1),))
+            env = dict(st.env)
+            env[w] = amin(lo, env), amax(hi, env)
+            for f in (lo - x, x - hi):
+                env = add_fact(env, f)
+            g = st.copies.get(r)
+            same = {r} | {p for p, h in st.copies.items() if h == g and st.regs[p].reg == v.reg and st.regs[p].iv.st != 0}
+            st = State([Val(v.reg, exact(x)) if p in same else u for p, u in enumerate(st.regs)], st.stack, env)
+        return st
 
     def loops(self, within, rev):
         """Finds the loops among the points within: {head: its points}, in self.body. A loop is a set of points each of
@@ -229,7 +342,7 @@ class _Relations:
     def walk(self, p, st, cmps=None):
         """Where the walk from point p in state st leads: [(point, state)]. As the verifier goes, with one cmov split."""
         out, walks = [], [(p, st.copy())]
-        self.cx.split = self.cx.fork = True
+        self.cx.split, self.cx.fork = True, 3
         while walks:
             pc, st = walks.pop()
             while st is not None:
@@ -266,7 +379,9 @@ class _Relations:
                         if p in self.body[q]:
                             continue  # (round the inner loop: what it was entered with stands for this)
                         if not self.over_at_once(q, [s], depth):
-                            s = self.inner(q, s, depth + 1)
+                            s = self.inner(q, self.christen(s, q, self.fresh) if self.named else s, depth + 1)
+                    elif q in self.births:
+                        s = self.christen(s, q, self.fresh)
                     todo.append((q, s))
                 if len(out) + len(todo) > PATHS:
                     raise GiveUp()
@@ -291,7 +406,21 @@ class _Relations:
     def inner(self, q, st, depth):
         if depth > 2:
             raise GiveUp()
-        return self.solve(q, [st], depth)[0]
+        # (asked again and again as the loop around is solved, often with nothing changed)
+        key = (q, depth, tuple(st.regs), tuple(sorted(st.stack.items())), tuple(sorted(st.env.items(), key=lambda x: x[0])))
+        out = self.solved.get(key)
+        self.hits[out is not None] += 1
+        if out is None:
+            try:
+                out = self.solve(q, [st], depth)[0]
+            except GiveUp:
+                if self.steps <= STEPS:
+                    self.solved[key] = GiveUp
+                raise
+            self.solved[key] = out
+        elif out is GiveUp:
+            raise GiveUp()
+        return out.copy()
 
     # ------------------------------------------------------------ one loop
 
@@ -318,7 +447,10 @@ class _Relations:
                             lo = max(lo, amin(rest, env))
                         if lo <= hi:
                             env[x] = (lo, hi)
-        have = [f for f in old + many if amax(f, env) > 0]
+        have = []
+        for f in old + many:  # (not what another one says by itself: x < 4*n next to x < n)
+            if amax(f, env) > 0 and not any(amax(f - g, env) <= 0 for g in have):
+                have = [g for g in have if amax(g - f, env) > 0] + [f]
         if have:
             env['<='] = tuple(have)
         return State(list(st.regs), dict(st.stack), env)
@@ -336,8 +468,8 @@ class _Relations:
     def guess(self, f, entries, at, out, near=(1, 0, -1)):
         ds = [f.subst(sub) for sub in at]
         first = [-max(d.c for d in ds)] if all(not d.t for d in ds) else \
-            [-max(amax(d, e.env) for d, e in zip(ds, entries))] if len(f.t) == 1 else []
-        first = [c for c in first if abs(c) < 1 << 40]
+            [-max(amax(d, e.env) for d, e in zip(ds, entries))] if len(f.t) == 1 or self.apart else []
+        first = [c for c in first if abs(c) < (1 << 40 if len(f.t) == 1 or all(not d.t for d in ds) else 64)]  # (2 <= n + 2)
         tries = first + list(near) + ([first[0] - 1] if first else [])
         tries = [c for c in sorted(set(tries), reverse=True) if all(leq(d + c, Aff(0), e.env) for d, e in zip(ds, entries))]
         if tries:
@@ -465,8 +597,11 @@ class _Relations:
             rest = Aff(first[0].c % k)
             if not number[r]:
                 k, rest = 1, Aff(0)
+            elif self.apart and len(first) == 1 and first[0].t and amax(first[0], entries[0].env) - amin(first[0], entries[0].env) > FAR and \
+                    self.plain(first[0], set()):  # (on from what may be any number: how far it has come since)
+                rest = first[0]
             elif not all((f - first[0].c).divisible(k) for f in first):
-                if self.apart and len(first) == 1 and self.plain(first[0], set()):  # (on from n - n mod 32, by 8 at a time)
+                if self.apart and len(first) == 1 and self.plain(first[0], self.told(State([st.regs[q] if q in same else TOP for q in range(16)], {}, st.env))):  # (on from n - n mod 32, by 8 at a time)
                     rest = first[0]
                 else:
                     k, rest = 1, Aff(0)
@@ -540,7 +675,16 @@ class _Relations:
                         self.guess(f - f.c, entries, sub, facts)
         pin = self.supposed(st2, syms, [f + c[0] for f, c in facts.items()])
         self.around(head, pin, depth, cmps)
-        for a, b in cmps:  # (and whatever the loop compares)
+        back = {}  # (a step that is not a number, as a symbol's value at the head says it: j - g, for j)
+        for r in basis:
+            ds = {d.subst({x: Aff(0) for x in ids}) for d in delta[r]}
+            if not number[r] and len(ds) == 1 and unit[r][0] == 1:
+                step = ds.pop()
+                if self.plain(step, told) and not any(x in syms for x, _ in step.t):
+                    back[unit[r][2]] = Aff.of(0, {unit[r][2]: 1}) - step
+        for a, b in [(a, b) for a, b in cmps] + [(Val(a.reg, exact(a.iv.lo.subst({x: e}))), Val(b.reg, exact(b.iv.lo.subst({x: e}))))
+                                                  for a, b in cmps if _exact(a) and _exact(b) for x, e in back.items()
+                                                  if x in dict((a.iv.lo - b.iv.lo).t)]:  # (and whatever the loop compares)
             if _exact(a) and _exact(b) and a.reg == b.reg:
                 d = a.iv.lo - b.iv.lo
                 g = gcd(0, *(q for _, q in d.t))
@@ -552,7 +696,8 @@ class _Relations:
                             tries = {2, 1, 0, -1, -2} | {c + 1, c, c - 1}
                             if self.apart:  # (compared before or after the step)
                                 tries |= {c + j * q + i for x, q in f.t if x in syms for j in (1, -1) for i in (1, 0, -1)}
-                            self.guess(f, entries, sub, facts, {c for c in tries if abs(c) < 64} | set(facts.get(f, ())))
+                            self.guess(f, entries, sub, facts, {c for c in tries if abs(c) < (64 if len(f.t) > 1 else 1 << 40)} | set(facts.get(f, ())))
+        sums = [4, 8, 1, 2] if any(regs0[r].reg is not None for r in basis) else [1]
         for _ in range(60):
             pin = self.supposed(st2, syms, [f + c[0] for f, c in facts.items()])
             rets = self.around(head, pin, depth)
@@ -565,6 +710,15 @@ class _Relations:
                 new.append(at(x))
             if not self.drop(facts, rets, new):
                 far = self.far(basis, syms, pin, entries + rets, sub + new)
+                if far and self.apart and sums and len(basis) > 1:  # (what one gains another loses: a pointer and the count left)
+                    k, n = sums.pop(0), len(facts)
+                    for a, x in enumerate(syms):
+                        for b, y in enumerate(syms):
+                            if a != b and (basis[b] in far or basis[a] in far) and (a < b or regs0[basis[b]].reg is not None):
+                                for z in xs[:8]:  # (a pointer's in bytes, the count in elements of k)
+                                    self.guess(Aff.of(0, {x: k, y: 1}) - z.scale(k), entries, sub, facts)
+                    if len(facts) > n:
+                        continue
                 if far:
                     return self.solve(head, entries, depth, names, skip | far, stale)
                 break
@@ -645,6 +799,12 @@ class _Relations:
             for y in here[:a] + [Aff(0)] + things:
                 for f in (x - y, y - x):
                     self.guess(f, [old], [sub], facts, (2, 1, 0, -1, -2))
+        if self.apart:  # (a fact that speaks of what is gone may hold of the new ones: 4*n + p <= m, with n/2 for n)
+            for f in env0.get('<=', ()):
+                out = [(x, k) for x, k in f.t if not self.plain(Aff.of(0, {x: 1}), told)]
+                if len(out) == 1 and len(f.t) > 1:  # (g/2 <= n/2, with g's half for g)
+                    for w in new:
+                        self.guess(f - f.c + Aff.of(0, {out[0][0]: -out[0][1], w: out[0][1]}), [old], [sub], facts, (f.c, 1, 0, -1))
         st.env = self.without(env0, told)
         facts = self.few(st, new, [f + c[0] for f, c in facts.items()])
         st = self.supposed(st, new, facts)
@@ -667,6 +827,7 @@ class _Relations:
                 [size for _, (size, _) in sorted(self.cx.regions.items())]:
             if e.t and e not in out:
                 out.append(e)
+        out.sort(key=lambda e: amax(e, st.env) - amin(e, st.env) > FAR)  # (what may be anything, a caller's rbx, comes last)
         return out[:10]
 
     def weaken(self, st, rets, others):
@@ -709,7 +870,8 @@ class _Relations:
             for b in basis:
                 for k in (1, 2, 4, 8, -1):  # (the same multiple and difference on the way in and after each turn)
                     rest = self.entry_rest(r, {b: k}, entries, stale)
-                    if not number[b] and rest is not None and all(x - y.scale(k) == rest for x, y in zip(after[r], after[b])):
+                    if rest is not None and (all(x - y.scale(k) == rest for x, y in zip(after[r], after[b])) or not number[b] and
+                                                               all(x == y.scale(k) for x, y in zip(delta[r], delta[b]))):
                         return {b: k}, rest
             return None
         still = lambda a: number[a] and not any(d.c for d in delta[a])
@@ -817,6 +979,7 @@ class _Relations:
         spoken = {y for v in list(st.regs) + [v for _, v in st.stack.values()]
                   for e in (v.iv.lo, v.iv.hi, v.iv.an) if e is not None for x, _ in e.t for y in loop_syms(x)}
         gone = set(LOOP_SYMS) - spoken
+        st.env = self.through(st.env, gone)
         env = {x: r for x, r in st.env.items() if x != '<=' and not loop_syms(x.rstrip('%')) & gone}
         for f in st.env.get('<=', ()):
             for x, k in f.t:
@@ -828,6 +991,18 @@ class _Relations:
                 env = add_fact(env, f)
         st.env = env
         return st
+
+    def through(self, env, gone):
+        """env, and what its facts say of the others through the symbols about to go: i <= n of i <= j and j <= n."""
+        for x in sorted(gone):
+            up, down = ([(f, k) for f in env.get('<=', ()) for y, k in f.t if y == x and (k > 0) == pos] for pos in (True, False))
+            for f, k in up:
+                for g, q in down:
+                    e = f.scale(-q) + g.scale(k)
+                    d = gcd(0, *(c for _, c in e.t))
+                    if e.t and len(e.t) <= 3:
+                        env = add_fact(env, Aff(-(-e.c // d), tuple((y, c // d) for y, c in e.t)))
+        return env
 
     def leave(self, st, target, pins):
         """st without the symbols of the loops that target is not in."""
@@ -841,6 +1016,7 @@ class _Relations:
             for f in st.env.get('<=', ()):
                 env = add_fact(env, f.subst(sub))
             st = State([val_subst(v, sub) for v in st.regs], {o: (n, val_subst(v, sub)) for o, (n, v) in st.stack.items()}, env)
+        st = State(st.regs, st.stack, self.through(st.env, out))
         new = self.h.solve(st, 0, out)
         for f in st.env.get('<=', ()):  # (j = k - n, as i = n: that j was not negative is to be said of k - n)
             for x, q in f.t:
@@ -849,6 +1025,15 @@ class _Relations:
                     for g in (Aff(lo) - e, e - hi):
                         if not leq(g, Aff(0), new.env):
                             new.env = add_fact(new.env, g)
+        said = {y for v in list(new.regs) + [v for _, v in new.stack.values()] for e in (v.iv.lo, v.iv.hi) if e is not None
+                for x, _ in e.t for y in loop_syms(x)}
+        idle = set(out) - said
+        if idle and any(loop_syms(x) & idle for x in new.env if x != '<='):  # (what no value speaks of any more: a later loop may
+            env = {x: r for x, r in new.env.items() if x != '<=' and not loop_syms(x) & idle}  # give its name another meaning)
+            for f in new.env.get('<=', ()):
+                if not any(loop_syms(x) & idle for x, _ in f.t):
+                    env = add_fact(env, f)
+            new = State(new.regs, new.stack, env)
         return new
 
     def expand(self, pins):
@@ -879,6 +1064,10 @@ class _Relations:
                 return
             if q not in self.heads or self.apart:
                 st = self.restated(st)
+            if q in self.births or self.named and q in self.heads:
+                told = self.told(st)
+                free = [v for v in LOOP_SYMS if v not in told and v not in st.env]
+                st = self.christen(st, q, lambda: free.pop(0) if free else None)
             have = (entering if q in self.heads else states).setdefault(q, [])
             if any(entails(st, c, self.h.defs(c)) is None for c in have):
                 return
@@ -952,33 +1141,44 @@ def relate(fn, contract, callees, extra, helpers, work=1 << 60):
     """A certificate, or None."""
     # (more inequalities are tried at a time than a state of the verifier's keeps)
     most, domain.MAX_FACTS = domain.MAX_FACTS, 64
-    asked = [0]
+    asked, may = [0], [work]
 
     def refute(d, env):
         if helpers.refuted(d, env):
             return True
-        asked[0] += 1 + len(env.get('<=', ())) ** 2 // 8  # (the more there is to go by, the longer it takes)
-        if asked[0] > work:
+        asked[0] += 1 + min(len(env.get('<=', ())) ** 2 // 8, 24)  # (the more there is to go by, the longer it takes)
+        if asked[0] > may[0]:
             raise GiveUp()
-        return False
+        return helpers.pushed(d, env)  # (before the long search)
+    def accepted(cert):
+        domain.MAX_FACTS = most
+        try:
+            return helpers.accepted(fn, contract, callees, cert)
+        finally:
+            domain.MAX_FACTS = 64
     quick, domain.REFUTE[0] = domain.REFUTE[0], refute
     helpers.forget()  # (an answer left by earlier work would not be counted, and the outcome would depend on it)
     try:
-        way, apart = 0, False
-        while True:
-            asked[0] = 0
-            r = _Relations(fn, contract, callees, extra, helpers, way, apart)
-            if not r.heads:
-                return None
-            try:
-                return _written(r, helpers)
-            except (GiveUp, Violation, Unsupported):
-                if (r.several or work >= 1 << 16) and not apart:  # (a loop come to in several states: an invariant for each)
-                    apart = True
-                    continue
-                way, apart = way + 1, False
-                if way >= min(r.doors, WAYS):  # (for a loop with several ways in, another of them as its head)
+        for way in range(WAYS):  # (for a loop with several ways in, another of them as its head)
+            doors = several = 0
+            for apart, named in ((True, False), (False, False), (True, True)) if work >= 1 << 16 else ((False, False), (True, False), (True, True)):
+                may[0] = max(work, asked[0] + work // 8)  # (the later tries get what the first left, or a little)
+                r = _Relations(fn, contract, callees, extra, helpers, way, apart, named)
+                if not r.heads:
                     return None
+                doors = r.doors
+                if apart and not named and not (several or work >= 1 << 16) or named and not r.births:
+                    continue
+                try:
+                    cert = _written(r, helpers)
+                    if accepted(cert):
+                        return cert
+                except (GiveUp, Violation, Unsupported):
+                    pass
+                several |= r.several  # (a loop come to in several states: an invariant for each)
+            if way + 1 >= doors:
+                return None
+        return None
     except (GiveUp, Unsupported):
         return None
     finally:

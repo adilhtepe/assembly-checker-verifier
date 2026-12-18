@@ -421,7 +421,7 @@ fn vec(d: &mut Dec, mp: u8, pfx: u8, op: u8, w: u8, l: u8, v: u8, legacy: bool) 
                     m => m,
                 };
             }
-        } else if form == "rxr" {
+        } else if form == "rxr" || form == "rxi" {
             return Err(format!("{} with a memory operand", mnem));
         }
         if nds == 2 {
@@ -448,7 +448,7 @@ fn vec(d: &mut Dec, mp: u8, pfx: u8, op: u8, w: u8, l: u8, v: u8, legacy: bool) 
                 o.push(kind(rm, b'r', size, g));
                 o.push(Op::I(d.imm(1)?));
             }
-            "xxi" => {
+            "xxi" | "rxi" => {
                 o.push(src);
                 o.push(Op::I(d.imm(1)?));
             }
